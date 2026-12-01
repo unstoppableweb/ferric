@@ -1,0 +1,35 @@
+[package]
+name = "ferric"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Safe Rust builds on a shared machine with many parallel agents and worktrees"
+license = "MIT"
+publish = false
+
+[lib]
+# No doc example runs: the signal guard's scan reads their code, and
+# none may send a signal (tests/sig_guard.rs).
+doctest = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "warn"

@@ -1,0 +1,652 @@
+//! Targets ferric serves: the source guard, the marker that detects a moved
+//! or copied target, the registry, and the refusals (exit 87). See
+//! `README.md`, "Targets and worktree paths".
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+use crate::home::Home;
+use crate::layout::TargetLayout;
+
+/// The marker file inside a target.
+pub const MARKER: &str = ".ferric-target.json";
+
+/// `T/.ferric-target.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Marker {
+    /// Always 1.
+    pub schema: u32,
+    /// Canonical `T` when the marker was written.
+    pub target: PathBuf,
+    /// [`target_id`] of `target`.
+    pub id: String,
+    /// When it was written.
+    pub created_ms: u64,
+}
+
+/// `$FERRIC_HOME/targets/<id>.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    /// Always 1.
+    pub schema: u32,
+    /// [`target_id`].
+    pub id: String,
+    /// Canonical `T`.
+    pub target: PathBuf,
+    /// Canonical `W`.
+    pub worktree: PathBuf,
+    /// Canonical workspace root.
+    pub workspace: PathBuf,
+    /// Canonical git common dir, when found.
+    pub repo: Option<PathBuf>,
+    /// `W/.git` is a directory (someone's own checkout).
+    pub main_worktree: bool,
+    /// `W` is a linked worktree by git's metadata (see the phase file).
+    pub linked_worktree: bool,
+    /// `T` is exactly `canonical(W)/target` and not a symlink.
+    pub standard: bool,
+    /// First time ferric served it.
+    pub first_seen_ms: u64,
+    /// Last heavy command.
+    pub last_used_ms: u64,
+    /// That command (`build`, `test`, ...).
+    pub last_command: String,
+    /// Built with Kache on (last time).
+    pub kache: bool,
+    /// The `release:` line of `rustc -vV`, when known (filled with Kache on).
+    pub rustc: Option<String>,
+    /// `T`'s device.
+    pub dev: u64,
+    /// `T`'s inode.
+    pub ino: u64,
+    /// `active`, or a pruner's state: `deleting`, `deleted`, `trimming` or
+    /// `conflict` (phase 05).
+    pub state: String,
+    /// Prune generation: a pruner increments it whenever it sets
+    /// `deleting`. A build records it as admission begins, and admits again
+    /// if it changed.
+    #[serde(default)]
+    pub generation: u64,
+    /// A pruner's durable record of work in progress, or of a conflict
+    /// left for a person. Only this record lets a later prune finish a
+    /// leftover aside copy. A build's record keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Pending>,
+}
+
+/// A pruner's durable record (see [`Entry::pending`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Pending {
+    /// `T` was (or is being) renamed to `aside` for a whole delete.
+    Deleting {
+        /// The exact aside path, `<W>/.target.ferric-removing-<pid>-<ts>`.
+        aside: PathBuf,
+        /// `T`'s device when the delete was decided.
+        dev: u64,
+        /// `T`'s inode when the delete was decided.
+        ino: u64,
+        /// The generation the delete set.
+        generation: u64,
+    },
+    /// Items were (or are being) renamed aside for a trim: (original,
+    /// aside) pairs.
+    Trimming {
+        /// The renames.
+        items: Vec<(PathBuf, PathBuf)>,
+        /// Each item's dev and inode, in the same order: recovery deletes
+        /// an aside only if it is still that entry.
+        #[serde(default)]
+        ids: Vec<Option<(u64, u64)>>,
+    },
+    /// The incremental sweep's trim: allowlisted
+    /// `incremental/<crate>-<hash>` dirs renamed aside, deleted in paced batches (`crate::pace`). Only a paced
+    /// pass (`prune --incremental --apply`, or the background sweep)
+    /// finishes it. A kind of its own, so an older ferric (which knows only
+    /// `trimming`) can't read the entry and never finishes it unpaced.
+    Sweeping {
+        /// The renames: (original, aside) pairs.
+        items: Vec<(PathBuf, PathBuf)>,
+        /// Each item's dev and inode, in the same order.
+        ids: Vec<Option<(u64, u64)>>,
+    },
+    /// An in-use aside copy couldn't be renamed back, because `T` exists
+    /// again. It is never deleted automatically.
+    Conflict {
+        /// Where the aside copy is.
+        aside: PathBuf,
+    },
+}
+
+/// Why a target is refused (exit 87).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The marker names another path: moved or copied.
+    Moved {
+        /// Where the marker says it was created.
+        was: PathBuf,
+    },
+    /// The marker can't be read or parsed.
+    Marker(String),
+    /// Another worktree's registry entry owns this target.
+    Shared {
+        /// That worktree.
+        other: PathBuf,
+    },
+    /// `T` lies outside `W` (e.g. a shared `CARGO_TARGET_DIR`).
+    OutsideWorktree,
+    /// `T` is `W`, contains `W`, or holds `Cargo.toml`/`.git` at its top.
+    Source,
+    /// The path cargo will use as `T` is, or ends in, a symlink.
+    Symlink,
+    /// `T` is, or is inside, a cargo profile's `incremental/` dir (one that
+    /// has cargo's `.fingerprint/` next to it), which the incremental sweep
+    /// cleans.
+    InIncremental {
+        /// That `incremental/` dir.
+        dir: PathBuf,
+    },
+}
+
+impl Refusal {
+    /// The event reason: `moved`, `marker`, `shared`, `outside-worktree`,
+    /// `source`, `symlink`.
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Refusal::Moved { .. } => "moved",
+            Refusal::Marker(_) => "marker",
+            Refusal::Shared { .. } => "shared",
+            Refusal::OutsideWorktree => "outside-worktree",
+            Refusal::Source => "source",
+            Refusal::Symlink => "symlink",
+            Refusal::InIncremental { .. } => "in-incremental",
+        }
+    }
+}
+
+/// What [`check`] found for an acceptable target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    /// [`target_id`] of the canonical target.
+    pub id: String,
+    /// `T` is exactly `canonical(W)/target` and not a symlink.
+    pub standard: bool,
+    /// `W/.git` is a directory.
+    pub main_worktree: bool,
+    /// `W` is a linked worktree by git's metadata.
+    pub linked_worktree: bool,
+    /// The git common dir, canonical, when found.
+    pub repo: Option<PathBuf>,
+    /// The stale registration this build takes over (its worktree is gone
+    /// or no longer the target's nearest checkout), if any.
+    pub taken_over: Option<PathBuf>,
+}
+
+/// First 16 hex characters of the SHA-256 of the path's bytes.
+#[must_use]
+pub fn target_id(canonical: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt as _;
+        canonical.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let path_bytes = canonical.as_os_str().to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = path_bytes.as_bytes();
+    let digest = Sha256::digest(bytes);
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The read-only checks, in this order: symlink, source, outside-worktree,
+/// marker (moved/unreadable), shared (registry entry for this id with a
+/// different worktree). Writes nothing.
+///
+/// # Errors
+///
+/// The refusal.
+pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
+    if raw_has_symlink(layout) {
+        return Err(Refusal::Symlink);
+    }
+    if layout.target == layout.worktree
+        || layout.worktree.starts_with(&layout.target)
+        || layout.target.join("Cargo.toml").exists()
+        || layout.target.join(".git").exists()
+    {
+        return Err(Refusal::Source);
+    }
+    if !layout.target.starts_with(&layout.worktree) {
+        return Err(Refusal::OutsideWorktree);
+    }
+    if let Some(dir) = in_incremental(&layout.worktree, &layout.target) {
+        return Err(Refusal::InIncremental { dir });
+    }
+    match read_marker(&layout.target) {
+        Ok(Some(marker)) if marker.target != layout.target => {
+            return Err(Refusal::Moved { was: marker.target });
+        }
+        Ok(_) => {}
+        Err(error) => return Err(Refusal::Marker(error.to_string())),
+    }
+
+    let id = target_id(&layout.target);
+    let shared = read_registry(home, &id)
+        .and_then(|contents| serde_json::from_slice::<Entry>(&contents).ok())
+        .map(|entry| entry.worktree)
+        .filter(|worktree| worktree != &layout.worktree);
+    let mut taken_over = None;
+    if let Some(other) = shared {
+        // A registration is genuine only while its worktree is still a
+        // checkout and is the target's nearest one. Otherwise it is stale
+        // (the checkout was removed, or vendored and lost its `.git`): take
+        // it over, with a warning.
+        let nearest = layout
+            .target
+            .ancestors()
+            .skip(1)
+            .find(|a| crate::layout::git_metadata_exists(a));
+        if crate::layout::git_metadata_exists(&other) && nearest == Some(other.as_path()) {
+            return Err(Refusal::Shared { other });
+        }
+        taken_over = Some(other);
+    }
+
+    let (main_worktree, linked_worktree, repo) = worktree_metadata(&layout.worktree);
+    Ok(Checked {
+        id,
+        standard: layout.target == layout.worktree.join("target") && !raw_is_symlink(&layout.raw),
+        main_worktree,
+        linked_worktree,
+        repo,
+        taken_over,
+    })
+}
+
+/// The `incremental/` dir of a cargo profile (a dir named `incremental`
+/// whose parent holds cargo's `.fingerprint/`) that `target` is, or is
+/// inside, below `worktree`.
+fn in_incremental(worktree: &Path, target: &Path) -> Option<PathBuf> {
+    target
+        .ancestors()
+        .take_while(|a| a.starts_with(worktree) && *a != worktree)
+        .find(|a| {
+            a.file_name().is_some_and(|n| n == "incremental")
+                && a.parent().is_some_and(|p| {
+                    fs::symlink_metadata(p.join(".fingerprint")).is_ok_and(|m| m.is_dir())
+                })
+        })
+        .map(Path::to_path_buf)
+}
+
+/// What a record does with the target's `rustc` (shown in `ferric
+/// targets`; donors are matched on cargo's rustc cache, not on this).
+#[derive(Debug, Clone, Copy)]
+pub enum Rustc<'a> {
+    /// Keeps the recorded one.
+    Keep,
+    /// Records this one: the compiler of a Kache-on build that succeeded.
+    Known(&'a crate::seed::Compiler),
+}
+
+/// After admission: if `T` exists, write the marker if absent (temp +
+/// rename) and write/update the registry entry atomically (`first_seen_ms`
+/// kept, `last_used_ms`/`last_command`/`kache`/`dev`/`ino` updated; the
+/// compiler identity as `rustc` says). If `T` doesn't exist yet, nothing is
+/// written and `Ok(false)` says so: ferric never creates `T`, because cargo
+/// only tags a target dir it creates itself (`CACHEDIR.TAG`, the backup
+/// exclusion), and Kache only tracks a tagged one. Nothing can have moved a
+/// target that doesn't exist: the caller records it after the build.
+///
+/// # Errors
+///
+/// The marker or registry can't be written.
+pub fn record(
+    home: &Home,
+    layout: &TargetLayout,
+    checked: &Checked,
+    command: &str,
+    kache: bool,
+    rustc: Rustc<'_>,
+) -> io::Result<bool> {
+    if !layout.target.is_dir() {
+        return Ok(false);
+    }
+
+    let existing_marker = read_marker(&layout.target)?;
+    if let Some(marker) = &existing_marker
+        && marker.target != layout.target
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("marker names {}: moved or copied", marker.target.display()),
+        ));
+    }
+    if existing_marker.is_none() {
+        let marker = Marker {
+            schema: 1,
+            target: layout.target.clone(),
+            id: checked.id.clone(),
+            created_ms: crate::events::now_ms(),
+        };
+        write_atomic_json(&layout.target.join(MARKER), &marker)?;
+    }
+
+    let target_metadata = fs::metadata(&layout.target)?;
+    let (dev, ino) = metadata_ids(&target_metadata);
+    let targets = home.targets_dir();
+    if !targets.exists() {
+        if !home.root().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("FERRIC_HOME {} does not exist", home.root().display()),
+            ));
+        }
+        match fs::create_dir(&targets) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && targets.is_dir() => {}
+            Err(error) => return Err(error),
+        }
+    }
+
+    let registry = targets.join(format!("{}.json", checked.id));
+    let previous = read_registry(home, &checked.id)
+        .and_then(|contents| serde_json::from_slice::<Entry>(&contents).ok());
+    let first_seen_ms = previous
+        .as_ref()
+        .map_or_else(crate::events::now_ms, |old| old.first_seen_ms);
+    let rustc = match rustc {
+        Rustc::Keep => previous.as_ref().and_then(|old| old.rustc.clone()),
+        Rustc::Known(compiler) => Some(compiler.release.clone()),
+    };
+    let generation = previous.as_ref().map_or(0, |old| old.generation);
+    // A pruner's record survives a build: a conflict stays a conflict, and
+    // a leftover aside copy can still be finished from its record.
+    let pending = previous.and_then(|old| old.pending);
+    let state = match &pending {
+        Some(Pending::Conflict { .. }) => "conflict",
+        _ => "active",
+    };
+    let entry = Entry {
+        schema: 1,
+        id: checked.id.clone(),
+        target: layout.target.clone(),
+        worktree: layout.worktree.clone(),
+        workspace: layout.workspace.clone(),
+        repo: checked.repo.clone(),
+        main_worktree: checked.main_worktree,
+        linked_worktree: checked.linked_worktree,
+        standard: checked.standard,
+        first_seen_ms,
+        last_used_ms: crate::events::now_ms(),
+        last_command: command.to_owned(),
+        kache,
+        rustc,
+        dev,
+        ino,
+        state: state.to_owned(),
+        generation,
+        pending,
+    };
+    write_atomic_json(&registry, &entry)?;
+    Ok(true)
+}
+
+/// Forgets the registration of `target` (`ferric targets forget`): the way
+/// out of a `shared` refusal whose recorded worktree ferric can't prove
+/// stale. Returns whether there was one.
+///
+/// # Errors
+///
+/// The registry entry exists but can't be removed.
+pub fn forget(home: &Home, target: &Path) -> io::Result<bool> {
+    let canonical = target
+        .canonicalize()
+        .unwrap_or_else(|_| target.to_path_buf());
+    let name = format!("{}.json", target_id(&canonical));
+    let dir = match registry(home) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    match dir.unlink(std::ffi::OsStr::new(&name)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The registry entry with id `id`, if it exists and parses.
+#[must_use]
+pub fn entry(home: &Home, id: &str) -> Option<Entry> {
+    read_registry(home, id).and_then(|contents| serde_json::from_slice(&contents).ok())
+}
+
+/// `path`'s device and inode, without following a final symlink. `None`
+/// when it doesn't exist (or can't be read).
+#[must_use]
+pub fn ids(path: &Path) -> Option<(u64, u64)> {
+    fs::symlink_metadata(path).ok().map(|m| metadata_ids(&m))
+}
+
+/// Every registry entry (unreadable ones skipped), sorted by target.
+#[must_use]
+pub fn list(home: &Home) -> Vec<Entry> {
+    let Ok(directory) = registry(home) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<Entry> = directory
+        .names()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| {
+            Path::new(name)
+                .extension()
+                .is_some_and(|extension| extension == "json")
+        })
+        .filter_map(|name| directory.read_text(&name).ok().flatten())
+        .filter_map(|contents| serde_json::from_str(&contents).ok())
+        .collect();
+    entries.sort_by(|left, right| left.target.cmp(&right.target));
+    entries
+}
+
+/// The marker in `target`, if any. `Ok(None)` when absent.
+///
+/// # Errors
+///
+/// It exists but can't be read or parsed.
+pub fn read_marker(target: &Path) -> io::Result<Option<Marker>> {
+    let path = target.join(MARKER);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    // Never through a symlink, and never blocking on a FIFO: a pruner reads
+    // it while it holds the locks.
+    let Some(file) = crate::prune::open_regular(&path)? else {
+        return Ok(None);
+    };
+    serde_json::from_reader(file)
+        .map(Some)
+        .map_err(invalid_data)
+}
+
+fn invalid_data(error: serde_json::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+fn raw_is_symlink(raw: &Path) -> bool {
+    fs::symlink_metadata(raw).is_ok_and(|metadata| metadata.file_type().is_symlink())
+}
+
+/// Whether the path cargo will use reaches the target through a symlink
+/// below the worktree. The worktree is found by canonicalizing `raw`'s
+/// ancestors, so a different spelling above it (macOS `/tmp` →
+/// `/private/tmp`) doesn't hide a link. If no ancestor of `raw` resolves to
+/// the worktree, `raw` can only reach into it through a symlink: refused.
+fn raw_has_symlink(layout: &TargetLayout) -> bool {
+    let mut below = Vec::new();
+    for ancestor in layout.raw.ancestors() {
+        if ancestor
+            .canonicalize()
+            .is_ok_and(|canonical| canonical == layout.worktree)
+        {
+            // This ancestor resolves to the worktree. If it is itself a link
+            // whose parent is inside the worktree (`W/alias -> W`), cargo
+            // reaches the target through a link inside the worktree.
+            let internal_alias = raw_is_symlink(ancestor)
+                && ancestor
+                    .parent()
+                    .and_then(|p| p.canonicalize().ok())
+                    .is_some_and(|p| p.starts_with(&layout.worktree));
+            return internal_alias || below.into_iter().any(raw_is_symlink);
+        }
+        below.push(ancestor);
+    }
+    // No ancestor is the worktree: fine when the target is outside it (that
+    // is refused separately), a symlink into it otherwise.
+    layout.target.starts_with(&layout.worktree)
+}
+
+/// The canonical git common dir of the checkout holding `dir` (the nearest
+/// ancestor with a `.git`), as the registry's `repo` records it. `None`:
+/// not in a checkout ferric recognizes.
+#[must_use]
+pub fn repo_of(dir: &Path) -> Option<PathBuf> {
+    let worktree = dir
+        .ancestors()
+        .find(|ancestor| fs::symlink_metadata(ancestor.join(".git")).is_ok())?;
+    worktree_metadata(worktree).2
+}
+
+/// `(main_worktree, linked_worktree, repo)` for `worktree`, by git's own
+/// metadata (see `README.md`, "Pruning", condition 2).
+pub(crate) fn worktree_metadata(worktree: &Path) -> (bool, bool, Option<PathBuf>) {
+    let git = worktree.join(".git");
+    let Ok(metadata) = fs::symlink_metadata(&git) else {
+        return (false, false, None);
+    };
+    if metadata.is_dir() {
+        return (true, false, git.canonicalize().ok());
+    }
+    if !metadata.is_file() {
+        return (false, false, None);
+    }
+    let Ok(contents) = fs::read_to_string(&git) else {
+        return (false, false, None);
+    };
+    let Some(gitdir_text) = contents
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("gitdir:"))
+    else {
+        return (false, false, None);
+    };
+    let gitdir_path = PathBuf::from(gitdir_text.trim());
+    let gitdir_path = if gitdir_path.is_absolute() {
+        gitdir_path
+    } else {
+        worktree.join(gitdir_path)
+    };
+    let Ok(gitdir) = gitdir_path.canonicalize() else {
+        return (false, false, None);
+    };
+    let is_worktrees_dir = gitdir
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == "worktrees");
+    if !is_worktrees_dir || !gitdir.join("commondir").is_file() {
+        return (false, false, None);
+    }
+    if worktree.ancestors().skip(1).any(|ancestor| {
+        fs::symlink_metadata(ancestor.join(".git"))
+            .is_ok_and(|metadata| metadata.file_type().is_file() || metadata.file_type().is_dir())
+    }) {
+        return (false, false, None);
+    }
+    let Ok(commondir) = fs::read_to_string(gitdir.join("commondir")) else {
+        return (false, false, None);
+    };
+    let common_path = PathBuf::from(commondir.trim());
+    let common_path = if common_path.is_absolute() {
+        common_path
+    } else {
+        gitdir.join(common_path)
+    };
+    (false, true, common_path.canonicalize().ok())
+}
+
+pub(crate) fn metadata_ids(metadata: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.dev(), metadata.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        (0, 0)
+    }
+}
+
+pub(crate) fn write_atomic_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    use std::io::Write as _;
+    let bytes = serde_json::to_vec(value).map_err(invalid_data)?;
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JSON destination has no filename",
+        )
+    })?;
+    // The directory is shared state: reached never through a
+    // symlink, and the temporary file made exclusively in it.
+    let dir = crate::fsat::Dir::open_last(path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "JSON destination has no parent",
+        )
+    })?)?;
+    let (mut file, temporary) = dir.create_temp()?;
+    // Durable across a system crash, not only a process crash: the bytes
+    // reach the disk before the rename, and the rename (the directory
+    // entry) after it. A pruner's record must survive a power loss that its
+    // aside rename survives.
+    if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+        let _ = dir.unlink(&temporary);
+        return Err(error);
+    }
+    crate::fault::trace("registry.file-synced");
+    drop(file);
+    if let Err(error) = dir.rename(&temporary, name) {
+        let _ = dir.unlink(&temporary);
+        return Err(error);
+    }
+    dir.sync_record()?;
+    crate::fault::trace("registry.dir-synced");
+    Ok(())
+}
+
+/// The registry directory (`targets/`), opened as shared state.
+fn registry(home: &Home) -> io::Result<crate::fsat::Dir> {
+    crate::fsat::Dir::open_last(&home.targets_dir())
+}
+
+/// The registry file `<id>.json`'s bytes, never through a symlink.
+fn read_registry(home: &Home, id: &str) -> Option<Vec<u8>> {
+    registry(home)
+        .ok()?
+        .read_text(std::ffi::OsStr::new(&format!("{id}.json")))
+        .ok()
+        .flatten()
+        .map(String::into_bytes)
+}

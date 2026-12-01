@@ -1,0 +1,238 @@
+//! Shared state that a sandboxed process could write. For each
+//! path a build writes in a pool directory, `targets/` or `leases/`, a
+//! symlink (or a directory symlink) is planted to a canary. A heavy build
+//! must leave the canary unchanged, and either refuse or carry on.
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::Sandbox;
+use ferric::home::Pool;
+
+const CANARY: &str = "canary: do not touch\n";
+
+fn canary(sb: &Sandbox) -> std::path::PathBuf {
+    let path = sb.root.join("canary");
+    fs::write(&path, CANARY).unwrap();
+    path
+}
+
+fn unchanged(path: &Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text == CANARY)
+}
+
+/// Makes the sandbox's workspace a git checkout, so its target is
+/// registered (a registry record and a lease).
+fn checkout(sb: &Sandbox) {
+    let ws = sb.root.join("ws");
+    for args in [
+        &["init", "-q"][..],
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "init",
+        ][..],
+    ] {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&ws)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+}
+
+fn plant(link: &Path, to: &Path) {
+    let _ = fs::remove_file(link);
+    std::os::unix::fs::symlink(to, link).unwrap();
+}
+
+#[test]
+fn a_symlinked_ledger_owner_is_never_written_through() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let canary = canary(&sb);
+    plant(&sb.pool(Pool::Build).join("ledger.owner"), &canary);
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert!(unchanged(&canary), "the build wrote through ledger.owner");
+    assert_eq!(code, Some(0), "{}", run.stderr());
+}
+
+#[test]
+fn a_symlinked_slot_file_is_never_written_through() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let canary = canary(&sb);
+    plant(&sb.pool(Pool::Build).join("slot-0"), &canary);
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert!(
+        unchanged(&canary),
+        "the build wrote a slot record through slot-0"
+    );
+    // It refuses: the pool's only slot isn't a regular file of this user.
+    assert_ne!(code, Some(0), "{}", run.stderr());
+    assert!(sb.log_lines().is_empty(), "the build ran without a slot");
+}
+
+#[test]
+fn a_symlinked_waiting_directory_is_never_written_into() {
+    // The build waits for the only slot, so it records itself as waiting.
+    // `waiting/` is a symlink to another directory: nothing may land there,
+    // and the build still runs once the slot is free (waiter records are
+    // for display only).
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let elsewhere = sb.root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let waiting = sb.pool(Pool::Build).join("waiting");
+    fs::remove_dir_all(&waiting).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &waiting).unwrap();
+    let slot = sb.hold_build_slot();
+    let mut run = sb.cargo(&["build"], &[]);
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    assert_eq!(
+        fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "a waiter record landed outside the pool"
+    );
+    drop(slot);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(sb.log_lines(), vec!["ran"]);
+}
+
+#[test]
+fn a_symlinked_pool_directory_is_refused() {
+    // The pool directory itself is a symlink to a directory that looks
+    // like a pool. Never granted (its parent `slots/` isn't), but if it is
+    // ever replaced, the build must not use what it points to.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let pool = sb.pool(Pool::Build);
+    let copy = sb.root.join("pool-copy");
+    fs::rename(&pool, &copy).unwrap();
+    std::os::unix::fs::symlink(&copy, &pool).unwrap();
+    let owner = copy.join("ledger.owner");
+    let _ = fs::remove_file(&owner);
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert_ne!(code, Some(0), "{}", run.stderr());
+    assert!(
+        !owner.exists(),
+        "the build took the ledger behind a symlink"
+    );
+    assert!(sb.log_lines().is_empty());
+}
+
+#[test]
+fn a_symlinked_lease_file_is_never_opened_through() {
+    // A managed target's lease file is a symlink to a path that doesn't
+    // exist. Opening it with `O_CREAT` through the link would make that
+    // file, anywhere. The build must not, and refuses its lease instead.
+    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut first = sb.cargo(&["build"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let leases = sb.home().leases_dir();
+    let Some(lease) = fs::read_dir(&leases)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "lock"))
+    else {
+        panic!("the first build took no lease");
+    };
+    let made = sb.root.join("made-through-the-lease");
+    plant(&lease, &made);
+    let mut run = sb.cargo(&["build"], &[]);
+    let _ = run.wait();
+    assert!(!made.exists(), "the lease was opened through a symlink");
+}
+
+#[test]
+fn a_symlinked_ledger_lock_is_never_opened_through() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let made = sb.root.join("made-through-the-ledger");
+    plant(&sb.pool(Pool::Build).join("ledger.lock"), &made);
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert!(!made.exists(), "the ledger was opened through a symlink");
+    assert_ne!(code, Some(0), "{}", run.stderr());
+}
+
+#[test]
+fn a_symlinked_registry_file_is_never_read_or_written_through() {
+    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut first = sb.cargo(&["build"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let targets = sb.home().targets_dir();
+    let Some(record) = fs::read_dir(&targets)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+    else {
+        panic!("the first build registered no target");
+    };
+    let canary = canary(&sb);
+    plant(&record, &canary);
+    let mut run = sb.cargo(&["build"], &[]);
+    let _ = run.wait();
+    assert!(
+        unchanged(&canary),
+        "the registry was written through a symlink"
+    );
+}
+
+#[test]
+fn a_hard_linked_slot_file_is_never_written_through() {
+    // A hard link is a regular file of this user, so it passes the type
+    // and owner checks. Opened for writing, it must still be refused: it
+    // can be another file's name.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let canary = canary(&sb);
+    let slot = sb.pool(Pool::Build).join("slot-0");
+    fs::remove_file(&slot).unwrap();
+    fs::hard_link(&canary, &slot).unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert!(
+        unchanged(&canary),
+        "the build wrote a slot record through a hard link"
+    );
+    assert_ne!(code, Some(0), "{}", run.stderr());
+}
+
+#[test]
+fn a_hard_linked_ledger_owner_is_never_written_through() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let canary = canary(&sb);
+    let owner = sb.pool(Pool::Build).join("ledger.owner");
+    let _ = fs::remove_file(&owner);
+    fs::hard_link(&canary, &owner).unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert!(
+        unchanged(&canary),
+        "the build truncated a file through a hard link"
+    );
+    assert_eq!(code, Some(0), "{}", run.stderr());
+}
+
+#[test]
+fn a_stale_temporary_file_in_the_pool_is_removed() {
+    // Temporary files in the pool root are made only inside an exclusive
+    // ledger section: one left by a crash is removed by the next.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let stale = sb.pool(Pool::Build).join(".tmp.1.deadbeef");
+    fs::write(&stale, "left by a crash").unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert!(!stale.exists(), "a stale temporary file stayed in the pool");
+}

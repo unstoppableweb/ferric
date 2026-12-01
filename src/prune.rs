@@ -1,0 +1,5224 @@
+//! Pruning and trimming of the targets ferric manages (phase 05). See
+//! `README.md`, "Pruning".
+//!
+//! - [`plan`] decides, for each registered target, whether it is managed
+//!   (the predicate), what may be done to it (by its hint state) and which
+//!   items that covers, with their allocated bytes. It writes nothing.
+//! - [`apply`] carries a plan out for one target, under the target's lease
+//!   and Kache's `target-use.lock`, both taken exclusive and non-blocking.
+//!   A whole delete renames `T` aside, checks the aside copy, and only then
+//!   deletes it, after it has recorded the decision in the registry and
+//!   released both locks.
+//! - [`finish_leftovers`] finishes what a pruner that died left, **only
+//!   from the registry's durable record**: never a directory that merely
+//!   has a matching name.
+
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde::Serialize;
+
+use crate::config::Config;
+use crate::hints::{Hints, State};
+use crate::home::Home;
+use crate::pace::{Limits, Pacer};
+use crate::target::{self, Entry, Pending};
+
+/// Answers whether a process uses a path under `roots`: its executable, or
+/// (with the flag) its cwd. `Some(why)`: in use, or can't tell.
+pub type InUse<'a> = &'a dyn Fn(&[&Path], bool) -> io::Result<Option<String>>;
+
+/// How many directory entries the deep `.git` walk reads before it gives
+/// up (and the target counts as unmanaged).
+const WALK_LIMIT: usize = 2_000_000;
+
+/// Why a target is managed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Evidence {
+    /// A complete, fresh hints answer lists its worktree in this state.
+    Hints(State),
+    /// Its worktree is under a configured `managed_roots` entry, and no
+    /// complete fresh hints answer lists it.
+    ManagedRoots,
+}
+
+/// What a plan does to a target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum Action {
+    /// Delete the whole target.
+    Delete,
+    /// Trim the listed items.
+    Trim,
+    /// Nothing, and why.
+    Nothing {
+        /// The reason.
+        reason: String,
+    },
+}
+
+/// What an item is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    /// A whole `incremental/` or `incremental.kache-auto/` directory.
+    IncrementalDir,
+    /// One aged entry of an incremental directory.
+    Incremental,
+    /// A `.dSYM` directory or `.dsym.tar` file.
+    Dsym,
+    /// One `<crate>-<hash>` dir of a cargo profile's `incremental/`: the
+    /// only thing the incremental sweep deletes (see [`sweep_allowed`]).
+    SweepEntry,
+}
+
+fn lossy_path<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&path.to_string_lossy())
+}
+
+/// The typed error when incremental deletion is off: `[prune]
+/// incremental_delete` is not set (the default; nothing in ferric turns it
+/// on). The sweep then only plans and reports. Returned by [`run`] for
+/// `prune --incremental --apply`, before any lock or delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteOff;
+
+impl std::fmt::Display for DeleteOff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "incremental deletion is off: [prune] incremental_delete is not set (a later, \
+             separately gated change turns it on). Nothing is locked or deleted; \
+             `ferric prune --incremental` (no --apply) reports the plan.",
+        )
+    }
+}
+
+impl std::error::Error for DeleteOff {}
+
+/// A path the incremental sweep saw and refused, and why (the dry run
+/// prints them).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Refused {
+    /// The path (written lossy: a name that isn't UTF-8 never fails the
+    /// report).
+    #[serde(serialize_with = "lossy_path")]
+    pub path: PathBuf,
+    /// Why it is not swept.
+    pub reason: String,
+}
+
+/// One planned item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Item {
+    /// Its path.
+    pub path: PathBuf,
+    /// What it is.
+    pub kind: ItemKind,
+    /// Its allocated bytes (`st_blocks × 512`, summed): an upper bound
+    /// under APFS clones.
+    pub bytes: u64,
+    /// An incremental sweep candidate's file count (every entry under it
+    /// that is not a dir, no link followed), for the reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<u64>,
+    /// Its dev and inode when planned: apply trims only that same entry.
+    /// It is the identity of the entry that was measured (`bytes`).
+    #[serde(skip)]
+    ids: Option<(u64, u64)>,
+    /// The allocated bytes of the largest file under it (a sweep candidate,
+    /// from the descriptor walk): the planner checks it against a batch.
+    #[serde(skip)]
+    largest: u64,
+    /// The age rule that selected it, in days (`None`: no age rule, a whole
+    /// incremental dir of a recyclable worktree). Apply checks it again.
+    #[serde(skip)]
+    older_than_days: Option<u64>,
+    /// For a dSYM selected because its binary is gone: that binary. Apply
+    /// keeps the item only while it is still gone.
+    #[serde(skip)]
+    gone_binary: Option<PathBuf>,
+}
+
+impl Item {
+    fn new(path: PathBuf, kind: ItemKind, older_than_days: Option<u64>) -> Item {
+        // One walk gives the bytes and the identity of the entry it
+        // measured: the size is bound to that entry. A walk that fails
+        // gives no identity (the item is never selected again).
+        let measured = measure_any(&path, TREE_ESTIMATE, &mut |_| {}).ok();
+        #[allow(unused_mut)]
+        let mut bytes = measured.map_or(0, |m| m.bytes);
+        // (Debug builds, the contract tests: a size that the planner's own
+        // measure got wrong, as a swap during that measure would.)
+        #[cfg(debug_assertions)]
+        if kind == ItemKind::SweepEntry && crate::fault::active("main-bytes-inflate") {
+            bytes = bytes.saturating_add(2 << 30);
+        }
+        Item {
+            bytes,
+            files: None,
+            ids: measured.map(|m| m.ids),
+            largest: 0,
+            path,
+            kind,
+            older_than_days,
+            gone_binary: None,
+        }
+    }
+
+    /// A sweep candidate that was measured through descriptors: its
+    /// identity is the identity of the dir that was measured.
+    fn measured(path: PathBuf, measure: Measure) -> Item {
+        Item {
+            bytes: measure.bytes,
+            files: Some(measure.files),
+            ids: Some(measure.ids),
+            largest: measure.largest,
+            path,
+            kind: ItemKind::SweepEntry,
+            older_than_days: None,
+            gone_binary: None,
+        }
+    }
+
+    /// Whether the item is still what the plan selected: the same entry,
+    /// inside `t` through real directories only, and (for an aged item)
+    /// still aged. `deep`: its newest modification time anywhere under it
+    /// (outside the locks), else only its own (under them: a new session
+    /// in an incremental entry changes the entry's own mtime).
+    fn still_selected(&self, t: &Path, deep: bool) -> bool {
+        if !contained(t, &self.path) || target::ids(&self.path) != self.ids {
+            return false;
+        }
+        if self.gone_binary.as_deref().is_some_and(exists_no_follow) {
+            return false;
+        }
+        let Some(days) = self.older_than_days else {
+            return true;
+        };
+        // A time that can't be read is never "aged": the item is not selected.
+        let when = if deep {
+            // The walk must see the planned entry: its identity is compared.
+            newest_ids(&self.path, "newest-ids-swap-apply")
+                .filter(|(_, ids)| Some(*ids) == self.ids)
+                .map(|(when, _)| when)
+        } else {
+            fs::symlink_metadata(&self.path)
+                .and_then(|m| m.modified())
+                .ok()
+        };
+        when.is_some_and(|when| when < days_ago(days))
+    }
+}
+
+/// Whether `path` is inside `t` through real directories only: every
+/// directory from `t` down to `path`'s parent is a directory, not a
+/// symlink, so a rename or delete of `path` can't reach outside `t`.
+fn contained(t: &Path, path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(t) else {
+        return false;
+    };
+    if rest.as_os_str().is_empty() {
+        return false;
+    }
+    let mut dir = t.to_path_buf();
+    if !is_real_dir(&dir) {
+        return false;
+    }
+    let parts: Vec<_> = rest.components().collect();
+    for part in &parts[..parts.len() - 1] {
+        dir.push(part);
+        if !is_real_dir(&dir) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The plan for one registered target.
+#[derive(Debug, Clone, Serialize)]
+pub struct Plan {
+    /// The registry id.
+    pub id: String,
+    /// `T`.
+    pub target: PathBuf,
+    /// `W`.
+    pub worktree: PathBuf,
+    /// Why it is managed, or why not (`unmanaged (<reason>)`).
+    pub managed: Result<Evidence, String>,
+    /// The action.
+    pub action: Action,
+    /// The items a trim covers (empty for a delete or nothing).
+    pub items: Vec<Item>,
+    /// Why the incremental sweep selected it (`idle` or `cap`, with the
+    /// figures), when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The incremental sweep: the paths it saw and refused.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<Refused>,
+    /// The bytes the action frees: an upper bound under APFS clones.
+    pub bytes: u64,
+    /// The registry state and generation seen, and `T`'s dev and inode:
+    /// apply revalidates them.
+    #[serde(skip)]
+    seen: Seen,
+    /// A keyed digest of every field above, set by the planner: apply runs
+    /// only a plan that still has it, so a caller can't change
+    /// the action or the items that the planner (and its vetoes) chose.
+    /// It is an in-process tamper check (SipHash-1-3 over a key from the
+    /// operating system's random source, made once per process), not a
+    /// cryptographic signature. A plan never leaves the
+    /// process that made it: `Plan` is not `Deserialize`, there is no plan
+    /// file, and recovery after a restart reads the registry's records, not
+    /// a plan.
+    #[serde(skip)]
+    seal: u64,
+}
+
+/// The key of every plan's seal: 32 bytes from the operating system's random
+/// source, made once per process and never exposed. It does not come from
+/// `RandomState` (whose keys a caller's own `RandomState` shares a seed
+/// with). `None` when the random source failed: no plan is then ever
+/// accepted (fail closed).
+fn seal_key() -> Option<&'static [u8; 32]> {
+    static KEY: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| crate::fsat::random_key().ok()).as_ref()
+}
+
+impl Plan {
+    /// The keyed digest of what the planner decided.
+    fn digest(&self) -> Option<u64> {
+        use std::hash::Hasher as _;
+        let key = seal_key()?;
+        let text = format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            self.id,
+            self.target,
+            self.worktree,
+            self.managed,
+            self.action,
+            self.items,
+            self.why,
+            self.refused,
+            self.bytes,
+            self.seen
+        );
+        // SipHash-1-3 over the secret key, then the text.
+        let mut hasher = std::hash::DefaultHasher::new();
+        hasher.write(key);
+        hasher.write(text.as_bytes());
+        Some(hasher.finish())
+    }
+
+    /// This plan, sealed: the planner's last step.
+    fn sealed(mut self) -> Plan {
+        self.seal = self.digest().unwrap_or(0);
+        self
+    }
+
+    /// Whether the planner made this plan and nobody changed it since.
+    fn is_planner_made(&self) -> bool {
+        self.digest() == Some(self.seal)
+    }
+
+    /// The registry state the plan saw (`active`, `deleted`, ...).
+    #[must_use]
+    pub fn state(&self) -> &str {
+        &self.seen.state
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Seen {
+    generation: u64,
+    state: String,
+    ids: Option<(u64, u64)>,
+    /// The last build's time: the incremental sweep skips a target that a
+    /// build used since the plan.
+    last_used_ms: u64,
+    /// An incremental sweep's plan.
+    incremental: bool,
+}
+
+/// What `ferric prune` was asked.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Only this target (an explicit `--target` never overrides a failed
+    /// predicate).
+    pub target: Option<PathBuf>,
+    /// `--delete`: with `managed_roots` evidence only, a whole delete of
+    /// the `--target`, if it is idle long enough.
+    pub delete: bool,
+    /// `--incremental` (the incremental sweep): plan only the
+    /// allowlisted `incremental/<crate>-<hash>` dirs ([`sweep_allowed`]), of
+    /// a target with no build for
+    /// `[prune] incremental_idle_hours` or whose incremental dirs pass
+    /// `incremental_cap_gib`. Never a whole delete, never another item.
+    pub incremental: bool,
+}
+
+/// What [`apply`] or [`finish_leftovers`] did to one target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case", tag = "result")]
+pub enum Outcome {
+    /// Deleted (or trimmed) the planned bytes.
+    Done {
+        /// The bytes freed (an upper bound).
+        bytes: u64,
+    },
+    /// Not touched this pass, and why (a busy lock, a failed revalidation).
+    Skipped {
+        /// The reason.
+        reason: String,
+    },
+    /// The aside copy was in use: renamed back, nothing deleted.
+    RenamedBack {
+        /// Why it was in use.
+        reason: String,
+    },
+    /// The aside copy was in use and `T` exists again: left for a person.
+    Conflict {
+        /// Where the aside copy is.
+        aside: PathBuf,
+    },
+    /// Something failed. Nothing was deleted after the failure.
+    Failed {
+        /// What.
+        error: String,
+    },
+    /// Some items were deleted, and some failed (a trim, or its recovery).
+    Partial {
+        /// The bytes freed (an upper bound).
+        bytes: u64,
+        /// What failed.
+        error: String,
+    },
+    /// Incremental deletion is off (`[prune] incremental_delete` unset, the
+    /// default): nothing was locked, renamed or deleted ([`DeleteOff`]).
+    DeleteOff,
+    /// The incremental sweep reached the day's cap (`crate::pace`): what
+    /// is left stays aside under its record, and a pass on a later UTC
+    /// day finishes it.
+    Deferred {
+        /// The bytes freed before the cap (an upper bound).
+        bytes: u64,
+        /// Why it stopped.
+        reason: String,
+    },
+}
+
+impl Outcome {
+    /// The bytes this outcome freed (an upper bound).
+    #[must_use]
+    pub fn freed(&self) -> u64 {
+        match self {
+            Outcome::Done { bytes }
+            | Outcome::Partial { bytes, .. }
+            | Outcome::Deferred { bytes, .. } => *bytes,
+            _ => 0,
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    crate::events::now_ms()
+}
+
+fn days_ago(days: u64) -> SystemTime {
+    SystemTime::now()
+        .checked_sub(Duration::from_secs(days.saturating_mul(86_400)))
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+/// `Some(why)` when a mount point is at or below `path`, or the mount
+/// list can't be read (fail closed).
+fn mount_reason(path: &Path) -> Option<String> {
+    match crate::fsat::mount_at_or_below(path) {
+        Ok(None) => None,
+        Ok(Some(point)) => Some(format!("mount-point ({})", point.display())),
+        Err(error) => Some(format!("the mount list can't be read: {error}")),
+    }
+}
+
+/// Whether nothing is at `path` (lstat says `NotFound`). Any other error
+/// (a permission, an I/O error) is not proof of absence.
+/// The nearest ancestor of `path` that opens as a directory, from the
+/// target `t` (through real directories only) up to the worktree that
+/// holds it. `None`: not one opens.
+fn nearest_dir(t: &Path, path: &Path) -> Option<crate::fsat::Dir> {
+    for ancestor in path.ancestors().skip(1) {
+        let Ok(rel) = ancestor.strip_prefix(t) else {
+            break;
+        };
+        if let Ok(dir) = crate::fsat::Dir::open_under(t, rel) {
+            return Some(dir);
+        }
+    }
+    t.parent().and_then(|w| crate::fsat::Dir::open(w).ok())
+}
+
+fn provably_absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn exists_no_follow(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// The managed predicate (see the phase file). `deep`: also walk `T` for a
+/// `.git` anywhere (bounded, fails closed). Plans walk, outside any lock.
+/// Apply only re-checks the cheap parts.
+fn managed(
+    entry: &Entry,
+    cfg: &Config,
+    hints: Option<&Hints>,
+    deep: bool,
+) -> Result<Evidence, String> {
+    let t = &entry.target;
+    // 1. Registered (this entry), and the marker matches canonical T.
+    match target::read_marker(t) {
+        Ok(Some(marker)) if &marker.target == t => {}
+        Ok(Some(_)) => return Err("marker-mismatch".to_owned()),
+        Ok(None) => return Err("no-marker".to_owned()),
+        Err(error) => return Err(format!("marker: {error}")),
+    }
+    if t.canonicalize().ok().as_ref() != Some(t) {
+        return Err("not-canonical".to_owned());
+    }
+    // 2. W is a linked worktree by git's own metadata (not a main working
+    //    tree, a submodule or a separate-git-dir clone, and not nested).
+    let w = match entry.worktree.canonicalize() {
+        Ok(w) if w == entry.worktree => w,
+        _ => return Err("worktree-moved".to_owned()),
+    };
+    let (main, linked, _) = target::worktree_metadata(&w);
+    if main {
+        return Err("main-worktree".to_owned());
+    }
+    if !linked {
+        return Err("not-a-linked-worktree".to_owned());
+    }
+    // 3. T is exactly canonical(W)/target, a real directory (lstat). The
+    //    incremental sweep too: a custom root (`CARGO_TARGET_DIR`) is never
+    //    swept, so the sweep never reaches outside a real target root.
+    if *t != w.join("target") {
+        return Err("nonstandard-target".to_owned());
+    }
+    if !is_real_dir(&w.join("target")) {
+        return Err("target-not-a-real-directory".to_owned());
+    }
+    // 3a. No source at its top, and (deep) no `.git` anywhere in it.
+    if exists_no_follow(&t.join("Cargo.toml")) || exists_no_follow(&t.join(".git")) {
+        return Err("source".to_owned());
+    }
+    if deep {
+        walk_for_git(t)?;
+        // A bind mount on the same device escapes the walk's device check:
+        // the kernel's mount list catches it.
+        if let Some(why) = mount_reason(t) {
+            return Err(why);
+        }
+    }
+    // 4. Protected roots win: neither W nor T under one, and none inside T.
+    for root in &cfg.protected_roots {
+        let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if w.starts_with(&root) || t.starts_with(&root) || root.starts_with(t) {
+            return Err("protected".to_owned());
+        }
+    }
+    // 5. Ownership evidence.
+    if let Some(hints) = hints.filter(|h| h.complete && h.fresh(now_ms()))
+        && let Some(listed) = hints.find(&w)
+    {
+        return Ok(Evidence::Hints(listed.state));
+    }
+    if cfg.managed_roots.iter().any(|root| {
+        let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        w.starts_with(&root)
+    }) {
+        return Ok(Evidence::ManagedRoots);
+    }
+    Err("no-ownership-evidence".to_owned())
+}
+
+/// Fails if a `.git` exists anywhere under `t`, or if the walk can't be
+/// completed (an unreadable directory, too many entries): fail closed.
+/// Never follows a symlink.
+fn walk_for_git(t: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let dev = fs::symlink_metadata(t)
+        .map_err(|e| format!("walk {}: {e}", t.display()))?
+        .dev();
+    let mut stack = vec![t.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        // `.git` looked up through the file system, in every directory: on
+        // a case-insensitive volume this also finds `.GIT`. Only a clear
+        // "not found" passes. Any other error fails closed.
+        let lookup = if crate::fault::active("git-lookup-error") {
+            Err(io::Error::other("injected lookup error"))
+        } else {
+            fs::symlink_metadata(dir.join(".git"))
+        };
+        match lookup {
+            Ok(_) => return Err("source".to_owned()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("walk {}: {e}", dir.display())),
+        }
+        let entries = fs::read_dir(&dir).map_err(|e| format!("walk {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("walk {}: {e}", dir.display()))?;
+            seen += 1;
+            if seen > WALK_LIMIT || crate::fault::active("walk-too-large") {
+                return Err("walk-too-large".to_owned());
+            }
+            let meta = fs::symlink_metadata(entry.path())
+                .map_err(|e| format!("walk {}: {e}", entry.path().display()))?;
+            // Another file system (a disk image, a share) inside T.
+            if meta.dev() != dev {
+                return Err("mount-point".to_owned());
+            }
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a ferric target marker is in a dir strictly between `t` and
+/// `path` (another target root on the way down). The dirs are opened from `t`
+/// one component at a time through descriptors (no link), each is listed (the
+/// listing counts against `work`), and each is checked to be still at its name
+/// after the read. It fails closed: a path that is not below `t` (`t` itself,
+/// a `..`, a `.`), a dir that can't be opened or listed, one that changed
+/// during the read, and a listing past the limit, all count as a marker. A dir
+/// that was listed clean earlier in the pass (`clean`) is not listed again.
+fn marker_between(t: &Path, path: &Path, work: &mut Work, clean: &mut Vec<PathBuf>) -> bool {
+    let Ok(rest) = path.strip_prefix(t) else {
+        return true;
+    };
+    let mut names: Vec<&std::ffi::OsStr> = Vec::new();
+    for part in rest.components() {
+        match part {
+            std::path::Component::Normal(name) => names.push(name),
+            _ => return true,
+        }
+    }
+    // `Path` skips a `.` and a doubled or trailing slash when it splits a
+    // path: the path must be spelled exactly as `t` and its names.
+    let mut rebuilt = t.to_path_buf();
+    rebuilt.extend(&names);
+    if rebuilt.as_os_str() != path.as_os_str() {
+        return true;
+    }
+    // The leaf is the candidate: at least one name, and the dirs above it.
+    let Some((_, ancestors)) = names.split_last() else {
+        return true;
+    };
+    let Ok(mut parent) = crate::fsat::Dir::open(t) else {
+        return true;
+    };
+    let mut dir_path = t.to_path_buf();
+    for name in ancestors {
+        dir_path.push(name);
+        let Ok(Some(st)) = parent.stat(name) else {
+            return true;
+        };
+        if !st.is_dir || st.is_link {
+            return true;
+        }
+        let Ok(dir) = parent.child(name) else {
+            return true;
+        };
+        if dir.self_stat().map(|s| s.ids).ok() != Some(st.ids) {
+            return true;
+        }
+        if !clean.contains(&dir_path) {
+            let Ok(entries) = work.list(&dir) else {
+                return true;
+            };
+            if entries.iter().any(|(entry, _)| is_marker_name(entry)) {
+                return true;
+            }
+            // Still the same dir at its name after the read.
+            if !matches!(parent.stat(name), Ok(Some(now)) if now.ids == st.ids && now.mtime == st.mtime)
+            {
+                return true;
+            }
+            clean.push(dir_path.clone());
+        }
+        parent = dir;
+    }
+    false
+}
+
+/// [`marker_between`], for the contract tests.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_marker_between(t: &Path, path: &Path) -> bool {
+    marker_between(t, path, &mut Work::new(0), &mut Vec::new())
+}
+
+/// The deepest dir level a candidate's measure descends to (one descriptor
+/// per level).
+const MEASURE_DEPTH: usize = 32;
+
+/// The most entries the walks of one target read under the locks. (Debug
+/// builds, the contract tests: `FERRIC_TEST_WORK_LIMIT` makes it small.)
+fn locked_work_limit() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(limit) = std::env::var("FERRIC_TEST_WORK_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return limit;
+    }
+    WALK_LIMIT as u64
+}
+
+/// The entries one target's walks have read so far, against a limit: the
+/// listing itself stops at the limit (a dir is never read whole first). One
+/// `Work` is shared by every walk of a target under the locks.
+#[derive(Debug)]
+struct Work {
+    used: u64,
+    /// The most entries (0: no limit).
+    max: u64,
+    /// Once a listing went over the limit, every later listing fails.
+    exhausted: bool,
+}
+
+impl Work {
+    fn new(max: u64) -> Work {
+        Work {
+            used: 0,
+            max,
+            exhausted: false,
+        }
+    }
+
+    /// The entries of `dir`, counted. An error past the limit.
+    fn list(&mut self, dir: &crate::fsat::Dir) -> io::Result<Vec<(std::ffi::OsString, u64)>> {
+        if self.exhausted {
+            return Err(io::Error::other(format!("more than {} entries", self.max)));
+        }
+        if self.max == 0 {
+            let names = dir.entries()?;
+            self.used += names.len() as u64;
+            return Ok(names);
+        }
+        let (names, over) = dir.entries_limited(self.max.saturating_sub(self.used))?;
+        self.used += names.len() as u64;
+        if over {
+            self.exhausted = true;
+            return Err(io::Error::other(format!("more than {} entries", self.max)));
+        }
+        Ok(names)
+    }
+}
+
+impl Work {
+    /// [`Work::list`], without keeping the names: `visit` gets each entry as
+    /// it is read (a wide dir is never held in memory). The same limit, and
+    /// the same sticky error past it.
+    fn visit(
+        &mut self,
+        dir: &crate::fsat::Dir,
+        visit: &mut dyn FnMut(&std::ffi::OsStr) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.visit_checked(dir, false, visit)
+    }
+
+    /// [`Work::visit`]. `fail_read`: debug builds only (the contract tests),
+    /// the read fails after the first entry, as a real read error would.
+    fn visit_checked(
+        &mut self,
+        dir: &crate::fsat::Dir,
+        fail_read: bool,
+        visit: &mut dyn FnMut(&std::ffi::OsStr) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.exhausted {
+            return Err(io::Error::other(format!("more than {} entries", self.max)));
+        }
+        let remaining = if self.max == 0 {
+            u64::MAX
+        } else {
+            self.max.saturating_sub(self.used)
+        };
+        let (count, over) = dir.visit_with(remaining, fail_read, &mut |name, _| visit(name))?;
+        self.used += count;
+        if over {
+            self.exhausted = true;
+            return Err(io::Error::other(format!("more than {} entries", self.max)));
+        }
+        Ok(())
+    }
+
+    /// Whether what was read so far could be read once more inside the
+    /// limit (a second scan of the same tree under the same locks).
+    fn fits_again(&self) -> bool {
+        self.max == 0 || self.used.saturating_mul(2) <= self.max
+    }
+}
+
+/// What one candidate holds, measured through directory descriptors
+///.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Measure {
+    /// Device and inode of the dir that was measured.
+    pub ids: (u64, u64),
+    /// Allocated bytes (`st_blocks × 512`, summed; an upper bound under APFS
+    /// clones).
+    pub bytes: u64,
+    /// The entries that are not dirs (a link counts as one).
+    pub files: u64,
+    /// The allocated bytes of the largest file.
+    pub largest: u64,
+    /// The newest modification time of the dir and everything under it.
+    pub newest: SystemTime,
+    /// A ferric target marker is somewhere under it (a name, without case).
+    pub marker: bool,
+}
+
+/// Why a measure failed, and where: the exact path (nested ones included)
+/// and the cause.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MeasureFailure {
+    /// Where.
+    pub(crate) path: PathBuf,
+    /// Why.
+    pub(crate) reason: String,
+}
+
+fn failed<T>(path: &Path, reason: impl Into<String>) -> Result<T, MeasureFailure> {
+    Err(MeasureFailure {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    })
+}
+
+/// How a walk behaves.
+#[derive(Debug, Clone, Copy)]
+struct Opts {
+    /// The deepest dir level it descends to (one descriptor per level).
+    max_depth: usize,
+    /// An estimate: an entry that vanished, was replaced, or can't be read
+    /// (or a subtree that is too deep) is skipped, never followed. Else any
+    /// of those fails the walk.
+    lenient: bool,
+    /// The contract tests' fault points of the sweep walk are on.
+    faults: bool,
+    /// The most entries one walk reads (0: no limit): a walk under the locks
+    /// fails closed past it, so it can't hold them for long.
+    max_entries: u64,
+}
+
+/// The sweep walk's candidates: strict, 32 levels, with the fault points.
+const SWEEP_WALK: Opts = Opts {
+    max_depth: MEASURE_DEPTH,
+    lenient: false,
+    faults: true,
+    max_entries: WALK_LIMIT as u64,
+};
+
+/// The estimate of [`allocated`] and of an item's size: lenient, 128 levels.
+const TREE_ESTIMATE: Opts = Opts {
+    max_depth: TREE_DEPTH,
+    lenient: true,
+    faults: false,
+    max_entries: 0,
+};
+
+/// The strict walk of [`newest_ids`], [`largest_file`] and the locked checks.
+const TREE_STRICT: Opts = Opts {
+    max_depth: TREE_DEPTH,
+    lenient: false,
+    faults: false,
+    max_entries: WALK_LIMIT as u64,
+};
+
+/// The deepest level of the other walks ([`allocated`], [`newest_ids`],
+/// [`largest_file`], [`holds_marker`]).
+const TREE_DEPTH: usize = 128;
+
+/// Measures the dir `name` of `parent` (at `path`), whose stat `st` the caller
+/// already read (and, for an entry below the top, checked against its
+/// listing), without following a link: each dir is opened through its
+/// parent's descriptor, and the descriptor's identity is checked against
+/// `st`; the recursion passes down the stat it checked, never a second one
+/// by name. It fails, with the exact path and cause, when a part is not a
+/// dir, is replaced or vanishes, can't be opened, listed or read, or the tree
+/// is deeper than `opts.max_depth` (a lenient walk skips such an entry). `hook`
+/// runs after each dir's listing (`"listed"`), after the read of each file
+/// (`"file:<name>"`), after the check of each dir entry (`"checked:<name>"`),
+/// and after a dir's entries were all walked (`"scanned"`): a test hook.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one recursive walk: the parent, the entry, its stat and path, the depth, the policy, the entry count and the test hook"
+)]
+fn measure_stat(
+    parent: &crate::fsat::Dir,
+    name: &std::ffi::OsStr,
+    st: crate::fsat::Stat,
+    path: &Path,
+    depth: usize,
+    opts: Opts,
+    work: &mut Work,
+    hook: &mut dyn FnMut(&str),
+) -> Result<Measure, MeasureFailure> {
+    if !st.is_dir {
+        return Ok(Measure {
+            ids: st.ids,
+            bytes: st.bytes,
+            files: 1,
+            largest: st.bytes,
+            newest: st.mtime,
+            marker: false,
+        });
+    }
+    if depth >= opts.max_depth {
+        return failed(path, format!("deeper than {} levels", opts.max_depth));
+    }
+    if opts.faults
+        && let Err(e) = walk_fault(if depth == 0 {
+            "sweep-candidate-open"
+        } else {
+            "sweep-measure-open"
+        })
+    {
+        return failed(path, format!("could not be opened: {e}"));
+    }
+    let dir = match parent.child(name) {
+        Ok(dir) => dir,
+        Err(e) => return failed(path, format!("could not be opened: {e}")),
+    };
+    match dir.self_stat() {
+        Ok(own) if own.ids == st.ids => {}
+        Ok(_) => {
+            return failed(
+                path,
+                "changed while it was measured (the opened dir is not the checked one)",
+            );
+        }
+        Err(e) => return failed(path, format!("could not be read: {e}")),
+    }
+    if opts.faults
+        && depth >= 1
+        && let Err(e) = walk_fault("sweep-measure-list")
+    {
+        return failed(path, format!("could not be listed: {e}"));
+    }
+    let entries = match work.list(&dir) {
+        Ok(entries) => entries,
+        Err(e) => return failed(path, format!("could not be listed: {e}")),
+    };
+    hook("listed");
+    let mut total = Measure {
+        ids: st.ids,
+        bytes: st.bytes,
+        files: 0,
+        largest: 0,
+        newest: st.mtime,
+        marker: false,
+    };
+    // The entries that are not dirs, as they were read: a strict walk reads
+    // them again at the end (a write after the read is a change seen).
+    let mut files: Vec<(std::ffi::OsString, crate::fsat::Stat)> = Vec::new();
+    for (child, ino) in &entries {
+        let child_path = path.join(child);
+        if is_marker_name(child) {
+            total.marker = true;
+        }
+        // A failure at this entry: skipped by an estimate, else it fails the
+        // walk with its path and cause.
+        macro_rules! bad {
+            ($reason:expr) => {{
+                if opts.lenient {
+                    continue;
+                }
+                return failed(&child_path, $reason);
+            }};
+        }
+        if opts.faults
+            && depth >= 1
+            && let Err(e) = walk_fault("sweep-measure-stat")
+        {
+            bad!(format!("could not be read: {e}"));
+        }
+        let seen = match dir.stat(child) {
+            Ok(Some(seen)) => seen,
+            Ok(None) => bad!("vanished while it was measured"),
+            Err(e) => bad!(format!("could not be read: {e}")),
+        };
+        if *ino != 0 && *ino != seen.ids.1 {
+            bad!("replaced while it was measured (its inode is not the listed one)");
+        }
+        if seen.is_dir {
+            hook(&format!("checked:{}", child.to_string_lossy()));
+        }
+        if !seen.is_dir && !opts.lenient {
+            files.push((child.clone(), seen));
+            hook(&format!("file:{}", child.to_string_lossy()));
+        }
+        let sub = match measure_stat(&dir, child, seen, &child_path, depth + 1, opts, work, hook) {
+            Ok(sub) => sub,
+            Err(_) if opts.lenient => continue,
+            Err(failure) => return Err(failure),
+        };
+        total.bytes = total.bytes.saturating_add(sub.bytes);
+        total.files = total.files.saturating_add(sub.files);
+        total.largest = total.largest.max(sub.largest);
+        total.newest = total.newest.max(sub.newest);
+        total.marker |= sub.marker;
+    }
+    hook("scanned");
+    // A strict walk reads each file again: one that changed (its time, size
+    // or identity) while the walk was under way fails the walk.
+    for (child, before) in &files {
+        match dir.stat(child) {
+            Ok(Some(now)) if now == *before => {}
+            Ok(_) => return failed(&path.join(child), "changed while it was measured"),
+            Err(e) => return failed(&path.join(child), format!("could not be read: {e}")),
+        }
+    }
+    // The dir is still the one that was opened, and (in a strict walk) its
+    // own time has not changed: an entry was not added or removed under the
+    // walk. If not, what was counted is the bytes of a dir that is gone or
+    // changed: a failure (an estimate drops this subtree, and its parent
+    // skips it).
+    match parent.stat(name) {
+        Ok(Some(now))
+            if now.ids == st.ids
+                && (opts.lenient || (now.mtime == st.mtime && now.bytes == st.bytes)) =>
+        {
+            Ok(total)
+        }
+        Ok(_) => failed(path, "changed or vanished while it was measured"),
+        Err(e) => failed(path, format!("could not be read: {e}")),
+    }
+}
+
+/// The measure of the dir `path` (see [`measure_stat`]): its parent is
+/// opened from `/` one component at a time, never through a link, and `path`
+/// is stat'd once there.
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+fn measure_path(path: &Path, hook: &mut dyn FnMut(&str)) -> Result<Measure, MeasureFailure> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return failed(path, "has no parent");
+    };
+    let parent = match crate::fsat::Dir::open(parent) {
+        Ok(dir) => dir,
+        Err(e) => return failed(parent, format!("could not be opened: {e}")),
+    };
+    match parent.stat(name) {
+        Ok(Some(st)) if st.is_dir && !st.is_link => measure_stat(
+            &parent,
+            name,
+            st,
+            path,
+            0,
+            SWEEP_WALK,
+            &mut Work::new(SWEEP_WALK.max_entries),
+            hook,
+        ),
+        Ok(Some(_)) => failed(path, "is not a real dir"),
+        Ok(None) => failed(path, "does not exist"),
+        Err(e) => failed(path, format!("could not be read: {e}")),
+    }
+}
+
+/// A strict walk's root that is not a dir was read once: read it again, and
+/// fail if it changed (its time, size, blocks or identity). A dir root is
+/// checked by the walk itself. `point` is a debug pause point (a test changes
+/// the file there).
+fn recheck_root(
+    parent: &crate::fsat::Dir,
+    name: &std::ffi::OsStr,
+    st: crate::fsat::Stat,
+    path: &Path,
+    point: &str,
+) -> Result<(), MeasureFailure> {
+    if st.is_dir {
+        return Ok(());
+    }
+    crate::fault::pause(point);
+    match parent.stat(name) {
+        Ok(Some(now)) if now == st => Ok(()),
+        Ok(_) => failed(path, "changed while it was measured"),
+        Err(e) => failed(path, format!("could not be read: {e}")),
+    }
+}
+
+/// Whether `parent` (opened earlier) is still what the path `at` names now:
+/// `at` is opened again from `/`, one component at a time, never through a
+/// link, and its identity is compared with the descriptor's. `false` when it
+/// changed or the comparison failed: whatever was learned through the old
+/// descriptor may be about a tree that was moved away.
+fn parent_still(at: &Path, parent: &crate::fsat::Dir) -> bool {
+    let (Ok(again), Ok(own)) = (crate::fsat::Dir::open(at), parent.self_stat()) else {
+        return false;
+    };
+    again.self_stat().map(|s| s.ids).ok() == Some(own.ids)
+}
+
+/// The measure of whatever `path` is, through directory descriptors from `/`
+/// down (no link followed, none on the way): a file or a link is itself
+/// (its own blocks and time), a dir is its whole tree. `Err` when `path` is
+/// missing, or (in a strict walk) when anything changes or can't be read.
+fn measure_any(
+    path: &Path,
+    opts: Opts,
+    hook: &mut dyn FnMut(&str),
+) -> Result<Measure, MeasureFailure> {
+    let (Some(parent_path), Some(name)) = (path.parent(), path.file_name()) else {
+        return failed(path, "has no parent");
+    };
+    let parent = match crate::fsat::Dir::open(parent_path) {
+        Ok(dir) => dir,
+        Err(e) => return failed(parent_path, format!("could not be opened: {e}")),
+    };
+    let (st, measure) = match parent.stat(name) {
+        Ok(Some(st)) => (
+            st,
+            measure_stat(
+                &parent,
+                name,
+                st,
+                path,
+                0,
+                opts,
+                &mut Work::new(opts.max_entries),
+                hook,
+            )?,
+        ),
+        Ok(None) => return failed(path, "does not exist"),
+        Err(e) => return failed(path, format!("could not be read: {e}")),
+    };
+    if !opts.lenient {
+        hook("root-file");
+        recheck_root(&parent, name, st, path, "walk.root-recheck")?;
+    }
+    hook("after-scan");
+    // The parent is still the one that was opened: else what was measured
+    // may be a tree that was moved away.
+    if !parent_still(parent_path, &parent) {
+        return failed(parent_path, "changed while its entry was measured");
+    }
+    Ok(measure)
+}
+
+/// The allocated bytes at or under `path` (an upper bound under APFS
+/// clones), by an estimate that never follows a link and skips what vanished
+/// or changed: 0 when `path` is missing or can't be opened.
+fn allocated(path: &Path) -> u64 {
+    measure_any(path, TREE_ESTIMATE, &mut |_| {}).map_or(0, |m| m.bytes)
+}
+
+/// The newest modification time at or under `path`, and the identity of the
+/// entry that was walked, through directory descriptors (no link followed).
+/// `None` when anything changes, can't be read or is too deep: such an item
+/// is never "aged" (no time stands in for it, whatever the cutoff is).
+fn newest_ids(path: &Path, fault: &str) -> Option<(SystemTime, (u64, u64))> {
+    let m = measure_any(path, TREE_STRICT, &mut |_| {}).ok()?;
+    #[allow(unused_mut)]
+    let mut ids = m.ids;
+    // (Debug builds, the contract tests: the walk saw another entry.)
+    #[cfg(debug_assertions)]
+    if crate::fault::active(fault) {
+        ids.1 ^= 1;
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = fault;
+    Some((m.newest, ids))
+}
+
+/// The allocated bytes of the largest file at or under `path` and the
+/// identity of the entry that was walked, through
+/// directory descriptors (no link followed). `Err`, with the failing path and
+/// cause, when anything changes, can't be read or is too deep: the caller
+/// leaves the target alone, as it does for an oversized file.
+fn largest_file(path: &Path) -> Result<(u64, (u64, u64)), MeasureFailure> {
+    let m = measure_any(path, TREE_STRICT, &mut |_| {})?;
+    #[allow(unused_mut)]
+    let mut ids = m.ids;
+    // (Debug builds, the contract tests: the walk saw another entry.)
+    #[cfg(debug_assertions)]
+    if crate::fault::active("largest-ids-swap") {
+        ids.1 ^= 1;
+    }
+    Ok((m.largest, ids))
+}
+
+/// The entries under the dir `path` that are not dirs; 0 when `path` is not a
+/// real dir or [`measure_path`] fails.
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn file_count(path: &Path) -> u64 {
+    measure_path(path, &mut |_| {}).map_or(0, |m| m.files)
+}
+
+/// [`file_count`], with `hook` run at each stage (see [`measure_stat`]): a
+/// test makes a change there.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn file_count_with(path: &Path, hook: &mut dyn FnMut(&str)) -> u64 {
+    measure_path(path, hook).map_or(0, |m| m.files)
+}
+
+/// [`allocated`], for the contract tests.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_allocated(path: &Path) -> u64 {
+    allocated(path)
+}
+
+/// [`newest_ids`] (the time only), for the contract tests.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_newest(path: &Path) -> Option<SystemTime> {
+    newest_ids(path, "none").map(|(when, _)| when)
+}
+
+/// [`largest_file`], for the contract tests: the failing path and cause.
+///
+/// # Errors
+///
+/// The walk changed, couldn't read a part, or was too deep.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn walk_largest(path: &Path) -> Result<u64, (PathBuf, String)> {
+    largest_file(path)
+        .map(|(bytes, _)| bytes)
+        .map_err(|failure| (failure.path, failure.reason))
+}
+
+/// [`holds_marker`] with no expectation, for the contract tests.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_holds_marker(path: &Path) -> bool {
+    holds_marker(path, None, &mut Work::new(0))
+}
+
+/// [`holds_marker`], for the contract tests, with `expected` and `hook` run at
+/// each stage: `"listed"` after a dir's listing, `"after-child:<name>"` after
+/// a child dir's walk, `"after-root"` after the whole scan, and
+/// `"before-lookup"` and `"after-lookup"` around the root's own lookup: a test
+/// makes a change there.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_holds_marker_with(
+    path: &Path,
+    expected: Option<(u64, u64)>,
+    hook: &mut dyn FnMut(&str),
+) -> bool {
+    holds_marker_hooked(path, expected, &mut Work::new(0), hook)
+}
+
+/// Whether [`holds_marker`] says "held" for `path` only because of a work
+/// limit of `limit` entries, for the contract tests (the tree has no marker).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_marker_walk_over_limit(path: &Path, limit: u64) -> bool {
+    holds_marker(path, None, &mut Work::new(limit))
+}
+
+/// How many dirs [`marker_between`] lists for `path` when it runs twice for
+/// the same ancestors with one `clean` list (the second run lists none), for
+/// the contract tests.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_marker_between_listings(t: &Path, path: &Path) -> u64 {
+    let mut work = Work::new(0);
+    let mut clean = Vec::new();
+    let _ = marker_between(t, path, &mut work, &mut clean);
+    let first = work.used;
+    let _ = marker_between(t, path, &mut work, &mut clean);
+    // The second run added nothing: the ancestors were listed once.
+    assert_eq!(work.used, first, "an ancestor was listed again");
+    first
+}
+
+/// A work counter of `limit` entries over `big` (more entries than the limit)
+/// and then over `empty` (no entry): whether each listing was refused, for the
+/// contract tests. Exhaustion is sticky: the empty dir is refused too.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_work_sticky(big: &Path, empty: &Path, limit: u64) -> (bool, bool) {
+    let mut work = Work::new(limit);
+    let list = |work: &mut Work, p: &Path| {
+        crate::fsat::Dir::open(p)
+            .and_then(|d| work.list(&d))
+            .is_err()
+    };
+    let first = list(&mut work, big);
+    let second = list(&mut work, empty);
+    (first, second)
+}
+
+/// [`sweep_allowed_charged`] with a `limit` of entries, for the contract
+/// tests (the names are read through descriptors and charged).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_sweep_allowed_charged(t: &Path, path: &Path, limit: u64) -> bool {
+    sweep_allowed_charged(
+        t,
+        path,
+        &mut Work::new(limit),
+        &mut NameCache::for_paths(t, std::iter::once(path)),
+    )
+}
+
+/// [`walk_sweep_allowed_charged`], and how many names the cache kept: for the
+/// contract tests (a wide dir keeps only the names the checks look for).
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_sweep_allowed_kept(t: &Path, paths: &[PathBuf], limit: u64) -> (bool, usize) {
+    let mut names = NameCache::for_paths(t, paths.iter().map(PathBuf::as_path));
+    let mut work = Work::new(limit);
+    let allowed = paths
+        .iter()
+        .all(|path| sweep_allowed_charged(t, path, &mut work, &mut names));
+    (allowed, names.kept())
+}
+
+/// [`cargo_lock_held_charged`] with a `limit` of entries, for the contract
+/// tests: `Err` is the reason.
+///
+/// # Errors
+///
+/// A dir can't be read, or the limit is passed.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn walk_cargo_lock_held(root: &Path, limit: u64) -> io::Result<bool> {
+    cargo_lock_held_charged(root, &mut Work::new(limit))
+}
+
+/// A strict walk of `path` that fails closed past `limit` entries, for the
+/// contract tests.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_with_entry_limit(path: &Path, limit: u64) -> Option<(u64, u64, SystemTime)> {
+    let opts = Opts {
+        max_entries: limit,
+        ..TREE_STRICT
+    };
+    measure_any(path, opts, &mut |_| {})
+        .ok()
+        .map(|m| (m.bytes, m.largest, m.newest))
+}
+
+/// The bytes, the largest file and the newest time of `path` from one walk
+/// (strict, or `lenient` as an estimate), with `hook` run at each stage (see
+/// [`measure_stat`]): a test makes a change there. `None` when the walk fails.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn walk_with_hook(
+    path: &Path,
+    lenient: bool,
+    hook: &mut dyn FnMut(&str),
+) -> Option<(u64, u64, SystemTime)> {
+    let opts = if lenient { TREE_ESTIMATE } else { TREE_STRICT };
+    measure_any(path, opts, hook)
+        .ok()
+        .map(|m| (m.bytes, m.largest, m.newest))
+}
+
+/// Whether `name` is the ferric target marker's name, as the marker reader
+/// treats it on a case-insensitive volume: compared without case, so
+/// `.FERRIC-TARGET.JSON` is one too.
+fn is_marker_name(name: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    name.as_bytes()
+        .eq_ignore_ascii_case(target::MARKER.as_bytes())
+}
+
+/// Whether a ferric target marker is under the dir `path` (never through a
+/// symlink), through directory descriptors. `expected`: the identity of the
+/// candidate the caller planned: a candidate that is missing, or is not that
+/// entry, counts as holding a marker. It fails closed: a dir that can't be
+/// read, is too deep, or that changes (its time), a listed entry that
+/// vanished or is not the listed inode, a child that is not at its name after
+/// its walk, a root that is not at its name after the scan, and a parent that
+/// is not the same dir when it is opened again, all count as holding a
+/// marker. With no expectation, a path that is missing or not a dir holds
+/// none, if its parent is still the one that was opened.
+fn holds_marker(path: &Path, expected: Option<(u64, u64)>, work: &mut Work) -> bool {
+    holds_marker_hooked(path, expected, work, &mut |_| {})
+}
+
+fn holds_marker_hooked(
+    path: &Path,
+    expected: Option<(u64, u64)>,
+    work: &mut Work,
+    hook: &mut dyn FnMut(&str),
+) -> bool {
+    let (Some(parent_path), Some(name)) = (path.parent(), path.file_name()) else {
+        return true;
+    };
+    let Ok(parent) = crate::fsat::Dir::open(parent_path) else {
+        return true;
+    };
+    let held = marker_through(&parent, name, expected, work, hook);
+    // "None" counts only if the parent is still the one that was opened: a
+    // candidate moved into a replacement parent is not missing.
+    held || !parent_still(parent_path, &parent)
+}
+
+fn holds_marker_under(
+    dir: &crate::fsat::Dir,
+    depth: usize,
+    work: &mut Work,
+    hook: &mut dyn FnMut(&str),
+) -> bool {
+    if depth >= TREE_DEPTH {
+        return true;
+    }
+    // Past the work limit the listing itself stops: held.
+    let Ok(entries) = work.list(dir) else {
+        return true;
+    };
+    hook("listed");
+    for (name, ino) in entries {
+        if is_marker_name(&name) {
+            return true;
+        }
+        // Gone, unreadable or another entry than the listed one: held.
+        let Ok(Some(st)) = dir.stat(&name) else {
+            return true;
+        };
+        if ino != 0 && ino != st.ids.1 {
+            return true;
+        }
+        if st.is_dir && !st.is_link {
+            let Ok(child) = dir.child(&name) else {
+                return true;
+            };
+            if child.self_stat().map(|s| s.ids).ok() != Some(st.ids)
+                || holds_marker_under(&child, depth + 1, work, hook)
+            {
+                return true;
+            }
+            hook(&format!("after-child:{}", name.to_string_lossy()));
+            // The child is still at its name, and nothing was added or
+            // removed in it while it was scanned (its time is the same).
+            if !matches!(dir.stat(&name), Ok(Some(now)) if now.ids == st.ids && now.mtime == st.mtime)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// [`holds_marker`] for the entry `name` of the open dir `parent` (the dir
+/// that a rename will go through): `true` for a marker, and for anything that
+/// can't be checked (it fails closed).
+fn marker_through(
+    parent: &crate::fsat::Dir,
+    name: &std::ffi::OsStr,
+    expected: Option<(u64, u64)>,
+    work: &mut Work,
+    hook: &mut dyn FnMut(&str),
+) -> bool {
+    hook("before-lookup");
+    let looked = parent.stat(name);
+    hook("after-lookup");
+    match looked {
+        Ok(Some(st)) if st.is_dir && !st.is_link => match parent.child(name) {
+            Ok(dir) => {
+                if dir.self_stat().map(|s| s.ids).ok() != Some(st.ids)
+                    || expected.is_some_and(|ids| ids != st.ids)
+                    || holds_marker_under(&dir, 0, work, hook)
+                {
+                    return true;
+                }
+                hook("after-root");
+                !matches!(parent.stat(name), Ok(Some(now)) if now.ids == st.ids && now.mtime == st.mtime)
+            }
+            Err(_) => true,
+        },
+        // An expected candidate that is missing or not a dir is not "none".
+        Ok(_) => expected.is_some(),
+        Err(_) => true,
+    }
+}
+
+/// The profile directories of `t`: `T/<p>` and `T/<x>/<p>` (a target
+/// triple, or Kache's `check` lane) that hold `incremental/` or `deps/`.
+fn profiles(t: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let holds = |d: &Path| is_real_dir(&d.join("incremental")) || is_real_dir(&d.join("deps"));
+    for first in fs::read_dir(t).into_iter().flatten().flatten() {
+        let first = first.path();
+        if !is_real_dir(&first) {
+            continue;
+        }
+        if holds(&first) {
+            found.push(first.clone());
+        }
+        for second in fs::read_dir(&first).into_iter().flatten().flatten() {
+            let second = second.path();
+            if is_real_dir(&second) && holds(&second) {
+                found.push(second);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The trim items of `t`: with `whole_incremental`, every profile's
+/// `incremental/` and `incremental.kache-auto/` whole, else their aged
+/// entries; plus the aged `.dSYM` dirs and `.dsym.tar` files.
+fn trim_items(t: &Path, cfg: &Config, whole_incremental: bool) -> Vec<Item> {
+    let incremental_cut = days_ago(cfg.prune.incremental_days);
+    let dsym_cut = days_ago(cfg.prune.dsym_days);
+    let mut items: Vec<Item> = Vec::new();
+    for profile in profiles(t) {
+        for name in ["incremental", "incremental.kache-auto"] {
+            let dir = profile.join(name);
+            if !is_real_dir(&dir) {
+                continue;
+            }
+            if whole_incremental {
+                items.push(Item::new(dir, ItemKind::IncrementalDir, None));
+                continue;
+            }
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if let Some((when, ids)) = newest_ids(&path, "newest-ids-swap")
+                    && when < incremental_cut
+                {
+                    let item = Item::new(
+                        path,
+                        ItemKind::Incremental,
+                        Some(cfg.prune.incremental_days),
+                    );
+                    // The size and the age come from the same entry.
+                    if item.ids == Some(ids) {
+                        items.push(item);
+                    }
+                }
+            }
+        }
+        for dir in [profile.clone(), profile.join("deps")] {
+            // Never through a symlink: `deps` could point outside T.
+            if !is_real_dir(&dir) {
+                continue;
+            }
+            for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let binary = name
+                    .strip_suffix(".dSYM")
+                    .or_else(|| name.strip_suffix(".dsym.tar"));
+                let Some(binary) = binary else {
+                    continue;
+                };
+                let aged = fs::symlink_metadata(&path)
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|m| m < dsym_cut);
+                if aged || !exists_no_follow(&dir.join(binary)) {
+                    // A dSYM whose binary is gone has no age rule.
+                    let rule = aged.then_some(cfg.prune.dsym_days);
+                    let mut item = Item::new(path, ItemKind::Dsym, rule);
+                    if !aged {
+                        item.gone_binary = Some(dir.join(binary));
+                    }
+                    items.push(item);
+                }
+            }
+        }
+    }
+    items.retain(|item| contained(t, &item.path));
+    items
+}
+
+/// The plan for each registered target (or only `options.target`). Writes
+/// nothing. `hints`: the current answer, if any.
+#[must_use]
+pub fn plan(home: &Home, cfg: &Config, hints: Option<&Hints>, options: &Options) -> Vec<Plan> {
+    let only = options
+        .target
+        .as_ref()
+        .map(|t| t.canonicalize().unwrap_or_else(|_| t.clone()));
+    target::list(home)
+        .into_iter()
+        .filter(|entry| only.as_ref().is_none_or(|t| &entry.target == t))
+        .map(|entry| plan_one(&entry, cfg, hints, options))
+        .collect()
+}
+
+/// Why the incremental sweep selects `entry`'s target: no build for
+/// `incremental_idle_hours`, or incremental dirs over `incremental_cap_gib`.
+fn sweep_reason(entry: &Entry, cfg: &Config, bytes: u64) -> Option<String> {
+    let idle_ms = now_ms().saturating_sub(entry.last_used_ms);
+    if idle_ms >= cfg.prune.incremental_idle_hours.saturating_mul(3_600_000) {
+        return Some(format!(
+            "idle: no build for {:.1} h (the limit is {} h)",
+            idle_ms as f64 / 3_600_000.0,
+            cfg.prune.incremental_idle_hours
+        ));
+    }
+    let cap = cfg.prune.incremental_cap_gib.saturating_mul(1 << 30);
+    (bytes > cap).then(|| {
+        format!(
+            "cap: {:.1} GiB of incremental data (the cap is {} GiB)",
+            bytes as f64 / f64::from(1u32 << 30),
+            cfg.prune.incremental_cap_gib
+        )
+    })
+}
+
+/// Whether `name` is a cargo incremental crate dir's name: `<crate>-<hash>`,
+/// the crate in letters, digits and `_`, the hash in lowercase letters and
+/// digits.
+fn is_crate_entry_name(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    let Some((krate, hash)) = name.rsplit_once('-') else {
+        return false;
+    };
+    !krate.is_empty()
+        && !hash.is_empty()
+        && krate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// The built-in target names of rustc (`rustc --print target-list`, rustc
+/// 1.99): positive evidence of a target triple dir. The
+/// descriptor-anchored walk takes a `<triple>` dir only when its name is on
+/// this list, so a custom target or one that this list lacks is never swept.
+const TRIPLES: &[&str] = &[
+    "aarch64_be-unknown-hermit",
+    "aarch64_be-unknown-linux-gnu",
+    "aarch64_be-unknown-linux-gnu_ilp32",
+    "aarch64_be-unknown-linux-musl",
+    "aarch64_be-unknown-netbsd",
+    "aarch64_be-unknown-none-softfloat",
+    "aarch64-apple-darwin",
+    "aarch64-apple-ios",
+    "aarch64-apple-ios-macabi",
+    "aarch64-apple-ios-sim",
+    "aarch64-apple-tvos",
+    "aarch64-apple-tvos-sim",
+    "aarch64-apple-visionos",
+    "aarch64-apple-visionos-sim",
+    "aarch64-apple-watchos",
+    "aarch64-apple-watchos-sim",
+    "aarch64-kmc-solid_asp3",
+    "aarch64-linux-android",
+    "aarch64-nintendo-switch-freestanding",
+    "aarch64-oe-linux-gnu",
+    "aarch64-pc-windows-gnullvm",
+    "aarch64-pc-windows-msvc",
+    "aarch64-unknown-freebsd",
+    "aarch64-unknown-fuchsia",
+    "aarch64-unknown-helenos",
+    "aarch64-unknown-hermit",
+    "aarch64-unknown-illumos",
+    "aarch64-unknown-l4re-uclibc",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu_ilp32",
+    "aarch64-unknown-linux-musl",
+    "aarch64-unknown-linux-ohos",
+    "aarch64-unknown-linux-pauthtest",
+    "aarch64-unknown-managarm-mlibc",
+    "aarch64-unknown-netbsd",
+    "aarch64-unknown-none",
+    "aarch64-unknown-none-softfloat",
+    "aarch64-unknown-nto-qnx700",
+    "aarch64-unknown-nto-qnx710",
+    "aarch64-unknown-nto-qnx710_iosock",
+    "aarch64-unknown-nuttx",
+    "aarch64-unknown-openbsd",
+    "aarch64-unknown-qnx",
+    "aarch64-unknown-redox",
+    "aarch64-unknown-teeos",
+    "aarch64-unknown-trusty",
+    "aarch64-unknown-uefi",
+    "aarch64-uwp-windows-msvc",
+    "aarch64-wrs-vxworks",
+    "aarch64v8r-unknown-none",
+    "aarch64v8r-unknown-none-softfloat",
+    "amdgcn-amd-amdhsa",
+    "arm-linux-androideabi",
+    "arm-unknown-linux-gnueabi",
+    "arm-unknown-linux-gnueabihf",
+    "arm-unknown-linux-musleabi",
+    "arm-unknown-linux-musleabihf",
+    "arm64_32-apple-watchos",
+    "arm64e-apple-darwin",
+    "arm64e-apple-ios",
+    "arm64e-apple-tvos",
+    "arm64ec-pc-windows-msvc",
+    "armeb-unknown-linux-gnueabi",
+    "armebv7r-none-eabi",
+    "armebv7r-none-eabihf",
+    "armv4t-none-eabi",
+    "armv4t-unknown-linux-gnueabi",
+    "armv5te-none-eabi",
+    "armv5te-unknown-linux-gnueabi",
+    "armv5te-unknown-linux-musleabi",
+    "armv5te-unknown-linux-uclibceabi",
+    "armv6-none-eabi",
+    "armv6-none-eabihf",
+    "armv6-unknown-freebsd",
+    "armv6-unknown-netbsd-eabihf",
+    "armv6k-nintendo-3ds",
+    "armv7-linux-androideabi",
+    "armv7-oe-linux-gnueabihf",
+    "armv7-rtems-eabihf",
+    "armv7-sony-vita-newlibeabihf",
+    "armv7-unknown-freebsd",
+    "armv7-unknown-linux-gnueabi",
+    "armv7-unknown-linux-gnueabihf",
+    "armv7-unknown-linux-musleabi",
+    "armv7-unknown-linux-musleabihf",
+    "armv7-unknown-linux-ohos",
+    "armv7-unknown-linux-uclibceabi",
+    "armv7-unknown-linux-uclibceabihf",
+    "armv7-unknown-netbsd-eabihf",
+    "armv7-unknown-trusty",
+    "armv7-wrs-vxworks-eabihf",
+    "armv7a-kmc-solid_asp3-eabi",
+    "armv7a-kmc-solid_asp3-eabihf",
+    "armv7a-none-eabi",
+    "armv7a-none-eabihf",
+    "armv7a-nuttx-eabi",
+    "armv7a-nuttx-eabihf",
+    "armv7k-apple-watchos",
+    "armv7r-none-eabi",
+    "armv7r-none-eabihf",
+    "armv7s-apple-ios",
+    "armv8r-none-eabihf",
+    "avr-none",
+    "bpfeb-unknown-none",
+    "bpfel-unknown-none",
+    "csky-unknown-linux-gnuabiv2",
+    "csky-unknown-linux-gnuabiv2hf",
+    "hexagon-unknown-linux-musl",
+    "hexagon-unknown-none-elf",
+    "hexagon-unknown-qurt",
+    "i386-apple-ios",
+    "i586-unknown-linux-gnu",
+    "i586-unknown-linux-musl",
+    "i586-unknown-netbsd",
+    "i586-unknown-redox",
+    "i686-apple-darwin",
+    "i686-linux-android",
+    "i686-oe-linux-gnu",
+    "i686-pc-nto-qnx700",
+    "i686-pc-windows-gnu",
+    "i686-pc-windows-gnullvm",
+    "i686-pc-windows-msvc",
+    "i686-unknown-freebsd",
+    "i686-unknown-haiku",
+    "i686-unknown-helenos",
+    "i686-unknown-hurd-gnu",
+    "i686-unknown-linux-gnu",
+    "i686-unknown-linux-musl",
+    "i686-unknown-netbsd",
+    "i686-unknown-openbsd",
+    "i686-unknown-uefi",
+    "i686-uwp-windows-gnu",
+    "i686-uwp-windows-msvc",
+    "i686-win7-windows-gnu",
+    "i686-win7-windows-msvc",
+    "i686-wrs-vxworks",
+    "loongarch32-unknown-none",
+    "loongarch32-unknown-none-softfloat",
+    "loongarch64-unknown-linux-gnu",
+    "loongarch64-unknown-linux-musl",
+    "loongarch64-unknown-linux-ohos",
+    "loongarch64-unknown-none",
+    "loongarch64-unknown-none-softfloat",
+    "m68k-unknown-linux-gnu",
+    "m68k-unknown-none-elf",
+    "mips-mti-none-elf",
+    "mips-unknown-linux-gnu",
+    "mips-unknown-linux-musl",
+    "mips-unknown-linux-uclibc",
+    "mips64-openwrt-linux-musl",
+    "mips64-unknown-linux-gnuabi64",
+    "mips64-unknown-linux-muslabi64",
+    "mips64el-unknown-linux-gnuabi64",
+    "mips64el-unknown-linux-muslabi64",
+    "mipsel-mti-none-elf",
+    "mipsel-sony-psp",
+    "mipsel-sony-psx",
+    "mipsel-unknown-linux-gnu",
+    "mipsel-unknown-linux-musl",
+    "mipsel-unknown-linux-uclibc",
+    "mipsel-unknown-netbsd",
+    "mipsel-unknown-none",
+    "mipsisa32r6-unknown-linux-gnu",
+    "mipsisa32r6el-unknown-linux-gnu",
+    "mipsisa64r6-unknown-linux-gnuabi64",
+    "mipsisa64r6el-unknown-linux-gnuabi64",
+    "msp430-none-elf",
+    "nvptx64-nvidia-cuda",
+    "powerpc-unknown-freebsd",
+    "powerpc-unknown-helenos",
+    "powerpc-unknown-linux-gnu",
+    "powerpc-unknown-linux-gnuspe",
+    "powerpc-unknown-linux-musl",
+    "powerpc-unknown-linux-muslspe",
+    "powerpc-unknown-netbsd",
+    "powerpc-unknown-openbsd",
+    "powerpc-wrs-vxworks",
+    "powerpc-wrs-vxworks-spe",
+    "powerpc64-ibm-aix",
+    "powerpc64-unknown-freebsd",
+    "powerpc64-unknown-linux-gnu",
+    "powerpc64-unknown-linux-gnuelfv2",
+    "powerpc64-unknown-linux-musl",
+    "powerpc64-unknown-openbsd",
+    "powerpc64-wrs-vxworks",
+    "powerpc64le-unknown-freebsd",
+    "powerpc64le-unknown-linux-gnu",
+    "powerpc64le-unknown-linux-musl",
+    "riscv32-wrs-vxworks",
+    "riscv32e-unknown-none-elf",
+    "riscv32em-unknown-none-elf",
+    "riscv32emc-unknown-none-elf",
+    "riscv32gc-unknown-linux-gnu",
+    "riscv32gc-unknown-linux-musl",
+    "riscv32i-unknown-none-elf",
+    "riscv32im-risc0-zkvm-elf",
+    "riscv32im-unknown-none-elf",
+    "riscv32ima-unknown-none-elf",
+    "riscv32imac-esp-espidf",
+    "riscv32imac-unknown-none-elf",
+    "riscv32imac-unknown-nuttx-elf",
+    "riscv32imac-unknown-xous-elf",
+    "riscv32imafc-esp-espidf",
+    "riscv32imafc-unknown-none-elf",
+    "riscv32imafc-unknown-nuttx-elf",
+    "riscv32imc-esp-espidf",
+    "riscv32imc-unknown-none-elf",
+    "riscv32imc-unknown-nuttx-elf",
+    "riscv32imfc-unknown-none-elf",
+    "riscv64-linux-android",
+    "riscv64-oe-linux-gnu",
+    "riscv64-wrs-vxworks",
+    "riscv64a23-unknown-linux-gnu",
+    "riscv64gc-unknown-freebsd",
+    "riscv64gc-unknown-fuchsia",
+    "riscv64gc-unknown-hermit",
+    "riscv64gc-unknown-linux-gnu",
+    "riscv64gc-unknown-linux-musl",
+    "riscv64gc-unknown-managarm-mlibc",
+    "riscv64gc-unknown-netbsd",
+    "riscv64gc-unknown-none-elf",
+    "riscv64gc-unknown-nuttx-elf",
+    "riscv64gc-unknown-openbsd",
+    "riscv64gc-unknown-redox",
+    "riscv64im-unknown-none-elf",
+    "riscv64imac-unknown-none-elf",
+    "riscv64imac-unknown-nuttx-elf",
+    "s390x-unknown-linux-gnu",
+    "s390x-unknown-linux-musl",
+    "s390x-unknown-none-softfloat",
+    "sparc-unknown-linux-gnu",
+    "sparc-unknown-none-elf",
+    "sparc64-unknown-helenos",
+    "sparc64-unknown-linux-gnu",
+    "sparc64-unknown-netbsd",
+    "sparc64-unknown-openbsd",
+    "sparcv9-sun-solaris",
+    "thumbv4t-none-eabi",
+    "thumbv5te-none-eabi",
+    "thumbv6-none-eabi",
+    "thumbv6m-none-eabi",
+    "thumbv6m-nuttx-eabi",
+    "thumbv7a-none-eabi",
+    "thumbv7a-none-eabihf",
+    "thumbv7a-nuttx-eabi",
+    "thumbv7a-nuttx-eabihf",
+    "thumbv7a-pc-windows-msvc",
+    "thumbv7a-uwp-windows-msvc",
+    "thumbv7a-vex-v5",
+    "thumbv7em-none-eabi",
+    "thumbv7em-none-eabihf",
+    "thumbv7em-nuttx-eabi",
+    "thumbv7em-nuttx-eabihf",
+    "thumbv7m-none-eabi",
+    "thumbv7m-nuttx-eabi",
+    "thumbv7neon-linux-androideabi",
+    "thumbv7neon-unknown-linux-gnueabihf",
+    "thumbv7neon-unknown-linux-musleabihf",
+    "thumbv7r-none-eabi",
+    "thumbv7r-none-eabihf",
+    "thumbv8m.base-none-eabi",
+    "thumbv8m.base-nuttx-eabi",
+    "thumbv8m.main-none-eabi",
+    "thumbv8m.main-none-eabihf",
+    "thumbv8m.main-nuttx-eabi",
+    "thumbv8m.main-nuttx-eabihf",
+    "thumbv8r-none-eabihf",
+    "wasm32-unknown-emscripten",
+    "wasm32-unknown-unknown",
+    "wasm32-wali-linux-musl",
+    "wasm32-wasip1",
+    "wasm32-wasip1-threads",
+    "wasm32-wasip2",
+    "wasm32-wasip3",
+    "wasm32v1-none",
+    "wasm64-unknown-unknown",
+    "x86_64-apple-darwin",
+    "x86_64-apple-ios",
+    "x86_64-apple-ios-macabi",
+    "x86_64-apple-tvos",
+    "x86_64-apple-watchos-sim",
+    "x86_64-fortanix-unknown-sgx",
+    "x86_64-linux-android",
+    "x86_64-lynx-lynxos178",
+    "x86_64-oe-linux-gnu",
+    "x86_64-pc-cygwin",
+    "x86_64-pc-nto-qnx710",
+    "x86_64-pc-nto-qnx710_iosock",
+    "x86_64-pc-qnx",
+    "x86_64-pc-solaris",
+    "x86_64-pc-windows-gnu",
+    "x86_64-pc-windows-gnullvm",
+    "x86_64-pc-windows-msvc",
+    "x86_64-unikraft-linux-musl",
+    "x86_64-unknown-dragonfly",
+    "x86_64-unknown-freebsd",
+    "x86_64-unknown-fuchsia",
+    "x86_64-unknown-haiku",
+    "x86_64-unknown-helenos",
+    "x86_64-unknown-hermit",
+    "x86_64-unknown-hurd-gnu",
+    "x86_64-unknown-illumos",
+    "x86_64-unknown-l4re-uclibc",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnuasan",
+    "x86_64-unknown-linux-gnumsan",
+    "x86_64-unknown-linux-gnutsan",
+    "x86_64-unknown-linux-gnux32",
+    "x86_64-unknown-linux-musl",
+    "x86_64-unknown-linux-none",
+    "x86_64-unknown-linux-ohos",
+    "x86_64-unknown-managarm-mlibc",
+    "x86_64-unknown-motor",
+    "x86_64-unknown-netbsd",
+    "x86_64-unknown-none",
+    "x86_64-unknown-openbsd",
+    "x86_64-unknown-redox",
+    "x86_64-unknown-trusty",
+    "x86_64-unknown-uefi",
+    "x86_64-uwp-windows-gnu",
+    "x86_64-uwp-windows-msvc",
+    "x86_64-win7-windows-gnu",
+    "x86_64-win7-windows-msvc",
+    "x86_64-wrs-vxworks",
+    "x86_64h-apple-darwin",
+    "xtensa-esp32-espidf",
+    "xtensa-esp32-none-elf",
+    "xtensa-esp32s2-espidf",
+    "xtensa-esp32s2-none-elf",
+    "xtensa-esp32s3-espidf",
+    "xtensa-esp32s3-none-elf",
+];
+
+/// Whether `dir` (a child of `T`) is a target-triple dir: its name has a
+/// dash, it is not a Kache lane (`check`, `rust-analyzer`), and it is not a
+/// cargo target root of its own (`CACHEDIR.TAG` or `.rustc_info.json`).
+fn is_triple_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains('-') && n != "rust-analyzer" && n != "check")
+        && !exists_no_follow(&dir.join("CACHEDIR.TAG"))
+        && !exists_no_follow(&dir.join(".rustc_info.json"))
+}
+
+/// Whether every component of `path` below `base` is spelled on disk
+/// exactly as in `path`, byte for byte (each dir's own listing): on a
+/// case-insensitive volume, `Incremental` is not `incremental`.
+fn exact_names(base: &Path, path: &Path) -> bool {
+    let Ok(rest) = path.strip_prefix(base) else {
+        return false;
+    };
+    let mut dir = base.to_path_buf();
+    for part in rest.components() {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        let listed = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.file_name() == name);
+        if !listed {
+            return false;
+        }
+        dir.push(name);
+    }
+    true
+}
+
+/// The listings that the allowlist's name checks made, each by the identity
+/// and modification time of the dir it was read from (never by path): the
+/// checks of many candidates in one `incremental/` dir read that dir once.
+/// A listing is streamed and keeps only the names that the checks look for IN
+/// THAT DIR (`wanted`, by the dir's path), so a wide dir is never held in
+/// memory, and a name that only a check in another dir looks for is not kept.
+struct NameCache {
+    /// Why the last name check could not finish (a read error or the
+    /// budget), for the reason of the skip.
+    error: Option<String>,
+    /// For each dir, the names the checks look for in it.
+    wanted: std::collections::HashMap<PathBuf, std::collections::HashSet<std::ffi::OsString>>,
+    listed: Vec<((u64, u64), SystemTime, Vec<std::ffi::OsString>)>,
+}
+
+impl NameCache {
+    /// A cache for the checks of `paths` below `t`: in each dir on the way
+    /// down, the next path part; and in each profile, the two names that it
+    /// must hold.
+    fn for_paths<'a>(t: &Path, paths: impl Iterator<Item = &'a Path>) -> NameCache {
+        let mut wanted: std::collections::HashMap<PathBuf, std::collections::HashSet<_>> =
+            std::collections::HashMap::new();
+        for path in paths {
+            let Ok(rest) = path.strip_prefix(t) else {
+                continue;
+            };
+            let mut dir = t.to_path_buf();
+            for part in rest.components() {
+                if let std::path::Component::Normal(name) = part {
+                    wanted
+                        .entry(dir.clone())
+                        .or_default()
+                        .insert(name.to_owned());
+                    dir.push(name);
+                }
+            }
+            // `<profile>/incremental/<entry>`: the profile is two up.
+            if let Some(profile) = path.parent().and_then(Path::parent) {
+                for name in [".fingerprint", "build"] {
+                    wanted
+                        .entry(profile.to_path_buf())
+                        .or_default()
+                        .insert(std::ffi::OsString::from(name));
+                }
+            }
+        }
+        NameCache {
+            error: None,
+            wanted,
+            listed: Vec::new(),
+        }
+    }
+
+    /// The names kept, all listings (for the contract tests).
+    #[cfg(debug_assertions)]
+    fn kept(&self) -> usize {
+        self.listed.iter().map(|(_, _, names)| names.len()).sum()
+    }
+
+    /// Whether `dir` (at `at`) holds `name`: from the listing kept for this
+    /// dir (same identity and time), else one listing charged to `work`,
+    /// which counts only when the dir is still the same after the read. A
+    /// name that no check was built for is "not held" (it fails closed). Any
+    /// error, or the limit, is `Err`.
+    fn holds(
+        &mut self,
+        dir: &crate::fsat::Dir,
+        at: &Path,
+        name: &std::ffi::OsStr,
+        work: &mut Work,
+    ) -> io::Result<bool> {
+        let before = dir.self_stat()?;
+        if let Some((_, _, names)) = self
+            .listed
+            .iter()
+            .find(|(ids, mtime, _)| *ids == before.ids && *mtime == before.mtime)
+        {
+            return Ok(names.iter().any(|entry| entry == name));
+        }
+        let mut names: Vec<std::ffi::OsString> = Vec::new();
+        let wanted = self.wanted.get(at);
+        work.visit(dir, &mut |entry| {
+            if wanted.is_some_and(|set| set.contains(entry)) {
+                names.push(entry.to_owned());
+            }
+            Ok(())
+        })?;
+        let after = dir.self_stat()?;
+        if after.ids != before.ids || after.mtime != before.mtime {
+            return Err(io::Error::other("a dir changed while it was listed"));
+        }
+        let found = names.iter().any(|entry| entry == name);
+        self.listed.push((before.ids, before.mtime, names));
+        Ok(found)
+    }
+}
+
+/// [`exact_names`] through descriptors from `base` down (no link), each dir
+/// listed once (`names`) and charged to `work`: any error, or the limit, is
+/// `false`.
+fn exact_names_charged(base: &Path, path: &Path, work: &mut Work, names: &mut NameCache) -> bool {
+    let Ok(rest) = path.strip_prefix(base) else {
+        return false;
+    };
+    let mut rel = PathBuf::new();
+    for part in rest.components() {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        let Ok(dir) = crate::fsat::Dir::open_under(base, &rel) else {
+            return false;
+        };
+        match names.holds(&dir, &base.join(&rel), name, work) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                names.error = Some(format!("{}: {error}", base.join(&rel).display()));
+                return false;
+            }
+        }
+        rel.push(name);
+    }
+    true
+}
+
+/// Whether `profile` is a cargo profile dir: it holds cargo's own
+/// `.fingerprint/` and `build/` (real directories).
+fn is_cargo_profile(profile: &Path) -> bool {
+    is_real_dir(&profile.join(".fingerprint")) && is_real_dir(&profile.join("build"))
+}
+
+/// The incremental sweep's allowlist (a design rule):
+/// `path` is `T/<profile>/incremental/<crate>-<hash>` or
+/// `T/<triple>/<profile>/incremental/<crate>-<hash>`, a real directory,
+/// reached from `T` through real directories only (lstat, no links), and
+/// `<profile>` is a cargo profile dir ([`is_cargo_profile`]). Nothing else
+/// is ever swept.
+fn sweep_allowed(t: &Path, path: &Path) -> bool {
+    sweep_allowed_with(t, path, &mut exact_names)
+}
+
+/// [`sweep_allowed`] under the locks: the names are read through descriptors,
+/// each dir once (`names`), and charged to `work`; an error or the limit is
+/// "not allowed".
+fn sweep_allowed_charged(t: &Path, path: &Path, work: &mut Work, names: &mut NameCache) -> bool {
+    sweep_allowed_with(t, path, &mut |base, p| {
+        exact_names_charged(base, p, work, names)
+    })
+}
+
+fn sweep_allowed_with(t: &Path, path: &Path, exact: &mut dyn FnMut(&Path, &Path) -> bool) -> bool {
+    let Ok(rest) = path.strip_prefix(t) else {
+        return false;
+    };
+    let parts: Vec<_> = rest.components().collect();
+    if !(parts.len() == 3 || parts.len() == 4)
+        || !parts
+            .iter()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return false;
+    }
+    let (Some(name), Some(incremental)) = (path.file_name(), path.parent()) else {
+        return false;
+    };
+    let Some(profile) = incremental.parent() else {
+        return false;
+    };
+    // `T/<triple>/<profile>/...`: the triple is a triple (it has a dash),
+    // not a lane (`check`, `rust-analyzer`) or a target root of its own.
+    let triple_ok = parts.len() == 3 || is_triple_dir(&t.join(parts[0]));
+    triple_ok
+        && incremental.file_name() == Some(std::ffi::OsStr::new("incremental"))
+        && is_crate_entry_name(name)
+        && exact(t, path)
+        && exact(profile, &profile.join(".fingerprint"))
+        && exact(profile, &profile.join("build"))
+        && contained(t, path)
+        && is_real_dir(path)
+        && is_real_dir(incremental)
+        && is_cargo_profile(profile)
+}
+
+/// What the incremental sweep may delete in `t` ([`sweep_allowed`]), and
+/// what it saw there and refused.
+fn sweep_candidates(t: &Path) -> (Vec<Item>, Vec<Refused>) {
+    let mut items = Vec::new();
+    let mut refused = Vec::new();
+    let mut refuse = |path: PathBuf, reason: &str| {
+        refused.push(Refused {
+            path,
+            reason: reason.to_owned(),
+        });
+    };
+    let sorted = |dir: &Path| -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let mut profiles = Vec::new();
+    for first in sorted(t) {
+        if !is_real_dir(&first) {
+            continue;
+        }
+        for second in sorted(&first) {
+            if !is_real_dir(&second) {
+                continue;
+            }
+            // A lane and a triple (`check/<triple>/<profile>`): never on the
+            // allowlist, listed as refused.
+            for third in sorted(&second) {
+                if !is_real_dir(&third) {
+                    continue;
+                }
+                for name in ["incremental", "incremental.kache-auto"] {
+                    let dir = third.join(name);
+                    if exists_no_follow(&dir) {
+                        refuse(dir, "a lane layout: not on the allowlist");
+                    }
+                }
+            }
+            if !is_triple_dir(&first) {
+                let mut lane = false;
+                for name in ["incremental", "incremental.kache-auto"] {
+                    let dir = second.join(name);
+                    if exists_no_follow(&dir) {
+                        lane = true;
+                        refuse(
+                            dir,
+                            "not under a target triple (a lane or a target root): not on the \
+                             allowlist",
+                        );
+                    }
+                }
+                if lane {
+                    continue;
+                }
+            }
+            profiles.push(second);
+        }
+        profiles.push(first);
+    }
+    profiles.sort();
+    for profile in profiles {
+        let other = profile.join("incremental.kache-auto");
+        if exists_no_follow(&other) {
+            refuse(other, "only `incremental/` dirs are swept");
+        }
+        let incremental = profile.join("incremental");
+        if !exists_no_follow(&incremental) {
+            continue;
+        }
+        if !is_real_dir(&incremental) {
+            refuse(incremental, "not a real directory (a link?)");
+            continue;
+        }
+        if !is_cargo_profile(&profile) {
+            refuse(
+                incremental,
+                "no cargo `.fingerprint/` and `build/` next to it",
+            );
+            continue;
+        }
+        for path in sorted(&incremental) {
+            if sweep_allowed(t, &path) {
+                items.push(Item::new(path, ItemKind::SweepEntry, None));
+            } else if path.file_name().is_some_and(is_crate_entry_name) {
+                refuse(
+                    path,
+                    "not a real directory reached through real directories",
+                );
+            } else {
+                refuse(path, "not a `<crate>-<hash>` dir");
+            }
+        }
+    }
+    (items, refused)
+}
+
+/// What the descriptor-anchored walk found in one target.
+///
+/// The walk runs beside main's planner ([`sweep_candidates`]) and can only
+/// remove candidates from it: apply selects nothing when either walk vetoes
+/// the target, and otherwise only the candidates both walks found (same path,
+/// same identity). A gap in this walk can therefore never add a candidate.
+struct Walk {
+    /// Candidates that passed, measured through descriptors.
+    items: Vec<Item>,
+    /// Paths it refused (links, non-targets, failures), with the reason.
+    refused: Vec<Refused>,
+    /// Why the whole target is left alone, when any part of the walk failed
+    /// or changed: a read or open error, a vanished or replaced entry, a
+    /// candidate that can't be measured. Never treated as an absence or as
+    /// a normal exclusion.
+    veto: Option<String>,
+}
+
+impl Walk {
+    fn refuse(&mut self, path: PathBuf, reason: String) {
+        self.refused.push(Refused { path, reason });
+    }
+
+    /// A failure or a change at `path`: refused with its real reason, and
+    /// the target is left alone.
+    fn fail(&mut self, path: PathBuf, reason: String) {
+        if self.veto.is_none() {
+            self.veto = Some(format!("{}: {reason}", path.display()));
+        }
+        self.refuse(path, reason);
+    }
+}
+
+/// An injected failure of the walk at `site` (debug builds, the contract
+/// tests).
+fn walk_fault(site: &str) -> io::Result<()> {
+    if crate::fault::active(site) {
+        return Err(io::Error::other(format!("injected {site} failure")));
+    }
+    Ok(())
+}
+
+/// The names in `dir` (at `path`) in order, each with the inode that the
+/// listing gave it; a failed listing fails the walk.
+fn walk_names(
+    walk: &mut Walk,
+    dir: &crate::fsat::Dir,
+    path: &Path,
+) -> Option<Vec<(std::ffi::OsString, u64)>> {
+    match walk_fault("sweep-walk-list").and_then(|()| dir.entries()) {
+        Ok(mut names) => {
+            names.sort();
+            Some(names)
+        }
+        Err(e) => {
+            walk.fail(path.to_path_buf(), format!("could not be listed: {e}"));
+            None
+        }
+    }
+}
+
+/// The stat of `name`, which was just listed in `dir` with the inode `ino`:
+/// gone, unreadable, or not the listed inode is a failure (the entry changed
+/// or can't be read), not an absence.
+fn walk_stat(
+    walk: &mut Walk,
+    dir: &crate::fsat::Dir,
+    name: &std::ffi::OsStr,
+    ino: u64,
+    path: &Path,
+) -> Option<crate::fsat::Stat> {
+    // Debug builds, the contract tests: a listed inode that is not the stat's.
+    let ino = if crate::fault::active("sweep-walk-ino") {
+        ino ^ 1
+    } else {
+        ino
+    };
+    let stat = walk_fault("sweep-walk-stat").and_then(|()| {
+        if crate::fault::active("sweep-walk-gone") {
+            return Ok(None);
+        }
+        dir.stat(name)
+    });
+    match stat {
+        Ok(Some(st)) if ino == 0 || ino == st.ids.1 => Some(st),
+        Ok(Some(_)) => {
+            walk.fail(
+                path.to_path_buf(),
+                "replaced while it was planned (its inode is not the listed one)".to_owned(),
+            );
+            None
+        }
+        Ok(None) => {
+            walk.fail(
+                path.to_path_buf(),
+                "vanished while it was planned".to_owned(),
+            );
+            None
+        }
+        Err(e) => {
+            walk.fail(path.to_path_buf(), format!("could not be read: {e}"));
+            None
+        }
+    }
+}
+
+/// Whether the optional entry `name` is in `dir`: `ENOENT` is a true
+/// absence, any other error fails the walk.
+fn walk_present(
+    walk: &mut Walk,
+    dir: &crate::fsat::Dir,
+    name: &str,
+    path: &Path,
+) -> Option<crate::fsat::Stat> {
+    match walk_fault("sweep-walk-probe").and_then(|()| dir.stat(std::ffi::OsStr::new(name))) {
+        Ok(st) => st,
+        Err(e) => {
+            walk.fail(path.join(name), format!("could not be read: {e}"));
+            None
+        }
+    }
+}
+
+/// Opens the real dir `name` of `dir` (no link), and checks the descriptor
+/// against `st`. A failure to open or read, or a changed identity, fails the
+/// walk.
+fn walk_open(
+    walk: &mut Walk,
+    dir: &crate::fsat::Dir,
+    name: &std::ffi::OsStr,
+    st: crate::fsat::Stat,
+    path: &Path,
+) -> Option<crate::fsat::Dir> {
+    match walk_fault("sweep-walk-open").and_then(|()| dir.child(name)) {
+        Ok(child) => match child.self_stat() {
+            Ok(own) if own.ids == st.ids => Some(child),
+            Ok(_) => {
+                walk.fail(path.to_path_buf(), "changed while it was opened".to_owned());
+                None
+            }
+            Err(e) => {
+                walk.fail(path.to_path_buf(), format!("could not be read: {e}"));
+                None
+            }
+        },
+        Err(e) => {
+            walk.fail(path.to_path_buf(), format!("could not be opened: {e}"));
+            None
+        }
+    }
+}
+
+/// The one reason that is a plain exclusion, not a disagreement: the dir
+/// above a profile is not named like a built-in target.
+const NOT_BUILTIN: &str = "not under a built-in target name: not on the allowlist";
+
+/// What the dir above a profile is, for the walk.
+enum Layout {
+    /// `T` itself, or a dir named like a built-in target.
+    Builtin,
+    /// A dir whose name is not a built-in target name (a plain exclusion).
+    NotBuiltin,
+    /// A built-in name that holds this target-root marker: not a target dir.
+    TargetRoot(&'static str),
+}
+
+/// Whether `name` is a built-in rustc target name ([`TRIPLES`]).
+fn is_builtin_target_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| TRIPLES.contains(&n))
+}
+
+/// The candidates of one profile dir `pdir` (at `profile`): the crate dirs of
+/// its `incremental/`, measured. `layout`: what the dir above it is.
+fn walk_profile(walk: &mut Walk, profile: &Path, pdir: &crate::fsat::Dir, layout: &Layout) {
+    let Some(inc) = walk_present(walk, pdir, "incremental", profile) else {
+        return;
+    };
+    let incremental = profile.join("incremental");
+    if !inc.is_dir || inc.is_link {
+        walk.refuse(incremental, "not a real directory (a link?)".to_owned());
+        return;
+    }
+    let mut is_profile = true;
+    for name in [".fingerprint", "build"] {
+        match walk_present(walk, pdir, name, profile) {
+            Some(st) if st.is_dir && !st.is_link => {}
+            _ => is_profile = false,
+        }
+    }
+    if walk.veto.is_some() {
+        return;
+    }
+    if !is_profile {
+        walk.refuse(
+            incremental,
+            "no cargo `.fingerprint/` and `build/` next to it".to_owned(),
+        );
+        return;
+    }
+    let Some(incdir) = walk_open(
+        walk,
+        pdir,
+        std::ffi::OsStr::new("incremental"),
+        inc,
+        &incremental,
+    ) else {
+        return;
+    };
+    let Some(names) = walk_names(walk, &incdir, &incremental) else {
+        return;
+    };
+    for (name, ino) in names {
+        let path = incremental.join(&name);
+        if name.to_str().is_none() || !is_crate_entry_name(&name) {
+            continue;
+        }
+        let Some(st) = walk_stat(walk, &incdir, &name, ino, &path) else {
+            return;
+        };
+        if !st.is_dir || st.is_link {
+            continue;
+        }
+        match layout {
+            Layout::Builtin => {}
+            Layout::NotBuiltin => {
+                walk.refuse(path, NOT_BUILTIN.to_owned());
+                continue;
+            }
+            Layout::TargetRoot(marker) => {
+                walk.refuse(
+                    path,
+                    format!("a target root of its own: {marker} is in the dir above"),
+                );
+                continue;
+            }
+        }
+        // The stat that was checked against the listing goes down into the
+        // measure: no second stat by name.
+        match measure_stat(
+            &incdir,
+            &name,
+            st,
+            &path,
+            0,
+            SWEEP_WALK,
+            &mut Work::new(SWEEP_WALK.max_entries),
+            &mut |_| {},
+        ) {
+            Ok(_) if crate::fault::active("sweep-walk-skip") => {
+                // Debug builds, the contract tests: a candidate that the
+                // walk does not report, though main's planner has it.
+            }
+            Ok(mut measure) => {
+                // Debug builds, the contract tests: an identity that is not
+                // the one main's planner saw.
+                if crate::fault::active("sweep-walk-ids") {
+                    measure.ids.1 ^= 1;
+                }
+                if crate::fault::active("sweep-walk-largest") {
+                    measure.largest = 1 << 50;
+                }
+                walk.items.push(Item::measured(path, measure));
+            }
+            Err(failure) => {
+                walk.fail(failure.path, failure.reason);
+                return;
+            }
+        }
+    }
+}
+
+/// The descriptor-anchored walk of `t`: from `t` down through checked dir
+/// descriptors, no link followed, at most five descriptors open at once.
+fn sweep_walk(t: &Path) -> Walk {
+    let mut walk = Walk {
+        items: Vec::new(),
+        refused: Vec::new(),
+        veto: None,
+    };
+    let tdir = match walk_fault("sweep-walk-target").and_then(|()| crate::fsat::Dir::open(t)) {
+        Ok(dir) => dir,
+        Err(e) => {
+            walk.fail(t.to_path_buf(), format!("could not be opened: {e}"));
+            return walk;
+        }
+    };
+    let Some(firsts) = walk_names(&mut walk, &tdir, t) else {
+        return walk;
+    };
+    for (first, first_ino) in firsts {
+        let first_path = t.join(&first);
+        let Some(st) = walk_stat(&mut walk, &tdir, &first, first_ino, &first_path) else {
+            return walk;
+        };
+        if st.is_link {
+            walk.refuse(first_path, "a link: not on the allowlist".to_owned());
+            continue;
+        }
+        if !st.is_dir {
+            continue;
+        }
+        let Some(fdir) = walk_open(&mut walk, &tdir, &first, st, &first_path) else {
+            return walk;
+        };
+        // `T/<profile>/incremental/<crate>-<hash>`.
+        walk_profile(&mut walk, &first_path, &fdir, &Layout::Builtin);
+        if walk.veto.is_some() {
+            return walk;
+        }
+        // `T/<triple>/<profile>/incremental/<crate>-<hash>`: the first dir
+        // is named like a built-in target, and is not a target root.
+        let mut layout = if is_builtin_target_name(&first) {
+            Layout::Builtin
+        } else {
+            Layout::NotBuiltin
+        };
+        for marker in ["CACHEDIR.TAG", ".rustc_info.json"] {
+            // (Debug builds, the contract tests: a marker that only this
+            // walk sees.)
+            let seen = walk_present(&mut walk, &fdir, marker, &first_path).is_some()
+                || crate::fault::active("sweep-walk-marker");
+            if seen && is_builtin_target_name(&first) {
+                layout = Layout::TargetRoot(marker);
+            }
+        }
+        if walk.veto.is_some() {
+            return walk;
+        }
+        let Some(seconds) = walk_names(&mut walk, &fdir, &first_path) else {
+            return walk;
+        };
+        for (second, second_ino) in seconds {
+            let second_path = first_path.join(&second);
+            let Some(sst) = walk_stat(&mut walk, &fdir, &second, second_ino, &second_path) else {
+                return walk;
+            };
+            if sst.is_link {
+                walk.refuse(second_path, "a link: not on the allowlist".to_owned());
+                continue;
+            }
+            if !sst.is_dir {
+                continue;
+            }
+            let Some(sdir) = walk_open(&mut walk, &fdir, &second, sst, &second_path) else {
+                return walk;
+            };
+            walk_profile(&mut walk, &second_path, &sdir, &layout);
+            if walk.veto.is_some() {
+                return walk;
+            }
+        }
+        if walk.veto.is_some() {
+            return walk;
+        }
+    }
+    walk
+}
+
+/// Adds `more` to `refused`, but not a path with the same reason twice.
+fn merge_refused(refused: &mut Vec<Refused>, more: Vec<Refused>) {
+    for r in more {
+        if !refused
+            .iter()
+            .any(|x| x.path == r.path && x.reason == r.reason)
+        {
+            refused.push(r);
+        }
+    }
+}
+
+/// What main's planner and the descriptor-anchored walk both found: a
+/// candidate of main's planner stays only when the walk found the same path
+/// with the same identity. A candidate that the walk left out only because
+/// the dir above it is not named like a built-in target ([`NOT_BUILTIN`]) is
+/// refused with that reason. Any other difference between the two walks (the
+/// same path with another identity, a path that the walk refused for another
+/// reason, such as a marker that only it saw, or a path that it did not see)
+/// is a detected change: the whole target is left alone, with the path and
+/// the real cause. (A walk that vetoed is handled before this.)
+fn intersect(
+    items: Vec<Item>,
+    refused: &mut Vec<Refused>,
+    walk: Walk,
+) -> Result<Vec<Item>, String> {
+    let mut kept = Vec::new();
+    let mut change = None;
+    for item in items {
+        let (path, reason) = match walk.items.iter().find(|f| f.path == item.path) {
+            Some(found) if found.ids == item.ids => {
+                kept.push(found.clone());
+                continue;
+            }
+            Some(_) => (
+                item.path,
+                "changed between the two walks (another identity)".to_owned(),
+            ),
+            None => match walk.refused.iter().find(|r| r.path == item.path) {
+                Some(r) if r.reason == NOT_BUILTIN => {
+                    refused.push(Refused {
+                        path: item.path,
+                        reason: r.reason.clone(),
+                    });
+                    continue;
+                }
+                Some(r) => (item.path, r.reason.clone()),
+                None => (
+                    item.path,
+                    "not found by the descriptor-anchored walk".to_owned(),
+                ),
+            },
+        };
+        change.get_or_insert_with(|| format!("{}: {reason}", path.display()));
+        refused.push(Refused { path, reason });
+    }
+    merge_refused(refused, walk.refused);
+    change.map_or(Ok(kept), Err)
+}
+
+/// The incremental sweep's plan for `entry` (see [`Options::incremental`]):
+/// a trim of its allowlisted crate dirs, or nothing. A busy or failed
+/// worktree, an unmanaged target, or a target in another state is left.
+fn plan_incremental(
+    entry: &Entry,
+    cfg: &Config,
+    managed: &Result<Evidence, String>,
+) -> (Action, Vec<Item>, Option<String>, Vec<Refused>) {
+    let nothing = |reason: &str| Action::Nothing {
+        reason: reason.to_owned(),
+    };
+    if entry.pending.is_some() || entry.state != "active" {
+        let reason = format!("state {}", entry.state);
+        return (nothing(&reason), Vec::new(), None, Vec::new());
+    }
+    match managed {
+        Err(why) => {
+            // A failed walk of the target (an unreadable dir, too many
+            // entries) leaves the whole target alone, and says why, with
+            // the real reason, in the plan and in the refused paths.
+            if why.starts_with("walk") {
+                // `walk <dir>: <error>`, or `walk-too-large` (the target).
+                let reason = match why.strip_prefix("walk ") {
+                    Some(rest) => format!("left alone: {rest}"),
+                    None => format!("left alone: {}: {why}", entry.target.display()),
+                };
+                let refused = vec![Refused {
+                    path: entry.target.clone(),
+                    reason: why.clone(),
+                }];
+                return (nothing(&reason), Vec::new(), None, refused);
+            }
+            let reason = format!("unmanaged ({why})");
+            return (nothing(&reason), Vec::new(), None, Vec::new());
+        }
+        Ok(Evidence::Hints(state @ (State::Busy | State::Failed))) => {
+            let reason = format!("hint {state:?}").to_lowercase();
+            return (nothing(&reason), Vec::new(), None, Vec::new());
+        }
+        Ok(_) => {}
+    }
+    let (items, mut refused) = sweep_candidates(&entry.target);
+    let bytes = items.iter().map(|i| i.bytes).sum();
+    // (Main's first look, on its own measure: the reason is decided again
+    // below, on the candidates that passed both walks.)
+    if sweep_reason(entry, cfg, bytes).is_none() {
+        return (
+            nothing("recently built, and under the incremental cap"),
+            Vec::new(),
+            None,
+            refused,
+        );
+    }
+    if items.is_empty() {
+        return (nothing("no incremental data"), Vec::new(), None, refused);
+    }
+    // A file larger than a batch or a day's cap is never deleted
+    // (`crate::pace`): leave the target, so nothing waits aside for good.
+    let limits = Limits::from_config(&cfg.prune).0;
+    let most = limits.batch_bytes.min(limits.day_bytes);
+    // A file that can't be measured (a change, an error, too deep) leaves the
+    // target alone, as an oversized one does.
+    let mut largest = 0u64;
+    for item in &items {
+        match largest_file(&item.path) {
+            // The walk must have seen the candidate that was measured.
+            Ok((bytes, ids)) if Some(ids) == item.ids => largest = largest.max(bytes),
+            Ok(_) => {
+                let reason = "the walk saw another entry than the candidate".to_owned();
+                refused.push(Refused {
+                    path: item.path.clone(),
+                    reason: reason.clone(),
+                });
+                let why = format!("left alone: {}: {reason}", item.path.display());
+                return (nothing(&why), Vec::new(), None, refused);
+            }
+            Err(failure) => {
+                let reason = format!("left alone: {}: {}", failure.path.display(), failure.reason);
+                refused.push(Refused {
+                    path: failure.path,
+                    reason: failure.reason,
+                });
+                return (nothing(&reason), Vec::new(), None, refused);
+            }
+        }
+    }
+    if largest > most {
+        let reason = format!(
+            "a file of {largest} bytes is larger than a batch or a day's cap ({most} bytes, \
+             [prune] incremental_batch_gib and incremental_day_gib)"
+        );
+        return (nothing(&reason), Vec::new(), None, refused);
+    }
+    // The descriptor-anchored walk beside main's planner: it can
+    // only remove candidates. A veto of either walk leaves the target alone;
+    // else only what both walks found is selected.
+    let walk = sweep_walk(&entry.target);
+    // A walk that failed vetoes first: its real refusals (the failing path
+    // and cause) go into the plan and the worker event as they are, not as
+    // a generic "not found" for each candidate that it never reached.
+    if let Some(why) = walk.veto.clone() {
+        merge_refused(&mut refused, walk.refused);
+        let reason = format!("left alone: {why}");
+        return (nothing(&reason), Vec::new(), None, refused);
+    }
+    let items = match intersect(items, &mut refused, walk) {
+        Ok(items) => items,
+        Err(why) => {
+            let reason = format!("left alone: {why}");
+            return (nothing(&reason), Vec::new(), None, refused);
+        }
+    };
+    if items.is_empty() {
+        return (
+            nothing("no candidate passed both walks"),
+            Vec::new(),
+            None,
+            refused,
+        );
+    }
+    // A ferric target marker inside a candidate (another target root, or one
+    // not registered yet) leaves the target alone, before anything is
+    // selected (a dry run too). The lookup is descriptor-relative, fails
+    // closed, and expects the candidate that was measured.
+    let mut clean: Vec<PathBuf> = Vec::new();
+    let mut work = Work::new(0);
+    for item in &items {
+        if holds_marker(&item.path, item.ids, &mut work)
+            || marker_between(&entry.target, &item.path, &mut work, &mut clean)
+        {
+            let reason = "a ferric target marker is inside it, or it changed or could not be \
+                          checked"
+                .to_owned();
+            refused.push(Refused {
+                path: item.path.clone(),
+                reason: reason.clone(),
+            });
+            let why = format!("left alone: {}: {reason}", item.path.display());
+            return (nothing(&why), Vec::new(), None, refused);
+        }
+    }
+    // The cap and the oversize veto again, with the bytes and the largest
+    // file of only the candidates that passed BOTH walks (each bound to the
+    // entry it measured): what the first measure saw of a candidate that was
+    // swapped out does not decide.
+    let bytes = items.iter().map(|i| i.bytes).sum();
+    let Some(why) = sweep_reason(entry, cfg, bytes) else {
+        return (
+            nothing("recently built, and under the incremental cap"),
+            Vec::new(),
+            None,
+            refused,
+        );
+    };
+    let largest = items.iter().map(|i| i.largest).max().unwrap_or(0);
+    if largest > most {
+        let reason = format!(
+            "a file of {largest} bytes is larger than a batch or a day's cap ({most} bytes, \
+             [prune] incremental_batch_gib and incremental_day_gib)"
+        );
+        return (nothing(&reason), Vec::new(), None, refused);
+    }
+    (Action::Trim, items, Some(why), refused)
+}
+
+fn plan_one(entry: &Entry, cfg: &Config, hints: Option<&Hints>, options: &Options) -> Plan {
+    let managed = managed(entry, cfg, hints, true);
+    if options.incremental {
+        let (action, items, why, refused) = plan_incremental(entry, cfg, &managed);
+        let bytes = items.iter().map(|i| i.bytes).sum();
+        return Plan {
+            id: entry.id.clone(),
+            target: entry.target.clone(),
+            worktree: entry.worktree.clone(),
+            managed,
+            action,
+            items,
+            why,
+            refused,
+            bytes,
+            seen: Seen {
+                generation: entry.generation,
+                state: entry.state.clone(),
+                ids: target::ids(&entry.target),
+                last_used_ms: entry.last_used_ms,
+                incremental: true,
+            },
+            seal: 0,
+        }
+        .sealed();
+    }
+    let explicit = options.target.is_some();
+    let nothing = |reason: &str| Action::Nothing {
+        reason: reason.to_owned(),
+    };
+    let (action, items) = if entry.pending.is_some() || entry.state != "active" {
+        (nothing(&format!("state {}", entry.state)), Vec::new())
+    } else {
+        match &managed {
+            Err(why) => (nothing(&format!("unmanaged ({why})")), Vec::new()),
+            Ok(Evidence::Hints(State::Surplus)) => (Action::Delete, Vec::new()),
+            Ok(Evidence::Hints(State::Recyclable)) => {
+                (Action::Trim, trim_items(&entry.target, cfg, true))
+            }
+            Ok(Evidence::Hints(State::Live | State::Unknown)) => {
+                (Action::Trim, trim_items(&entry.target, cfg, false))
+            }
+            Ok(Evidence::Hints(state @ (State::Busy | State::Failed))) => (
+                nothing(&format!("hint {state:?}").to_lowercase()),
+                Vec::new(),
+            ),
+            Ok(Evidence::ManagedRoots) => {
+                let idle_ms = now_ms().saturating_sub(entry.last_used_ms);
+                let idle_enough = idle_ms >= cfg.prune.delete_idle_days.saturating_mul(86_400_000);
+                if explicit && options.delete && idle_enough {
+                    (Action::Delete, Vec::new())
+                } else {
+                    (Action::Trim, trim_items(&entry.target, cfg, false))
+                }
+            }
+        }
+    };
+    let action = match action {
+        Action::Trim if items.is_empty() => nothing("nothing to trim"),
+        other => other,
+    };
+    let bytes = match action {
+        Action::Delete => allocated(&entry.target),
+        Action::Trim => items.iter().map(|i| i.bytes).sum(),
+        Action::Nothing { .. } => 0,
+    };
+    Plan {
+        id: entry.id.clone(),
+        target: entry.target.clone(),
+        worktree: entry.worktree.clone(),
+        managed,
+        action,
+        items,
+        why: None,
+        refused: Vec::new(),
+        bytes,
+        seen: Seen {
+            generation: entry.generation,
+            state: entry.state.clone(),
+            ids: target::ids(&entry.target),
+            last_used_ms: entry.last_used_ms,
+            incremental: false,
+        },
+        seal: 0,
+    }
+    .sealed()
+}
+
+/// Kache's `target-use.lock` in its store, taken exclusive with the same
+/// brief, bounded retry as the lease (10 tries, 20 ms apart): a child that
+/// a fork gave a copy of the lock, until it execs, doesn't count as a Kache
+/// build. `Ok(None)`: a Kache build holds it.
+fn kache_lock(home: &Home) -> io::Result<Option<File>> {
+    let path = home.kache_store().join("target-use.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    for attempt in 0..10 {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(TryLockError::WouldBlock) if attempt < 9 => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a profile's `.cargo-lock` under `root` is held (a cargo builds
+/// there). It looks in every real directory at depths 1 to 3 (`T/<p>`,
+/// `T/<x>/<p>`, and `T/<lane>/<triple>/<p>`, as rust-analyzer or Kache's
+/// `check` lane with a target triple use), bounded. A lock that isn't
+/// there is not held. One that can't be opened as a regular file, without
+/// blocking and never through a symlink, is an error: the caller then
+/// treats the target as in use.
+/// The dirs are read through descriptors (no link), streamed, and each
+/// listing is charged to `work`. A dir that can't be read, or the limit, is an
+/// error: the caller leaves the target (a read error is never "no lock").
+fn cargo_lock_held_charged(root: &Path, work: &mut Work) -> io::Result<bool> {
+    for rel in cargo_lock_dirs(root, work)? {
+        let Some(file) = open_regular(&root.join(&rel).join(".cargo-lock"))? else {
+            continue;
+        };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(true),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// The dirs (relative to `root`) that a profile's `.cargo-lock` can be in:
+/// every real dir at depths 1 to 3, read through descriptors (no link) and
+/// charged to `work`, sorted. A dir that can't be read, or the limit, is an
+/// error.
+fn cargo_lock_dirs(root: &Path, work: &mut Work) -> io::Result<Vec<PathBuf>> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut level: Vec<PathBuf> = vec![PathBuf::new()];
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for rel in &level {
+            let dir = crate::fsat::Dir::open_under(root, rel)?;
+            // Streamed: each entry is checked as it is read, and only the
+            // dirs are kept.
+            #[cfg(debug_assertions)]
+            let fail_read = crate::fault::active("lock-scan-readdir-error");
+            #[cfg(not(debug_assertions))]
+            let fail_read = false;
+            work.visit_checked(&dir, fail_read, &mut |name| {
+                // (Debug builds, the contract tests: an error from the
+                // visitor after a good open.)
+                #[cfg(debug_assertions)]
+                if crate::fault::active("lock-scan-list-error") {
+                    return Err(io::Error::other("injected listing error"));
+                }
+                match dir.stat(name)? {
+                    Some(st) if st.is_dir && !st.is_link => next.push(rel.join(name)),
+                    _ => {}
+                }
+                Ok(())
+            })?;
+        }
+        if dirs.len() + next.len() > 50_000 {
+            return Err(io::Error::other("too many directories to check"));
+        }
+        dirs.extend(next.iter().cloned());
+        level = next;
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+/// Opens `path` for reading without blocking (`O_NONBLOCK`: a FIFO with no
+/// writer can't hang a pruner that holds the locks) and never through a
+/// symlink (`O_NOFOLLOW`), and requires a regular file. `Ok(None)`: no
+/// such entry.
+///
+/// # Errors
+///
+/// It can't be opened, or it isn't a regular file.
+pub(crate) fn open_regular(path: &Path) -> io::Result<Option<File>> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other(format!(
+            "{} isn't a regular file",
+            path.display()
+        )));
+    }
+    Ok(Some(file))
+}
+
+/// The paths a process scan looks under: symlink items are left out. A
+/// symlink is never a process's executable or cwd, and a dangling one (a
+/// `.dSYM` link whose target a pass already trimmed) can't be resolved,
+/// which would stop every trim of the target.
+fn scan_roots<'a>(paths: impl Iterator<Item = &'a Path>) -> Vec<&'a Path> {
+    paths
+        .filter(|path| !fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()))
+        .collect()
+}
+
+fn emit_action(home: &Home, plan: &Plan, action: &str, path: &Path, bytes: u64, result: &Outcome) {
+    crate::events::emit(
+        home,
+        "prune.action",
+        serde_json::json!({
+            "target": plan.target.display().to_string(),
+            "action": action,
+            "path": path.display().to_string(),
+            "bytes": bytes,
+            "result": result,
+        }),
+    );
+}
+
+/// The longest file name that the file systems ferric runs on take (bytes).
+const ASIDE_NAME_MAX: usize = 255;
+
+/// The most distinct parent dirs the pass keeps open at once (one descriptor
+/// each, plus at most two while it opens a chain). A target with more than
+/// this many dirs that hold candidates fails closed: it waits for the next
+/// pass. (Debug builds, the contract tests: `FERRIC_TEST_PARENT_CAP`.)
+const MAX_PARENT_DIRS: usize = 64;
+
+fn parent_cap() -> usize {
+    #[cfg(debug_assertions)]
+    if let Some(cap) = std::env::var("FERRIC_TEST_PARENT_CAP")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        return cap;
+    }
+    MAX_PARENT_DIRS
+}
+
+/// One dir that holds candidates, kept open.
+struct HeldParent {
+    rel: PathBuf,
+    ids: (u64, u64),
+    dir: std::rc::Rc<crate::fsat::Dir>,
+}
+
+/// The pass under the locks: ONE descriptor-bound walk per target,
+/// with one budget (`work`). It opens the chain of each candidate's parent
+/// once from the target (no link, each ancestor identity-checked), lists each
+/// ancestor of a sweep for a marker (once per identity and mtime, and checks it
+/// is still at its name after the read), shares the parent dirs (so a target
+/// keeps one descriptor per parent, not one per candidate), and the caller
+/// renames through those verified parents. [`Pass::finish`] checks that every
+/// parent is still at its path before anything is recorded.
+struct Pass<'w> {
+    target: PathBuf,
+    root: crate::fsat::Dir,
+    work: &'w mut Work,
+    /// Ancestor dirs that were listed with no marker: by identity and mtime,
+    /// never by path.
+    clean: Vec<((u64, u64), SystemTime)>,
+    parents: Vec<HeldParent>,
+    cap: usize,
+    sweep: bool,
+    /// The cap was reached: the whole target waits (in both trim modes).
+    capped: bool,
+}
+
+impl<'w> Pass<'w> {
+    fn new(
+        target: &Path,
+        work: &'w mut Work,
+        sweep: bool,
+        sealed: Option<(u64, u64)>,
+    ) -> Result<Pass<'w>, String> {
+        let root = crate::fsat::Dir::open(target)
+            .map_err(|e| format!("the target can't be opened: {e}"))?;
+        // The root that the pass binds to is the one that the plan sealed (the
+        // seal check ran before the lock-tree and process scans).
+        let root_ids = root
+            .self_stat()
+            .map_err(|e| format!("the target can't be read: {e}"))?
+            .ids;
+        if sealed != Some(root_ids) {
+            return Err("the target is not the dir that the plan sealed".to_owned());
+        }
+        Ok(Pass {
+            target: target.to_path_buf(),
+            root,
+            work,
+            clean: Vec::new(),
+            parents: Vec::new(),
+            cap: parent_cap(),
+            sweep,
+            capped: false,
+        })
+    }
+
+    /// The parent dir of the candidate `path`, opened through its chain.
+    fn parent_of(&mut self, path: &Path) -> Result<std::rc::Rc<crate::fsat::Dir>, String> {
+        let parent = path.parent().ok_or("no parent directory")?;
+        let rel = parent
+            .strip_prefix(&self.target)
+            .map_err(|_| "outside the target".to_owned())?;
+        let mut names: Vec<&std::ffi::OsStr> = Vec::new();
+        for part in rel.components() {
+            match part {
+                std::path::Component::Normal(name) => names.push(name),
+                _ => return Err("not below the target".to_owned()),
+            }
+        }
+        let mut owned: Option<crate::fsat::Dir> = None;
+        let mut at = self.target.clone();
+        for name in names {
+            at.push(name);
+            let base = owned.as_ref().unwrap_or(&self.root);
+            let child = Pass::step(
+                base,
+                name,
+                &at,
+                self.sweep,
+                &mut self.clean,
+                &mut *self.work,
+            )?;
+            owned = Some(child);
+        }
+        let dir = match owned {
+            Some(dir) => dir,
+            None => crate::fsat::Dir::open(&self.target)
+                .map_err(|e| format!("the target can't be opened: {e}"))?,
+        };
+        let ids = dir
+            .self_stat()
+            .map_err(|e| format!("{} can't be read: {e}", parent.display()))?
+            .ids;
+        if let Some(held) = self.parents.iter().find(|h| h.ids == ids) {
+            return Ok(held.dir.clone());
+        }
+        if self.parents.len() >= self.cap {
+            self.capped = true;
+            return Err(format!(
+                "more than {} dirs hold candidates (one descriptor each): left for the next pass",
+                self.cap
+            ));
+        }
+        let dir = std::rc::Rc::new(dir);
+        self.parents.push(HeldParent {
+            rel: rel.to_path_buf(),
+            ids,
+            dir: dir.clone(),
+        });
+        Ok(dir)
+    }
+
+    /// One step down a candidate's chain: `name` of `base` is a real dir that
+    /// stays the same dir while it is opened, and (in a sweep) holds no ferric
+    /// target marker: listed once per identity and mtime, and still at its
+    /// name after the read. A dir whose time changed since it was listed is
+    /// listed again.
+    fn step(
+        base: &crate::fsat::Dir,
+        name: &std::ffi::OsStr,
+        at: &Path,
+        sweep: bool,
+        clean: &mut Vec<((u64, u64), SystemTime)>,
+        work: &mut Work,
+    ) -> Result<crate::fsat::Dir, String> {
+        let st = match base.stat(name) {
+            Ok(Some(st)) if st.is_dir && !st.is_link => st,
+            Ok(_) => return Err(format!("{} is not a real dir", at.display())),
+            Err(e) => return Err(format!("{} can't be read: {e}", at.display())),
+        };
+        let child = base
+            .child(name)
+            .map_err(|e| format!("{} can't be opened: {e}", at.display()))?;
+        let own = child
+            .self_stat()
+            .map_err(|e| format!("{} can't be read: {e}", at.display()))?;
+        if own.ids != st.ids {
+            return Err(format!("{} changed while it was opened", at.display()));
+        }
+        if sweep && !clean.contains(&(own.ids, own.mtime)) {
+            let entries = work
+                .list(&child)
+                .map_err(|e| format!("{} can't be listed: {e}", at.display()))?;
+            if entries.iter().any(|(entry, _)| is_marker_name(entry)) {
+                return Err(format!("a ferric target marker is in {}", at.display()));
+            }
+            // Still the same dir at its name after the read.
+            match base.stat(name) {
+                Ok(Some(now)) if now.ids == st.ids && now.mtime == own.mtime => {}
+                _ => return Err(format!("{} changed while it was listed", at.display())),
+            }
+            clean.push((own.ids, own.mtime));
+        }
+        Ok(child)
+    }
+
+    /// The last step before the record.
+    ///
+    /// INVARIANT: every read in `finish` goes through descriptors that are
+    /// chained by identity from ONE verified root (`self.root`, the target as
+    /// the pass opened it), and the root and each kept parent are compared
+    /// again LAST (`check_parents`: the target is opened again by its path and
+    /// must be that same root, and each kept parent below it the same dir).
+    ///
+    /// The reads, in this order: (1) each walked candidate is looked up again
+    /// (through its kept parent); (2) a dir candidate's marker walk follows
+    /// (both modes); (3) in a sweep only, the ancestors of every kept parent
+    /// are read from the root, and the chain must end at the kept parent's
+    /// identity; (4) the root and the kept parents are compared. A marker, or
+    /// a read that cannot finish, leaves the whole target.
+    fn finish(&mut self, walked: &[Walked<'_>]) -> Result<(), String> {
+        self.check_parents()?;
+        // 1 and 2: each candidate is looked up, then its marker walk reads the
+        // entry that the lookup verified. These are the long reads: first.
+        for walk in walked {
+            self.read_candidate(walk)?;
+        }
+        crate::fault::pause("prune.finish-candidates");
+        // 3: in a sweep, the ancestors, after the long reads (a marker that
+        // came during them is found here). Mostly stats: a dir is listed again
+        // only when its time changed.
+        if self.sweep {
+            for held in &self.parents {
+                let mut owned: Option<crate::fsat::Dir> = None;
+                let mut at = self.target.clone();
+                for part in held.rel.components() {
+                    let std::path::Component::Normal(name) = part else {
+                        return Err("not below the target".to_owned());
+                    };
+                    at.push(name);
+                    let base = owned.as_ref().unwrap_or(&self.root);
+                    let child =
+                        Pass::step(base, name, &at, true, &mut self.clean, &mut *self.work)?;
+                    owned = Some(child);
+                }
+                // The chain that was read ends at the kept parent.
+                if let Some(end) = &owned
+                    && end.self_stat().map(|s| s.ids).ok() != Some(held.ids)
+                {
+                    return Err(format!(
+                        "{} is not the dir that was checked",
+                        held.rel.display()
+                    ));
+                }
+            }
+        }
+        crate::fault::pause("prune.finish-reads");
+        // 4, the last step: nothing that ran above can have moved a kept
+        // parent without this finding it.
+        self.check_parents()
+    }
+
+    /// The final read of one walked candidate. A missing entry, a failed
+    /// lookup, a link or another identity is a veto, and the dir that the
+    /// marker walk reads is the entry that this lookup verified. An entry that
+    /// is not a dir (an aged `.dsym.tar`, say) has no marker walk.
+    fn read_candidate(&mut self, walk: &Walked<'_>) -> Result<(), String> {
+        let planned = format!("{} is not the planned entry", walk.path.display());
+        // (Debug builds, the contract tests: the lookup fails.)
+        #[cfg(debug_assertions)]
+        let looked = if crate::fault::active("finish-lookup-error") {
+            Err(io::Error::other("injected lookup error"))
+        } else {
+            walk.dir.stat(walk.name)
+        };
+        #[cfg(not(debug_assertions))]
+        let looked = walk.dir.stat(walk.name);
+        let st = match looked {
+            Ok(Some(st)) => st,
+            Ok(None) => return Err(format!("{} is gone", walk.path.display())),
+            Err(error) => {
+                return Err(format!(
+                    "{} can't be read again: {error}",
+                    walk.path.display()
+                ));
+            }
+        };
+        if st.is_link || Some(st.ids) != walk.ids {
+            return Err(planned);
+        }
+        if !st.is_dir {
+            return Ok(());
+        }
+        if marker_through(walk.dir, walk.name, walk.ids, self.work, &mut |_| {}) {
+            return Err(format!(
+                "a ferric target marker is inside {}, or it can't be checked again",
+                walk.path.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// The root and every kept parent are what their paths name now: the
+    /// target is opened again and must be the root that the pass opened, and
+    /// each kept parent is opened below that root again.
+    fn check_parents(&self) -> Result<(), String> {
+        let root_ids = self
+            .root
+            .self_stat()
+            .map_err(|e| format!("the target can't be read: {e}"))?
+            .ids;
+        let again_root = crate::fsat::Dir::open(&self.target)
+            .map_err(|e| format!("the target can't be opened again: {e}"))?;
+        let again_ids = again_root
+            .self_stat()
+            .map_err(|e| format!("the target can't be read again: {e}"))?
+            .ids;
+        if again_ids != root_ids {
+            return Err("the target is not the dir that the pass opened".to_owned());
+        }
+        for held in &self.parents {
+            let mut dir = crate::fsat::Dir::open(&self.target)
+                .map_err(|e| format!("{} can't be opened again: {e}", held.rel.display()))?;
+            if dir.self_stat().map(|s| s.ids).ok() != Some(root_ids) {
+                return Err("the target is not the dir that the pass opened".to_owned());
+            }
+            for part in held.rel.components() {
+                let std::path::Component::Normal(name) = part else {
+                    return Err("not below the target".to_owned());
+                };
+                dir = dir
+                    .child(name)
+                    .map_err(|e| format!("{} can't be opened again: {e}", held.rel.display()))?;
+            }
+            let again = dir
+                .self_stat()
+                .map_err(|e| format!("{} can't be opened again: {e}", held.rel.display()))?;
+            if again.ids != held.ids {
+                return Err(format!(
+                    "{} is not the dir that was checked",
+                    held.rel.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The descriptors the pass keeps open (the distinct parents).
+    #[cfg(debug_assertions)]
+    fn open_parents(&self) -> usize {
+        self.parents.len()
+    }
+}
+
+/// A candidate that the pass walked: read again by [`Pass::finish`].
+struct Walked<'a> {
+    dir: &'a crate::fsat::Dir,
+    name: &'a std::ffi::OsStr,
+    ids: Option<(u64, u64)>,
+    path: &'a Path,
+}
+
+/// The deep check of a trim item under the locks, through `dir` (the open
+/// parent that the rename will go through): the entry is the planned one,
+/// nothing under it changed during this walk, an aged item is still aged, and
+/// a sweep candidate has no file larger than the pacer's batch or day.
+fn locked_deep_check(
+    dir: &crate::fsat::Dir,
+    name: &std::ffi::OsStr,
+    item: &Item,
+    pacer: &Pacer<'_>,
+    work: &mut Work,
+) -> Result<(), String> {
+    let st = match dir.stat(name) {
+        Ok(Some(st)) => st,
+        Ok(None) => return Err("it is gone".to_owned()),
+        Err(error) => return Err(format!("it can't be read: {error}")),
+    };
+    let describe =
+        |failure: MeasureFailure| format!("{}: {}", failure.path.display(), failure.reason);
+    let measure = measure_stat(dir, name, st, &item.path, 0, TREE_STRICT, work, &mut |_| {})
+        .map_err(describe)?;
+    // A root that is not a dir is read again, as the strict walks do.
+    recheck_root(dir, name, st, &item.path, "prune.locked-root-recheck").map_err(describe)?;
+    if Some(measure.ids) != item.ids {
+        return Err("the walk saw another entry than the planned one".to_owned());
+    }
+    // A ferric target marker that this walk saw inside it (one that came
+    // after the earlier check): the item is left.
+    if measure.marker {
+        return Err("a ferric target marker is inside it".to_owned());
+    }
+    if let Some(days) = item.older_than_days
+        && measure.newest >= days_ago(days)
+    {
+        return Err("something in it was used since the plan".to_owned());
+    }
+    if plan_is_sweep(item)
+        && let Some(limits) = pacer.limits()
+    {
+        let most = limits.batch_bytes.min(limits.day_bytes);
+        if measure.largest > most {
+            return Err(format!(
+                "a file of {} bytes is larger than a batch or a day's cap ({most} bytes)",
+                measure.largest
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `item` is a sweep candidate.
+fn plan_is_sweep(item: &Item) -> bool {
+    item.kind == ItemKind::SweepEntry
+}
+
+/// Why a sweep is left alone: the first of `all` that is not in `kept`.
+fn dropped_candidate(all: &[Item], kept: &[Item]) -> String {
+    all.iter()
+        .find(|item| !kept.iter().any(|k| k.path == item.path))
+        .map_or_else(
+            || "left alone: a candidate is no longer selected".to_owned(),
+            |item| {
+                format!(
+                    "left alone: {}: it is no longer the planned, aged or unchanged entry",
+                    item.path.display()
+                )
+            },
+        )
+}
+
+/// The outcome of a plan that was changed after the planner made it.
+fn changed_plan() -> Outcome {
+    Outcome::Skipped {
+        reason: "the plan was changed after the planner made it".to_owned(),
+    }
+}
+
+/// Carries out `plan` (from [`plan`], dry run unless this is called). The
+/// caller runs `kache gc` once after a pass in which anything was deleted.
+#[must_use]
+pub fn apply(
+    home: &Home,
+    cfg: &Config,
+    hints: Option<&Hints>,
+    plan: &Plan,
+    in_use: InUse<'_>,
+) -> Outcome {
+    // First of all: only the planner's own plan runs, whatever
+    // the opt-in says.
+    if !plan.is_planner_made() {
+        return changed_plan();
+    }
+    if plan.seen.incremental {
+        // Incremental deletes are always paced: only `apply_paced` runs
+        // them, and only with the opt-in.
+        if !cfg.prune.incremental_delete {
+            return Outcome::DeleteOff;
+        }
+        return Outcome::Skipped {
+            reason: "an incremental plan runs only through the paced apply".to_owned(),
+        };
+    }
+    apply_paced(home, cfg, hints, plan, in_use, &mut Pacer::unlimited())
+}
+
+/// [`apply`], with a trim's deletes paced by `pacer` (the incremental
+/// sweep's batches and day's cap). At the cap, nothing new is renamed
+/// aside, and a delete that reaches it stops between two files.
+pub fn apply_paced(
+    home: &Home,
+    cfg: &Config,
+    hints: Option<&Hints>,
+    plan: &Plan,
+    in_use: InUse<'_>,
+    pacer: &mut Pacer<'_>,
+) -> Outcome {
+    // Only the planner's own decision runs, before anything
+    // else: a plan whose action or items were changed after the planner made
+    // it (a veto turned into a trim, items copied from another plan) is
+    // never applied.
+    if !plan.is_planner_made() {
+        return changed_plan();
+    }
+    // The opt-in, next (no lock, no rename, no delete).
+    if plan.seen.incremental && !cfg.prune.incremental_delete {
+        return Outcome::DeleteOff;
+    }
+    if plan.seen.incremental && !pacer.limited() {
+        return Outcome::Skipped {
+            reason: "an incremental plan runs only with a paced apply".to_owned(),
+        };
+    }
+    if matches!(plan.action, Action::Nothing { .. }) {
+        return Outcome::Skipped {
+            reason: "nothing to do".to_owned(),
+        };
+    }
+    if pacer.exhausted() {
+        return Outcome::Skipped {
+            reason: pacer.stop_reason(),
+        };
+    }
+    // A trim's items, checked deeply again before any lock (a build may
+    // have used one since the plan): only those still selected stay.
+    let items: Vec<Item> = plan
+        .items
+        .iter()
+        .filter(|item| item.still_selected(&plan.target, true))
+        .cloned()
+        .collect();
+    // A sweep is all or nothing: one candidate that is no longer selected
+    // leaves the whole target.
+    if plan.seen.incremental && items.len() != plan.items.len() {
+        return Outcome::Skipped {
+            reason: dropped_candidate(&plan.items, &items),
+        };
+    }
+    if matches!(plan.action, Action::Trim) && items.is_empty() {
+        return Outcome::Skipped {
+            reason: "no planned item is still selected".to_owned(),
+        };
+    }
+    // 1. Ferric's lease, then 2. Kache's lock: both exclusive, never waited.
+    let lease = match crate::lease::try_exclusive_briefly(home, &plan.id) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            return Outcome::Skipped {
+                reason: "a build holds the target's lease".to_owned(),
+            };
+        }
+        Err(error) => {
+            return Outcome::Failed {
+                error: format!("lease: {error}"),
+            };
+        }
+    };
+    let kache = match kache_lock(home) {
+        Ok(Some(kache)) => kache,
+        Ok(None) => {
+            return Outcome::Skipped {
+                reason: "a Kache build holds target-use.lock".to_owned(),
+            };
+        }
+        Err(error) => {
+            return Outcome::Failed {
+                error: format!("Kache's target-use.lock: {error}"),
+            };
+        }
+    };
+    crate::fault::pause("prune.locked");
+    // Everything that walks under the locks counts against one limit for the
+    // target, and an ancestor dir is listed once.
+    let mut work = Work::new(locked_work_limit());
+    // 3. Revalidate: the same directory at T, the same registry state and
+    //    generation, and the predicate (its cheap parts) still holds.
+    let Some(mut entry) = target::entry(home, &plan.id) else {
+        return Outcome::Skipped {
+            reason: "its registration is gone".to_owned(),
+        };
+    };
+    if entry.generation != plan.seen.generation
+        || entry.state != plan.seen.state
+        || entry.pending.is_some()
+        || target::ids(&plan.target) != plan.seen.ids
+        || plan.seen.ids.is_none()
+    {
+        return Outcome::Skipped {
+            reason: "it changed since the plan".to_owned(),
+        };
+    }
+    // The evidence must be the plan's: a hint that went stale or changed
+    // since the plan never turns into another action (a surplus delete
+    // must not run on `managed_roots` evidence alone).
+    match managed(&entry, cfg, hints, false) {
+        Err(why) => {
+            return Outcome::Skipped {
+                reason: format!("unmanaged ({why})"),
+            };
+        }
+        Ok(now) if Some(&now) != plan.managed.as_ref().ok() => {
+            return Outcome::Skipped {
+                reason: "its ownership evidence changed since the plan".to_owned(),
+            };
+        }
+        Ok(_) => {}
+    }
+    // The leases of the targets that overlap a dir to delete (below).
+    let mut overlap: Vec<File> = Vec::new();
+    // The incremental sweep: a target that a
+    // build used since the plan keeps its incremental data, and only the
+    // allowlisted dirs go.
+    if plan.seen.incremental {
+        if entry.last_used_ms != plan.seen.last_used_ms {
+            return Outcome::Skipped {
+                reason: "a build used it since the plan".to_owned(),
+            };
+        }
+        let mut names =
+            NameCache::for_paths(&plan.target, plan.items.iter().map(|i| i.path.as_path()));
+        if !matches!(plan.action, Action::Trim)
+            || plan.items.iter().any(|i| {
+                i.kind != ItemKind::SweepEntry
+                    || !sweep_allowed_charged(&plan.target, &i.path, &mut work, &mut names)
+            })
+        {
+            // A check that could not finish (a read error, the budget) is not
+            // a plan of the wrong shape.
+            let reason = match names.error {
+                Some(cause) => format!("the allowlist can't be checked: {cause}"),
+                None => "not an incremental plan".to_owned(),
+            };
+            return Outcome::Skipped { reason };
+        }
+        // Every other registered target that overlaps a dir to delete (its
+        // root is inside the dir, or the dir is inside its root) has its own
+        // lease and `.cargo-lock`: take each lease too (exclusive, never
+        // waited for) and hold it through the renames, or leave the target.
+        for other in target::list(home) {
+            let overlaps = plan
+                .items
+                .iter()
+                .any(|i| other.target.starts_with(&i.path) || i.path.starts_with(&other.target));
+            if other.id == plan.id || !overlaps {
+                continue;
+            }
+            match crate::lease::try_exclusive_briefly(home, &other.id) {
+                Ok(Some(held)) => overlap.push(held),
+                Ok(None) => {
+                    return Outcome::Skipped {
+                        reason: format!(
+                            "a build holds the lease of an overlapping target: {}",
+                            other.target.display()
+                        ),
+                    };
+                }
+                Err(error) => {
+                    return Outcome::Skipped {
+                        reason: format!(
+                            "the lease of an overlapping target {}: {error}",
+                            other.target.display()
+                        ),
+                    };
+                }
+            }
+        }
+        // (A ferric marker inside a candidate or in an ancestor dir, one not
+        // registered yet, is checked by the pass in `trim`: one walk.)
+    }
+    // With `managed_roots` evidence only, an explicit delete needs the
+    // target idle long enough: a build since the plan resets that.
+    if matches!(plan.action, Action::Delete)
+        && matches!(plan.managed, Ok(Evidence::ManagedRoots))
+        && now_ms().saturating_sub(entry.last_used_ms)
+            < cfg.prune.delete_idle_days.saturating_mul(86_400_000)
+    {
+        return Outcome::Skipped {
+            reason: "it was used within [prune] delete_idle_days".to_owned(),
+        };
+    }
+    match plan.action {
+        Action::Delete => delete(home, plan, &mut entry, lease, kache, in_use),
+        Action::Trim => {
+            // Under the locks, the cheap check of each item again.
+            let before = items.clone();
+            let items: Vec<Item> = items
+                .into_iter()
+                .filter(|item| item.still_selected(&plan.target, false))
+                .collect();
+            if plan.seen.incremental && items.len() != before.len() {
+                return Outcome::Skipped {
+                    reason: dropped_candidate(&before, &items),
+                };
+            }
+            if items.is_empty() {
+                return Outcome::Skipped {
+                    reason: "no planned item is still selected".to_owned(),
+                };
+            }
+            trim(
+                home,
+                plan,
+                &items,
+                &mut entry,
+                (lease, kache, overlap),
+                in_use,
+                pacer,
+                &mut work,
+            )
+        }
+        Action::Nothing { .. } => unreachable!("handled above"),
+    }
+}
+
+/// Step 4.3's checks of an aside copy: `Some(why)` when it must not be
+/// deleted.
+fn aside_in_use(
+    aside: &Path,
+    ids: (u64, u64),
+    in_use: InUse<'_>,
+    work: &mut Work,
+) -> Option<String> {
+    if exists_no_follow(&aside.join("Cargo.toml")) || exists_no_follow(&aside.join(".git")) {
+        return Some("source appeared in it".to_owned());
+    }
+    if target::ids(aside) != Some(ids) {
+        return Some("it isn't the renamed directory".to_owned());
+    }
+    match cargo_lock_held_charged(aside, work) {
+        Ok(false) => {}
+        Ok(true) => return Some("a cargo holds its .cargo-lock".to_owned()),
+        Err(error) => return Some(format!("its .cargo-lock can't be checked: {error}")),
+    }
+    match in_use(&[aside], true) {
+        Ok(None) => None,
+        Ok(Some(why)) => Some(why),
+        Err(error) => Some(format!("processes can't be scanned: {error}")),
+    }
+}
+
+fn delete(
+    home: &Home,
+    plan: &Plan,
+    entry: &mut Entry,
+    lease: File,
+    kache: File,
+    in_use: InUse<'_>,
+) -> Outcome {
+    let Some(ids) = plan.seen.ids else {
+        return Outcome::Skipped {
+            reason: "T is gone".to_owned(),
+        };
+    };
+    let registry = home.targets_dir().join(format!("{}.json", plan.id));
+    // Every rename and the delete are relative to W, opened once and never
+    // through a symlink (the predicate made T exactly `W/target`).
+    let w = match crate::fsat::Dir::open(&plan.worktree) {
+        Ok(w) => w,
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("its worktree can't be opened: {error}"),
+            };
+        }
+    };
+    let t_name = std::ffi::OsStr::new("target");
+    if let Some(why) = mount_reason(&plan.target) {
+        return Outcome::Skipped { reason: why };
+    }
+    if !matches!(w.ids(t_name), Ok(Some((now, true))) if now == ids) {
+        return Outcome::Skipped {
+            reason: "W/target isn't the planned directory".to_owned(),
+        };
+    }
+    // A `.cargo-lock` scan that can't list its dirs (a dir it can't read, or
+    // more entries than the limit) leaves the target as it is, before any
+    // record or rename. (The scan after the rename decides whether a cargo
+    // holds a lock.)
+    // One budget for both scans of the delete (before and after the rename):
+    // the first must leave room for the second.
+    let mut work = Work::new(locked_work_limit());
+    if let Err(error) = cargo_lock_dirs(&plan.target, &mut work) {
+        return Outcome::Skipped {
+            reason: format!("a .cargo-lock can't be checked: {error}"),
+        };
+    }
+    if !work.fits_again() {
+        return Outcome::Skipped {
+            reason: format!(
+                "a .cargo-lock can't be checked: more than {} entries for both scans",
+                work.max
+            ),
+        };
+    }
+    // 4.1: bump the generation, set `deleting` and record the exact aside
+    // path and T's dev and inode, in one atomic write.
+    let suffix = match aside_suffix() {
+        Ok(suffix) => suffix,
+        Err(error) => {
+            return Outcome::Failed {
+                error: format!("name the aside copy: {error}"),
+            };
+        }
+    };
+    let aside_name = std::ffi::OsString::from(format!(".target.ferric-removing-{suffix}"));
+    let aside = plan.worktree.join(&aside_name);
+    entry.generation += 1;
+    entry.state = "deleting".to_owned();
+    entry.pending = Some(Pending::Deleting {
+        aside: aside.clone(),
+        dev: ids.0,
+        ino: ids.1,
+        generation: entry.generation,
+    });
+    if let Err(error) = target::write_atomic_json(&registry, entry) {
+        return Outcome::Failed {
+            error: format!("record the delete: {error}"),
+        };
+    }
+    crate::fault::pause("prune.delete-recorded");
+    // 4.2: rename T aside, if W/target still is the planned directory (a swap
+    // after the record is never moved; the record is undone).
+    if !matches!(w.ids(t_name), Ok(Some((now, true))) if now == ids) {
+        entry.state = "active".to_owned();
+        entry.pending = None;
+        // (Debug builds, the contract tests: the write fails before it
+        // replaces the record, or its directory sync fails after it did.)
+        #[cfg(debug_assertions)]
+        let undone = if crate::fault::active("delete-undo-write-error") {
+            Err(io::Error::other("injected write error"))
+        } else if crate::fault::active("delete-undo-sync-error") {
+            // The writer itself fails at its directory sync, after the
+            // replacement: its error must reach this outcome.
+            crate::fsat::FAIL_NEXT_DIR_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+            target::write_atomic_json(&registry, entry)
+        } else {
+            target::write_atomic_json(&registry, entry)
+        };
+        #[cfg(not(debug_assertions))]
+        let undone = target::write_atomic_json(&registry, entry);
+        // An undo that cannot be made durable is a failure with its cause,
+        // never a clean skip. The record on disk is then either the deleting
+        // one (the write failed before the replacement) or the active one
+        // (the replacement happened and its directory sync failed): both fit a
+        // target that was never moved. A full fix, a deleting record that
+        // stays authoritative until the undo is durable, is a separate change.
+        if let Err(error) = undone {
+            return Outcome::Failed {
+                error: format!(
+                    "W/target isn't the planned directory at the rename, and the undo of the \
+                     delete record is not durable: {error}; the record on disk may be the \
+                     deleting one or the active one; the target was not moved"
+                ),
+            };
+        }
+        return Outcome::Skipped {
+            reason: "W/target isn't the planned directory at the rename".to_owned(),
+        };
+    }
+    if let Err(error) = w.rename_new(t_name, &aside_name) {
+        entry.state = "active".to_owned();
+        entry.pending = None;
+        let _ = target::write_atomic_json(&registry, entry);
+        return Outcome::Failed {
+            error: format!("rename aside: {error}"),
+        };
+    }
+    crate::fault::trace("prune.aside-renamed");
+    // The rename reaches the disk before anything is deleted.
+    if let Err(error) = w.sync() {
+        return Outcome::Failed {
+            error: format!("sync the aside rename: {error}"),
+        };
+    }
+    crate::fault::trace("prune.aside-synced");
+    crate::fault::pause("prune.renamed");
+    // 4.3 and 4.4: the aside copy is in use: rename it back (still holding
+    // the lease, so a waiting builder never sees a half-state), or, if T
+    // exists again, leave it for a person as a durable conflict.
+    if let Some(why) = aside_in_use(&aside, ids, in_use, &mut work) {
+        if matches!(w.ids(t_name), Ok(None)) && w.rename_new(&aside_name, t_name).is_ok() {
+            // The rename back reaches the disk before the record goes: a
+            // crash can't leave the record cleared and T still aside.
+            if let Err(error) = w.sync() {
+                return Outcome::Failed {
+                    error: format!("sync the rename back: {error}"),
+                };
+            }
+            entry.state = "active".to_owned();
+            entry.pending = None;
+            let _ = target::write_atomic_json(&registry, entry);
+            let outcome = Outcome::RenamedBack { reason: why };
+            emit_action(home, plan, "delete", &plan.target, 0, &outcome);
+            return outcome;
+        }
+        entry.state = "conflict".to_owned();
+        entry.pending = Some(Pending::Conflict {
+            aside: aside.clone(),
+        });
+        if let Err(error) = write_conflict(&registry, entry) {
+            return Outcome::Failed {
+                error: format!("record the conflict: {error}"),
+            };
+        }
+        let outcome = Outcome::Conflict { aside };
+        crate::events::emit(
+            home,
+            "prune.conflict",
+            serde_json::json!({ "target": plan.target.display().to_string(), "reason": why, "result": outcome }),
+        );
+        return outcome;
+    }
+    // 4.5: unused: record `deleted` (the aside record stays until the copy
+    // is gone), and only then release both locks and delete the copy.
+    entry.state = "deleted".to_owned();
+    if let Err(error) = target::write_atomic_json(&registry, entry) {
+        return Outcome::Failed {
+            error: format!("record the deletion: {error}"),
+        };
+    }
+    drop(kache);
+    drop(lease);
+    // A checkout that appeared in T since the plan's deep walk (a `git
+    // worktree add` or a clone into it) went aside with it: keep the copy
+    // for a person. No build can reach the copy by name, so this walk
+    // costs builds nothing.
+    crate::fault::pause("prune.unlocked");
+    if let Err(why) = walk_for_git(&aside) {
+        return conflict_after_unlock(home, plan, &aside, &why);
+    }
+    // The copy is still the renamed directory (in W, by its descriptor).
+    let removed = match w.ids(&aside_name) {
+        Ok(Some((now, true))) if now == ids => w.remove_expected(&aside_name, ids),
+        Ok(_) => Err(io::Error::other(
+            "the aside copy isn't the renamed directory",
+        )),
+        Err(error) => Err(error),
+    };
+    let outcome = match removed {
+        Ok(()) => {
+            // The removal reaches the disk before the record goes. If the
+            // sync fails, the record stays and the next pass clears it.
+            if w.sync().is_ok() {
+                clear_pending(
+                    home,
+                    &plan.id,
+                    |p| matches!(p, Pending::Deleting { aside: a, .. } if *a == aside),
+                );
+            }
+            Outcome::Done { bytes: plan.bytes }
+        }
+        // Part of the copy may be gone: count the plan's bytes (an upper
+        // bound), so `kache gc` runs.
+        Err(error) => Outcome::Partial {
+            bytes: plan.bytes,
+            error: format!("delete {}: {error}", aside.display()),
+        },
+    };
+    emit_action(home, plan, "delete", &plan.target, plan.bytes, &outcome);
+    outcome
+}
+
+/// The suffix of an aside name: the pid, the time and 16 random hex digits,
+/// so no other process can name it in advance. The aside rename is
+/// exclusive too ([`crate::fsat::Dir::rename_new`]).
+fn aside_suffix() -> io::Result<String> {
+    // Debug builds only: a fixed suffix, so a test can take the name first.
+    if crate::fault::active("aside-fixed-name") {
+        return Ok("fixed".to_owned());
+    }
+    Ok(format!(
+        "{}-{}-{}",
+        std::process::id(),
+        now_ms(),
+        crate::fsat::random_hex()?
+    ))
+}
+
+/// Writes a conflict record, with a few retries (50 ms apart): a failed
+/// write would leave a delete record, and a later pass could then delete
+/// the copy that the contract leaves for a person.
+fn write_conflict(registry: &Path, entry: &Entry) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        // Debug builds only: the write fails (counted, `#n`).
+        let written = if crate::fault::active("conflict-write-fails") {
+            Err(io::Error::other("injected conflict write failure"))
+        } else {
+            target::write_atomic_json(registry, entry)
+        };
+        match written {
+            Ok(()) => return Ok(()),
+            Err(error) if tries >= 3 => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Turns the delete record of `id` for `aside` into a durable conflict,
+/// under the lease (with its brief bounded retry). `false`: not recorded.
+/// The delete record then stays, and every later pass walks the copy
+/// again before it deletes anything.
+fn record_conflict(home: &Home, id: &str, aside: &Path) -> bool {
+    let Ok(Some(_lease)) = crate::lease::try_exclusive_briefly(home, id) else {
+        return false;
+    };
+    let Some(mut entry) = target::entry(home, id) else {
+        return false;
+    };
+    if !matches!(&entry.pending, Some(Pending::Deleting { aside: a, .. }) if a == aside) {
+        return false;
+    }
+    entry.state = "conflict".to_owned();
+    entry.pending = Some(Pending::Conflict {
+        aside: aside.to_path_buf(),
+    });
+    write_conflict(&home.targets_dir().join(format!("{id}.json")), &entry).is_ok()
+}
+
+/// A delete whose copy holds a checkout, found after the locks were
+/// released: the copy stays, recorded as a conflict if possible.
+fn conflict_after_unlock(home: &Home, plan: &Plan, aside: &Path, why: &str) -> Outcome {
+    let recorded = record_conflict(home, &plan.id, aside);
+    let outcome = Outcome::Conflict {
+        aside: aside.to_path_buf(),
+    };
+    crate::events::emit(
+        home,
+        "prune.conflict",
+        serde_json::json!({ "target": plan.target.display().to_string(), "reason": why, "recorded": recorded, "result": outcome }),
+    );
+    outcome
+}
+
+/// Clears the entry's pending record if `matches` it, under the lease
+/// (taken with a brief bounded retry: if a build holds it longer, the
+/// record stays and the next pass clears it, since its aside copy is gone).
+fn clear_pending(home: &Home, id: &str, matches: impl Fn(&Pending) -> bool) {
+    // A brief, bounded retry: a hold of a few milliseconds (a child that a
+    // fork gave a copy of the lease, until it execs) shouldn't leave the
+    // record behind. A build that holds the lease longer wins: the record
+    // stays, and the next pass clears it.
+    let Ok(Some(_lease)) = crate::lease::try_exclusive_briefly(home, id) else {
+        return;
+    };
+    let Some(mut entry) = target::entry(home, id) else {
+        return;
+    };
+    if entry.pending.as_ref().is_some_and(&matches) {
+        match (entry.state.as_str(), entry.pending.take()) {
+            ("trimming", _) => entry.state = "active".to_owned(),
+            // A delete whose copy is gone: `active` if the rename never
+            // happened (T is still the recorded directory), else `deleted`.
+            ("deleting", Some(Pending::Deleting { dev, ino, .. })) => {
+                entry.state = if target::ids(&entry.target) == Some((dev, ino)) {
+                    "active"
+                } else {
+                    "deleted"
+                }
+                .to_owned();
+            }
+            _ => {}
+        }
+        let _ = target::write_atomic_json(&home.targets_dir().join(format!("{id}.json")), &entry);
+    }
+}
+
+/// Deletes the aside `name` in `dir` (the entry `ids`), each file counted
+/// by `pacer` first (see [`crate::fsat::Dir::remove_expected_paced`]).
+fn paced_remove(
+    dir: &crate::fsat::Dir,
+    name: &std::ffi::OsStr,
+    ids: (u64, u64),
+    pacer: &mut Pacer<'_>,
+) -> io::Result<()> {
+    if pacer.limited() {
+        dir.remove_expected_paced(name, ids, Some(&mut |bytes: u64| pacer.step(bytes)))
+    } else {
+        dir.remove_expected(name, ids)
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "one call site, in apply")]
+fn trim(
+    home: &Home,
+    plan: &Plan,
+    items: &[Item],
+    entry: &mut Entry,
+    locks: (File, File, Vec<File>),
+    in_use: InUse<'_>,
+    pacer: &mut Pacer<'_>,
+    work: &mut Work,
+) -> Outcome {
+    // The target's lease, Kache's lock, and the leases of the targets that
+    // overlap the items: all released together, before the deletes.
+    let (lease, kache, overlap) = locks;
+    // 4.T1: no cargo builds there, and no process runs from a trimmed path.
+    match cargo_lock_held_charged(&plan.target, work) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Outcome::Skipped {
+                reason: "a cargo holds a .cargo-lock".to_owned(),
+            };
+        }
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("a .cargo-lock can't be checked: {error}"),
+            };
+        }
+    }
+    let paths = scan_roots(items.iter().map(|i| i.path.as_path()));
+    match in_use(&paths, false) {
+        Ok(None) => {}
+        Ok(Some(why)) => return Outcome::Skipped { reason: why },
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("processes can't be scanned: {error}"),
+            };
+        }
+    }
+    crate::fault::pause("prune.deep-check");
+    // 4.T2: open each item's directory inside T (never through a
+    // symlink), check that the item is still the planned entry, and record
+    // the trim set with its aside names and identities.
+    struct Move<'a> {
+        item: &'a Item,
+        dir: std::rc::Rc<crate::fsat::Dir>,
+        aside: std::ffi::OsString,
+    }
+    // The one pass under the locks.
+    let mut pass = match Pass::new(&plan.target, work, plan.seen.incremental, plan.seen.ids) {
+        Ok(pass) => pass,
+        Err(why) => {
+            return Outcome::Skipped {
+                reason: format!("left alone: {why}"),
+            };
+        }
+    };
+    let mut moves: Vec<Move<'_>> = Vec::new();
+    let mut failures: Vec<(&Item, String)> = Vec::new();
+    // One rule: in a SWEEP, a candidate that drops out after the selection and
+    // before the record leaves the WHOLE target (nothing is recorded or
+    // renamed). An ordinary aged trim skips only that item: its eligibility is
+    // its own.
+    macro_rules! drop_item {
+        ($item:expr, $why:expr) => {{
+            let why: String = $why;
+            if plan.seen.incremental {
+                return Outcome::Skipped {
+                    reason: format!("left alone: {}: {why}", $item.path.display()),
+                };
+            }
+            failures.push(($item, why));
+            continue;
+        }};
+    }
+    for item in items {
+        let (Some(parent), Some(name)) = (item.path.parent(), item.path.file_name()) else {
+            drop_item!(item, "no parent directory".to_owned());
+        };
+        if let Some(why) = mount_reason(&item.path) {
+            drop_item!(item, why);
+        }
+        let dir = match pass.parent_of(&item.path) {
+            Ok(dir) => dir,
+            Err(why) => {
+                // Past the cap the whole target waits for the next pass, in
+                // both modes: an item that dropped out of the middle would
+                // leave the moves of earlier parents to be recorded.
+                if pass.capped {
+                    return Outcome::Skipped {
+                        reason: format!("left alone: {why}"),
+                    };
+                }
+                drop_item!(item, why);
+            }
+        };
+        let _ = parent;
+        if !matches!(dir.ids(name), Ok(Some((now, _))) if Some(now) == item.ids) {
+            drop_item!(item, "it isn't the planned entry".to_owned());
+        }
+        // Under the locks, through the descriptor that the rename will use: a
+        // strict deep walk of the entry. Its identity is the planned one; an
+        // aged item is still aged by everything under it; a sweep candidate
+        // holds no file larger than a batch or a day's cap (the pacer would
+        // refuse it, but only after the rename).
+        if (item.older_than_days.is_some() || plan.seen.incremental)
+            && let Err(why) = locked_deep_check(&dir, name, item, pacer, pass.work)
+        {
+            drop_item!(item, why);
+        }
+        let suffix = match aside_suffix() {
+            Ok(suffix) => suffix,
+            Err(error) => {
+                drop_item!(item, format!("name its aside: {error}"));
+            }
+        };
+        let aside =
+            std::ffi::OsString::from(format!(".{}.ferric-trim-{suffix}", name.to_string_lossy()));
+        // An aside name that the file system can't take is refused here,
+        // before the record (not by a failed rename after it).
+        if aside.len() > ASIDE_NAME_MAX {
+            drop_item!(
+                item,
+                format!("its aside name is longer than {ASIDE_NAME_MAX} bytes")
+            );
+        }
+        moves.push(Move { item, dir, aside });
+        crate::fault::pause("prune.pass-item");
+    }
+    crate::fault::pause("prune.pass-done");
+    // Every kept parent is still what its path names, before the record.
+    let walked: Vec<Walked<'_>> = moves
+        .iter()
+        .filter(|m| m.item.older_than_days.is_some() || plan.seen.incremental)
+        .filter_map(|m| {
+            Some(Walked {
+                dir: &m.dir,
+                name: m.item.path.file_name()?,
+                ids: m.item.ids,
+                path: &m.item.path,
+            })
+        })
+        .collect();
+    if let Err(why) = pass.finish(&walked) {
+        return Outcome::Skipped {
+            reason: format!("left alone: {why}"),
+        };
+    }
+    #[cfg(debug_assertions)]
+    if crate::fault::active("report-open-parents") {
+        crate::events::emit(
+            home,
+            "prune.pass",
+            serde_json::json!({ "open_parents": pass.open_parents() }),
+        );
+    }
+    let renames: Vec<(PathBuf, PathBuf)> = moves
+        .iter()
+        .map(|m| {
+            let parent = m.item.path.parent().unwrap_or(&plan.target);
+            (m.item.path.clone(), parent.join(&m.aside))
+        })
+        .collect();
+    let ids: Vec<_> = moves.iter().map(|m| m.item.ids).collect();
+    // The incremental sweep's trim gets its own record kind: by the plan
+    // (the planner's sealed `incremental` flag), never by the pacer, so an
+    // ordinary trim with a limited pacer never writes a sweep record.
+    let record = if plan.seen.incremental {
+        Pending::Sweeping {
+            items: renames.clone(),
+            ids,
+        }
+    } else {
+        Pending::Trimming {
+            items: renames.clone(),
+            ids,
+        }
+    };
+    let registry = home.targets_dir().join(format!("{}.json", plan.id));
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(record.clone());
+    if let Err(error) = target::write_atomic_json(&registry, entry) {
+        return Outcome::Failed {
+            error: format!("record the trim: {error}"),
+        };
+    }
+    crate::fault::pause("prune.trim-renaming");
+    // 4.T3: rename each item aside, within its own (open) directory.
+    let mut renamed: Vec<Move<'_>> = Vec::new();
+    // An aside whose rename isn't durable: never deleted this pass, and
+    // the record stays, so a later pass (or a person) finds it.
+    let mut keep_record = false;
+    for m in moves {
+        let name = m.item.path.file_name().unwrap_or_default();
+        // Right before the rename: the entry at the name still has the
+        // identity that was checked. A swap that came after the last verdict
+        // is never moved. (The rename itself can't be bound to an inode; this
+        // narrows the window to the instant between this check and the call.)
+        if !matches!(m.dir.ids(name), Ok(Some((now, _))) if Some(now) == m.item.ids) {
+            keep_record = true;
+            failures.push((
+                m.item,
+                "it isn't the planned entry at the rename".to_owned(),
+            ));
+            continue;
+        }
+        match m.dir.rename_new(name, &m.aside) {
+            Err(error) => failures.push((m.item, format!("rename aside: {error}"))),
+            // The rename reaches the disk before anything is deleted.
+            Ok(()) => match m.dir.sync() {
+                Ok(()) => renamed.push(m),
+                Err(error) => {
+                    keep_record = true;
+                    failures.push((m.item, format!("sync the rename aside: {error}")));
+                }
+            },
+        }
+    }
+    // 4.T4: release both locks, delete the asides (each still the planned
+    // entry, through its directory's descriptor), clear `trimming`.
+    drop(overlap);
+    drop(kache);
+    drop(lease);
+    let mut done: Vec<&Item> = Vec::new();
+    // Items whose delete started but failed: part of each may be gone.
+    let mut maybe_freed = 0u64;
+    // Items the day's cap stopped (or never started): they stay aside under
+    // the record, for a pass on a later day; the bytes freed before it.
+    let mut deferred: Vec<(&Item, u64)> = Vec::new();
+    let mut deferred_freed = 0u64;
+    for m in &renamed {
+        if pacer.exhausted() {
+            deferred.push((m.item, 0));
+            continue;
+        }
+        let before = pacer.counted();
+        let removed = match m.dir.ids(&m.aside) {
+            Ok(Some((now, _))) if Some(now) == m.item.ids => {
+                paced_remove(&m.dir, &m.aside, now, pacer)
+            }
+            Ok(_) => Err(io::Error::other("the aside isn't the renamed entry")),
+            Err(error) => Err(error),
+        };
+        match removed {
+            Ok(()) => done.push(m.item),
+            Err(error) if crate::pace::is_stop(&error) => {
+                let part = pacer.counted() - before;
+                deferred_freed += part;
+                deferred.push((m.item, part));
+            }
+            Err(error) => {
+                maybe_freed += m.item.bytes;
+                failures.push((m.item, format!("delete the aside: {error}")));
+            }
+        }
+    }
+    // Items that were never renamed leave nothing behind: the record can
+    // go once every renamed one is deleted, and the deletes are durable.
+    let synced = renamed.iter().all(|m| m.dir.sync().is_ok());
+    if done.len() == renamed.len() && !keep_record && synced {
+        crate::fault::trace("prune.trim-record-cleared");
+        clear_pending(home, &plan.id, |p| *p == record);
+    }
+    let bytes: u64 = done.iter().map(|i| i.bytes).sum::<u64>() + maybe_freed + deferred_freed;
+    for item in &done {
+        emit_action(
+            home,
+            plan,
+            "trim",
+            &item.path,
+            item.bytes,
+            &Outcome::Done { bytes: item.bytes },
+        );
+    }
+    for (item, error) in &failures {
+        emit_action(
+            home,
+            plan,
+            "trim",
+            &item.path,
+            0,
+            &Outcome::Failed {
+                error: error.clone(),
+            },
+        );
+    }
+    for (item, part) in &deferred {
+        emit_action(
+            home,
+            plan,
+            "trim",
+            &item.path,
+            *part,
+            &Outcome::Deferred {
+                bytes: *part,
+                reason: pacer.stop_reason(),
+            },
+        );
+    }
+    if failures.is_empty() && !deferred.is_empty() {
+        Outcome::Deferred {
+            bytes,
+            reason: format!(
+                "{} of {} items wait aside: {}",
+                deferred.len(),
+                items.len(),
+                pacer.stop_reason()
+            ),
+        }
+    } else if failures.is_empty() {
+        Outcome::Done { bytes }
+    } else if bytes > 0 {
+        Outcome::Partial {
+            bytes,
+            error: format!(
+                "{} of {} items not trimmed: {}",
+                failures.len(),
+                items.len(),
+                failures
+                    .iter()
+                    .map(|(i, e)| format!("{}: {e}", i.path.display()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        }
+    } else {
+        Outcome::Failed {
+            error: format!(
+                "{} of {} items not trimmed ({bytes} bytes freed): {}",
+                failures.len(),
+                items.len(),
+                failures
+                    .iter()
+                    .map(|(i, e)| format!("{}: {e}", i.path.display()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        }
+    }
+}
+
+/// Finishes what a pruner that died left, only from each entry's durable
+/// record: a `deleting`/`deleted` record whose exact aside path exists with
+/// the recorded dev and inode at the recorded generation, or a trim's
+/// recorded asides. A conflict is never finished. Returns (target, outcome)
+/// for each entry that had a record to finish.
+#[must_use]
+pub fn finish_leftovers(
+    home: &Home,
+    cfg: &Config,
+    options: &Options,
+    in_use: InUse<'_>,
+) -> Vec<(PathBuf, Outcome)> {
+    finish_leftovers_paced(home, cfg, options, in_use, &mut Pacer::unlimited())
+}
+
+/// [`finish_leftovers`], with every delete paced by `pacer`. Only a paced
+/// pass finishes a paced trim's record (the incremental sweep's); an
+/// unlimited pass skips it.
+#[must_use]
+pub fn finish_leftovers_paced(
+    home: &Home,
+    cfg: &Config,
+    options: &Options,
+    in_use: InUse<'_>,
+    pacer: &mut Pacer<'_>,
+) -> Vec<(PathBuf, Outcome)> {
+    let only = options
+        .target
+        .as_ref()
+        .map(|t| t.canonicalize().unwrap_or_else(|_| t.clone()));
+    let mut done = Vec::new();
+    for entry in target::list(home) {
+        if only.as_ref().is_some_and(|t| &entry.target != t) {
+            continue;
+        }
+        let Some(pending) = entry.pending.clone() else {
+            continue;
+        };
+        if matches!(pending, Pending::Conflict { .. }) {
+            continue;
+        }
+        let paced = matches!(pending, Pending::Sweeping { .. });
+        // (Debug builds, the contract tests: lets a `sweeping` record reach
+        // `finish_one`, to test its own refusal.)
+        let reach = paced && crate::fault::active("sweep-recovery-reach-finish-one");
+        let outcome = if paced && pacer.limited() && !cfg.prune.incremental_delete {
+            Outcome::DeleteOff
+        } else if paced && !pacer.limited() {
+            // An unlimited pass leaves the incremental sweep's records alone.
+            Outcome::Skipped {
+                reason: "a `sweeping` record: an unlimited pass leaves it as it is, with all \
+                         its asides, for a person; recovery never removes them"
+                    .to_owned(),
+            }
+        } else if paced && !reach {
+            // Recovery never removes a `sweeping` record's asides:
+            // every one stays where it is, with its record, for a person. A
+            // proven removal belongs to the sweep's own delete.
+            Outcome::Skipped {
+                reason: "a `sweeping` record is left as it is, with all its asides, for a \
+                         person: recovery never removes them"
+                    .to_owned(),
+            }
+        } else if pacer.limited() && !reach {
+            // A paced pass finishes no ordinary prune's record (a whole
+            // target, an aged entry, a dSYM copy).
+            Outcome::Skipped {
+                reason: "an ordinary prune's leftover: only `ferric prune --apply` finishes it"
+                    .to_owned(),
+            }
+        } else if pacer.exhausted() {
+            Outcome::Skipped {
+                reason: pacer.stop_reason(),
+            }
+        } else {
+            finish_one(home, cfg, &entry, &pending, in_use, pacer)
+        };
+        // A `sweeping` record that a paced pass leaves is reported (the
+        // detached worker's output goes nowhere): the record's dirs and
+        // asides inside the target, so a person can find the data. A path
+        // that is not canonical inside the target (a `..`, a link out, a
+        // parent that is gone) is never written to the log, only counted.
+        if pacer.limited() && cfg.prune.incremental_delete && paced {
+            let (dirs, asides) = (leftover_originals(&pending), leftover_paths(&pending));
+            let all = dirs.len() + asides.len();
+            let dirs: Vec<String> = dirs
+                .iter()
+                .filter_map(|p| inside_target(&entry.target, p))
+                .collect();
+            let asides: Vec<String> = asides
+                .iter()
+                .filter_map(|p| inside_target(&entry.target, p))
+                .collect();
+            let outside = all - dirs.len() - asides.len();
+            crate::events::emit(
+                home,
+                "prune.incremental_leftover_skipped",
+                serde_json::json!({
+                    "target": entry.target.to_string_lossy(),
+                    "planned_dirs": dirs,
+                    "asides": asides,
+                    "paths_outside_the_target": outside,
+                    "outcome": outcome,
+                }),
+            );
+        }
+        done.push((entry.target.clone(), outcome));
+    }
+    done
+}
+
+/// `path` as text when it is canonical inside the target `t`: spelled as `t`
+/// and plain names (no `.`, no `..`, no doubled or trailing slash), its parent
+/// a real directory that is its own canonical path (no link on the way), and
+/// the leaf, when it exists, not a link. A leaf that is missing under such a
+/// parent is accepted (an aside that is gone). `None` otherwise: such a path
+/// is never written to the log.
+fn inside_target(t: &Path, path: &Path) -> Option<String> {
+    let rest = path.strip_prefix(t).ok()?;
+    let mut rebuilt = t.to_path_buf();
+    for part in rest.components() {
+        match part {
+            std::path::Component::Normal(name) => rebuilt.push(name),
+            _ => return None,
+        }
+    }
+    // `Path` skips a `.` and a doubled or trailing slash when it splits a
+    // path: the path must be spelled exactly as it was rebuilt.
+    if rest.as_os_str().is_empty() || rebuilt.as_os_str() != path.as_os_str() {
+        return None;
+    }
+    let parent = path.parent()?;
+    if !fs::symlink_metadata(parent).ok()?.is_dir()
+        || fs::canonicalize(parent).ok()?.as_path() != parent
+    {
+        return None;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => None,
+        Ok(_) => Some(path.to_string_lossy().into_owned()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Some(path.to_string_lossy().into_owned())
+        }
+        Err(_) => None,
+    }
+}
+
+/// The original paths of a trim leftover's items (the dirs it deletes).
+fn leftover_originals(pending: &Pending) -> Vec<PathBuf> {
+    match pending {
+        Pending::Trimming { items, .. } | Pending::Sweeping { items, .. } => {
+            items.iter().map(|(original, _)| original.clone()).collect()
+        }
+        _ => leftover_paths(pending),
+    }
+}
+
+/// The paths a leftover would delete.
+fn leftover_paths(pending: &Pending) -> Vec<PathBuf> {
+    match pending {
+        Pending::Deleting { aside, .. } | Pending::Conflict { aside } => vec![aside.clone()],
+        Pending::Trimming { items, .. } | Pending::Sweeping { items, .. } => {
+            items.iter().map(|(_, aside)| aside.clone()).collect()
+        }
+    }
+}
+
+fn finish_one(
+    home: &Home,
+    cfg: &Config,
+    entry: &Entry,
+    pending: &Pending,
+    in_use: InUse<'_>,
+    pacer: &mut Pacer<'_>,
+) -> Outcome {
+    // The current protection rules win over an old record: never delete a
+    // copy in, or holding, a protected root.
+    let paths = leftover_paths(pending);
+    for root in &cfg.protected_roots {
+        let root = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let hit = |p: &Path| p.starts_with(&root) || root.starts_with(p);
+        if hit(&entry.worktree) || hit(&entry.target) || paths.iter().any(|p| hit(p)) {
+            return Outcome::Skipped {
+                reason: "protected".to_owned(),
+            };
+        }
+    }
+    // Measured before the locks: a deep walk never runs while builds wait.
+    let sizes: Vec<(PathBuf, u64)> = paths
+        .iter()
+        .filter(|p| exists_no_follow(p))
+        .map(|p| (p.clone(), allocated(p)))
+        .collect();
+    let bytes: u64 = sizes.iter().map(|(_, n)| n).sum();
+    let size_of = |p: &Path| sizes.iter().find(|(q, _)| q == p).map_or(0, |(_, n)| *n);
+    let lease = match crate::lease::try_exclusive_briefly(home, &entry.id) {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            return Outcome::Skipped {
+                reason: "a build holds the target's lease".to_owned(),
+            };
+        }
+        Err(error) => {
+            return Outcome::Failed {
+                error: format!("lease: {error}"),
+            };
+        }
+    };
+    let kache = match kache_lock(home) {
+        Ok(Some(kache)) => kache,
+        Ok(None) => {
+            return Outcome::Skipped {
+                reason: "a Kache build holds target-use.lock".to_owned(),
+            };
+        }
+        Err(error) => {
+            return Outcome::Failed {
+                error: format!("Kache's target-use.lock: {error}"),
+            };
+        }
+    };
+    // Re-read under the lease: the record must still be this one.
+    let Some(fresh) = target::entry(home, &entry.id) else {
+        return Outcome::Skipped {
+            reason: "its registration is gone".to_owned(),
+        };
+    };
+    if fresh.pending.as_ref() != Some(pending) {
+        return Outcome::Skipped {
+            reason: "its record changed".to_owned(),
+        };
+    }
+    match pending {
+        Pending::Deleting {
+            aside,
+            dev,
+            ino,
+            generation,
+        } => {
+            if provably_absent(aside) {
+                drop((kache, lease));
+                // Its removal (or the rename that never happened) is on
+                // disk before the record goes.
+                let synced = crate::fsat::Dir::open(&entry.worktree).and_then(|w| w.sync());
+                if synced.is_ok() {
+                    clear_pending(home, &entry.id, |p| p == pending);
+                }
+                return Outcome::Done { bytes: 0 };
+            }
+            // The copy must sit directly in its worktree, and be the
+            // recorded directory there (by the worktree's descriptor).
+            let (Some(name), true) = (
+                aside.file_name(),
+                aside.parent() == Some(entry.worktree.as_path()),
+            ) else {
+                return Outcome::Skipped {
+                    reason: format!("{} isn't in its worktree: unmanaged", aside.display()),
+                };
+            };
+            let w = match crate::fsat::Dir::open(&entry.worktree) {
+                Ok(w) => w,
+                Err(error) => {
+                    return Outcome::Skipped {
+                        reason: format!("its worktree can't be opened: {error}"),
+                    };
+                }
+            };
+            let recorded = (*dev, *ino);
+            if fresh.generation != *generation
+                || !matches!(w.ids(name), Ok(Some((now, true))) if now == recorded)
+            {
+                return Outcome::Skipped {
+                    reason: format!("{} doesn't match its record: unmanaged", aside.display()),
+                };
+            }
+            if let Some(why) =
+                aside_in_use(aside, recorded, in_use, &mut Work::new(locked_work_limit()))
+            {
+                return Outcome::Skipped { reason: why };
+            }
+            if let Some(why) = mount_reason(aside) {
+                return Outcome::Skipped { reason: why };
+            }
+            drop((kache, lease));
+            // As in a delete: a checkout in the copy keeps it for a person.
+            if let Err(why) = walk_for_git(aside) {
+                let recorded = record_conflict(home, &entry.id, aside);
+                crate::events::emit(
+                    home,
+                    "prune.conflict",
+                    serde_json::json!({ "target": entry.target.display().to_string(), "reason": why, "recorded": recorded }),
+                );
+                return Outcome::Conflict {
+                    aside: aside.clone(),
+                };
+            }
+            let before = pacer.counted();
+            let removed = match w.ids(name) {
+                Ok(Some((now, true))) if now == recorded => paced_remove(&w, name, recorded, pacer),
+                Ok(_) => Err(io::Error::other("the aside copy changed")),
+                Err(error) => Err(error),
+            };
+            match removed {
+                Ok(()) => {
+                    if w.sync().is_ok() {
+                        clear_pending(home, &entry.id, |p| p == pending);
+                    }
+                    Outcome::Done { bytes }
+                }
+                Err(error) if crate::pace::is_stop(&error) => Outcome::Deferred {
+                    bytes: pacer.counted() - before,
+                    reason: error.to_string(),
+                },
+                Err(error) => Outcome::Partial {
+                    bytes,
+                    error: format!("delete {}: {error}", aside.display()),
+                },
+            }
+        }
+        Pending::Trimming { items, ids } | Pending::Sweeping { items, ids } => {
+            // A `sweeping` record is never removed by recovery:
+            // the callers leave it, and so does this, whatever reaches it.
+            if matches!(pending, Pending::Sweeping { .. }) {
+                return Outcome::Skipped {
+                    reason: "a `sweeping` record reached the removal step: it is left as it is, \
+                             with all its asides, for a person; recovery never removes them"
+                        .to_owned(),
+                };
+            }
+            // Each aside: inside the target through real directories only,
+            // and still the recorded entry. One that is gone needs nothing.
+            // One that is there but doesn't match (or can't be reached) is
+            // left alone, and so is the record, for a later pass.
+            let mut found = Vec::new();
+            let mut unmatched = 0usize;
+            // Directories of asides already gone: synced before the record
+            // goes, so a power loss can't bring one back without a record.
+            let mut gone_in = Vec::new();
+            for (index, (_, aside)) in items.iter().enumerate() {
+                let recorded = ids.get(index).copied().flatten();
+                let reached = aside
+                    .parent()
+                    .zip(aside.file_name())
+                    .ok_or_else(|| io::Error::other("no parent"))
+                    .and_then(|(parent, name)| {
+                        let rel = parent
+                            .strip_prefix(&entry.target)
+                            .map_err(|_| io::Error::other("outside the target"))?;
+                        Ok((crate::fsat::Dir::open_under(&entry.target, rel)?, name))
+                    });
+                match reached {
+                    Ok((dir, name)) => match (dir.ids(name), recorded) {
+                        (Ok(None), _) => gone_in.push(dir),
+                        (Ok(Some((now, _))), Some(recorded)) if now == recorded => {
+                            found.push((dir, name.to_os_string(), recorded, aside.as_path()));
+                        }
+                        _ => unmatched += 1,
+                    },
+                    // Its directory is gone (or a symlink): if nothing is at
+                    // the path, there is nothing left of it. The nearest
+                    // directory that still exists recorded that removal:
+                    // it is synced too, before the record goes.
+                    Err(_) if provably_absent(aside) => match nearest_dir(&entry.target, aside) {
+                        Some(dir) => gone_in.push(dir),
+                        None => unmatched += 1,
+                    },
+                    Err(_) => unmatched += 1,
+                }
+            }
+            let before = found.len();
+            found.retain(|(_, _, _, p)| mount_reason(p).is_none());
+            unmatched += before - found.len();
+            let paths = scan_roots(found.iter().map(|(_, _, _, p)| *p));
+            match in_use(&paths, false) {
+                Ok(None) => {}
+                Ok(Some(why)) => return Outcome::Skipped { reason: why },
+                Err(error) => {
+                    return Outcome::Skipped {
+                        reason: format!("processes can't be scanned: {error}"),
+                    };
+                }
+            }
+            // Measured before the locks were taken (see `size_of`).
+            let sizes: Vec<u64> = found.iter().map(|(_, _, _, p)| size_of(p)).collect();
+            drop((kache, lease));
+            let mut freed = 0u64;
+            let mut errors = Vec::new();
+            // Asides the day's cap stopped (or never started): the record
+            // stays, for a pass on a later day.
+            let mut deferred = 0usize;
+            for ((dir, name, recorded, path), size) in found.iter().zip(sizes) {
+                if pacer.exhausted() {
+                    deferred += 1;
+                    continue;
+                }
+                let before = pacer.counted();
+                let removed = match dir.ids(name) {
+                    Ok(Some((now, _))) if now == *recorded => {
+                        paced_remove(dir, name, *recorded, pacer)
+                    }
+                    Ok(_) => Err(io::Error::other("the aside changed")),
+                    Err(error) => Err(error),
+                };
+                let result = match removed {
+                    Ok(()) => {
+                        freed += size;
+                        Outcome::Done { bytes: size }
+                    }
+                    Err(error) if crate::pace::is_stop(&error) => {
+                        let part = pacer.counted() - before;
+                        freed += part;
+                        deferred += 1;
+                        Outcome::Deferred {
+                            bytes: part,
+                            reason: error.to_string(),
+                        }
+                    }
+                    // Part of it may be gone: count it (an upper bound), so
+                    // `kache gc` runs.
+                    Err(error) => {
+                        freed += size;
+                        errors.push(format!("delete {}: {error}", path.display()));
+                        Outcome::Partial {
+                            bytes: size,
+                            error: error.to_string(),
+                        }
+                    }
+                };
+                // Each aside's own result, as a first pass logs each item.
+                crate::events::emit(
+                    home,
+                    "prune.action",
+                    serde_json::json!({
+                        "target": entry.target.display().to_string(),
+                        "action": "finish",
+                        "path": path.display().to_string(),
+                        "bytes": result.freed(),
+                        "result": result,
+                    }),
+                );
+            }
+            if unmatched > 0 {
+                errors.push(format!(
+                    "{unmatched} recorded asides don't match their record: left alone"
+                ));
+            }
+            if errors.is_empty() && deferred > 0 {
+                Outcome::Deferred {
+                    bytes: freed,
+                    reason: format!(
+                        "{deferred} of {} asides wait: {}",
+                        found.len(),
+                        pacer.stop_reason()
+                    ),
+                }
+            } else if errors.is_empty()
+                && found.iter().all(|(dir, _, _, _)| dir.sync().is_ok())
+                && gone_in.iter().all(|dir| dir.sync().is_ok())
+            {
+                clear_pending(home, &entry.id, |p| p == pending);
+                let _ = bytes;
+                Outcome::Done { bytes: freed }
+            } else if freed > 0 {
+                Outcome::Partial {
+                    bytes: freed,
+                    error: errors.join("; "),
+                }
+            } else {
+                Outcome::Failed {
+                    error: errors.join("; "),
+                }
+            }
+        }
+        Pending::Conflict { .. } => Outcome::Skipped {
+            reason: "a conflict is left for a person".to_owned(),
+        },
+    }
+}
+
+/// Whether this OS may delete: macOS only, for now. Linux hides the paths
+/// of non-dumpable processes, so its process scan fails closed on most
+/// hosts, and its group listing isn't one kernel call (see
+/// `procinfo::group_members`). A hard gate, not only that scan: a release
+/// build on any other OS never deletes and never finishes a leftover.
+/// Whether the incremental sweep may run here: where `--apply` may.
+#[must_use]
+pub fn sweep_supported() -> bool {
+    apply_supported()
+}
+
+fn apply_supported() -> bool {
+    // Debug builds only: act as another OS (the gate's own test).
+    if crate::fault::active("prune-os-unsupported") {
+        return false;
+    }
+    // Debug builds only: the contract tests of the prune steps run on
+    // Linux CI too. Release builds never read the fault.
+    cfg!(target_os = "macos") || crate::fault::active("prune-any-os")
+}
+
+/// `ferric prune [--json] [--apply] [--target T [--delete]]`: prints the
+/// plan, and with `apply` carries it out. A pass first finishes leftovers
+/// (from their durable records only), then applies each plan. After a pass
+/// that deleted anything, `gc` runs once (`kache gc --json`), and its
+/// figures go into a `prune.gc` event.
+///
+/// # Errors
+///
+/// Output can't be written.
+pub fn run(
+    home: &Home,
+    cfg: &Config,
+    options: &Options,
+    apply_it: bool,
+    json: bool,
+    in_use: InUse<'_>,
+    gc: &dyn Fn() -> Option<serde_json::Value>,
+) -> anyhow::Result<std::process::ExitCode> {
+    // The opt-in for incremental deletion, before anything else.
+    if options.incremental && apply_it && !cfg.prune.incremental_delete {
+        return Err(anyhow::Error::new(DeleteOff));
+    }
+    if apply_it && !apply_supported() {
+        anyhow::bail!(
+            "`ferric prune --apply` runs on macOS only: on this OS the process scan \
+             can't prove a target unused, so nothing is deleted, and no leftover \
+             is finished. A dry run (`ferric prune`) still reports the plan."
+        );
+    }
+    // The incremental sweep (the background worker, and `prune
+    // --incremental`) never runs the live hints provider: it plans on
+    // `managed_roots` evidence only (the leases still guard every target),
+    // so the detached worker never waits on, or stops, a provider child.
+    let hints = if options.incremental {
+        None
+    } else {
+        crate::hints::load(cfg).ok()
+    };
+    // The incremental sweep deletes in bounded batches, with a pause after
+    // each and a cap per UTC day (`crate::pace`). Every other prune is
+    // unlimited (and leaves the sweep's paced leftovers alone).
+    let (limits, warnings) = Limits::from_config(&cfg.prune);
+    if options.incremental && !warnings.is_empty() {
+        for warning in &warnings {
+            eprintln!("ferric: {warning}");
+        }
+        crate::events::emit(
+            home,
+            "prune.limits_held",
+            serde_json::json!({ "warnings": warnings }),
+        );
+    }
+    // The sweep's start: a target that a build used after it (during the
+    // leftovers, say) keeps its incremental data in this pass.
+    let started_ms = now_ms();
+    let mut pacer = if options.incremental && apply_it {
+        Pacer::new(home, limits)
+    } else {
+        Pacer::unlimited()
+    };
+    let leftovers = if apply_it {
+        finish_leftovers_paced(home, cfg, options, in_use, &mut pacer)
+    } else {
+        Vec::new()
+    };
+    let plans = plan(home, cfg, hints.as_ref(), options);
+    // A plan-only incremental pass (the default: deletion is off) reports
+    // each target's plan: every candidate dir with its bytes, and every
+    // refused path with its reason.
+    if options.incremental && !apply_it {
+        for p in &plans {
+            crate::events::emit(
+                home,
+                "prune.incremental_plan",
+                serde_json::json!({
+                    "target": p.target.to_string_lossy(),
+                    "action": p.action,
+                    "why": p.why,
+                    "candidates": p.items.iter().map(|i| serde_json::json!({ "path": i.path.to_string_lossy(), "bytes": i.bytes, "files": i.files })).collect::<Vec<_>>(),
+                    "refused": p.refused,
+                    "delete": cfg.prune.incremental_delete,
+                }),
+            );
+        }
+    }
+    let mut results = Vec::new();
+    if apply_it {
+        crate::fault::pause("prune.planned");
+        for plan in &plans {
+            if let Action::Nothing { reason } = &plan.action {
+                // The detached worker's output goes nowhere: a target that
+                // was left alone says why in the event log.
+                if options.incremental && reason.starts_with("left alone:") {
+                    crate::events::emit(
+                        home,
+                        "prune.incremental_left_alone",
+                        serde_json::json!({
+                            "target": plan.target.to_string_lossy(),
+                            "reason": reason,
+                            "refused": plan.refused,
+                        }),
+                    );
+                }
+                continue;
+            }
+            if plan.seen.incremental && plan.seen.last_used_ms >= started_ms {
+                results.push((
+                    plan.target.clone(),
+                    Outcome::Skipped {
+                        reason: "a build used it after the sweep started".to_owned(),
+                    },
+                ));
+                continue;
+            }
+            // A new hints answer for each destructive apply, read outside
+            // the locks: a worktree that turned busy since the plan must
+            // stop it. Apply compares it with the plan under the locks.
+            let now = if options.incremental {
+                None
+            } else {
+                crate::hints::load(cfg).ok()
+            };
+            results.push((
+                plan.target.clone(),
+                apply_paced(home, cfg, now.as_ref(), plan, in_use, &mut pacer),
+            ));
+        }
+    }
+    pacer.finish();
+    // The limits, and what today used (a dry run reads the record only).
+    let limits_json = options.incremental.then(|| {
+        let today = pacer.today().unwrap_or_else(|| {
+            let now = crate::events::now_ms();
+            let (ledger, _) = crate::pace::Ledger::load(home, now);
+            if ledger.day == now / 86_400_000 {
+                ledger.bytes
+            } else {
+                0
+            }
+        });
+        serde_json::json!({
+            "batch_bytes": limits.batch_bytes,
+            "pause_secs": limits.pause.as_secs(),
+            "day_bytes": limits.day_bytes,
+            "today_bytes": today,
+            "allowance": cfg.prune.incremental_limits_allowance,
+        })
+    });
+    let deleted_any = leftovers.iter().chain(&results).any(|(_, o)| o.freed() > 0);
+    // The incremental sweep: one event per target it acted on,
+    // with the dirs and the bytes freed. Incremental dirs aren't Kache's
+    // store, so it never runs `kache gc`.
+    if options.incremental {
+        for (target, outcome) in &results {
+            let plan = plans.iter().find(|p| &p.target == target);
+            crate::events::emit(
+                home,
+                "prune.incremental",
+                serde_json::json!({
+                    "target": target.to_string_lossy(),
+                    "why": plan.and_then(|p| p.why.clone()),
+                    // The plan's dirs; each item's own result is its
+                    // `prune.action` event.
+                    "planned_dirs": plan.map(|p| p.items.iter().map(|i| i.path.to_string_lossy().into_owned()).collect::<Vec<_>>()),
+                    "bytes_upper_bound": outcome.freed(),
+                    "outcome": outcome,
+                }),
+            );
+        }
+    }
+    let gc_figures = if deleted_any && !options.incremental {
+        gc()
+    } else {
+        None
+    };
+    if deleted_any {
+        crate::events::emit(home, "prune.gc", serde_json::json!({ "gc": gc_figures }));
+    }
+    if json {
+        let plans_json: Vec<serde_json::Value> = plans
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "target": p.target,
+                    "worktree": p.worktree,
+                    "managed": match &p.managed { Ok(e) => serde_json::json!({"evidence": e}), Err(why) => serde_json::json!({"unmanaged": why}) },
+                    "action": p.action,
+                    "why": p.why,
+                    "refused": p.refused,
+                    "items": p.items,
+                    "bytes": p.bytes,
+                })
+            })
+            .collect();
+        let outcomes = |list: &[(PathBuf, Outcome)]| -> Vec<serde_json::Value> {
+            list.iter()
+                .map(|(t, o)| serde_json::json!({ "target": t, "outcome": o }))
+                .collect()
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "applied": apply_it,
+                "plans": plans_json,
+                "leftovers": outcomes(&leftovers),
+                "results": outcomes(&results),
+                "gc": gc_figures,
+                "limits": limits_json,
+            }))?
+        );
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
+    if !apply_it {
+        println!("dry run: nothing is changed (use --apply)");
+    }
+    if let Some(l) = &limits_json {
+        let gib = |key: &str| l[key].as_u64().unwrap_or(0) as f64 / f64::from(1u32 << 30);
+        println!(
+            "limits: batches of at most {:.1} GiB, a pause of {} s after each, at most {:.1} GiB \
+             a UTC day ({:.1} GiB used today)",
+            gib("batch_bytes"),
+            l["pause_secs"],
+            gib("day_bytes"),
+            gib("today_bytes"),
+        );
+    }
+    for p in &plans {
+        let action = match &p.action {
+            Action::Delete => "delete".to_owned(),
+            Action::Trim => format!("trim {} items", p.items.len()),
+            Action::Nothing { reason } => format!("nothing: {reason}"),
+        };
+        let why = p
+            .why
+            .as_deref()
+            .map_or_else(String::new, |why| format!(" ({why})"));
+        println!(
+            "{}: {action}, {} bytes (upper bound){why}",
+            p.target.display(),
+            p.bytes
+        );
+        for i in p.items.iter().filter(|i| i.files.is_some()) {
+            println!(
+                "  candidate {}: {} bytes, {} files",
+                i.path.to_string_lossy().escape_debug(),
+                i.bytes,
+                i.files.unwrap_or(0)
+            );
+        }
+        for r in &p.refused {
+            println!(
+                "  refused {}: {}",
+                r.path.to_string_lossy().escape_debug(),
+                r.reason
+            );
+        }
+    }
+    for (t, o) in leftovers.iter().chain(&results) {
+        println!("{}: {}", t.display(), serde_json::to_string(o)?);
+    }
+    if let Some(figures) = gc_figures {
+        println!("kache gc: {figures}");
+    }
+    Ok(std::process::ExitCode::SUCCESS)
+}

@@ -1,0 +1,7994 @@
+//! Lease and prune safety (phase 05), a critical contract: ferric must
+//! never delete what it doesn't manage, nor delete under a build.
+//!
+//! Each test sets up a real git repo with linked worktrees under a
+//! `managed_roots` directory, registers targets by building through the
+//! shim (a fake cargo), and plans or applies prunes through the library or
+//! the `ferric prune` CLI.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use common::{Sandbox, Supervised};
+use ferric::config::Config;
+use ferric::hints::Hints;
+use ferric::home::Pool;
+use ferric::prune::{self, Action, Options, Outcome};
+use ferric::slots;
+
+/// The fake real cargo: `metadata` answers from `$PWD`, a build creates
+/// `target/debug/deps` and logs `start` and `end` with the worktree's name,
+/// and sleeps `SLEEP`. With `LINGER` (a pid file), it leaves a child that
+/// outlives it: cwd `/`, executable `/bin/sleep`, and a target file open.
+/// Its survivors ignore SIGHUP: a stopped holder makes the kernel send
+/// SIGHUP to the whole build group once the shim's exit orphans it.
+const CARGO: &str = r#"if case " $* " in *" metadata "*) true ;; *) false ;; esac; then
+  echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$PWD/target\",\"build_directory\":\"$PWD/target\"}"; exit 0
+fi
+name=$(basename "$PWD")
+echo "start $name" >> "$LOG"
+mkdir -p "$PWD/target/debug/deps" "$PWD/target/debug/incremental"
+if [ -n "$LINGER" ]; then
+  T="$PWD/target"; touch "$T/debug/held"
+  (cd / && trap '' HUP && exec sleep 30 3<"$T/debug/held") &
+  echo $! > "$LINGER"
+fi
+if [ -n "$FORK_AFTER" ]; then
+  T="$PWD/target"; touch "$T/debug/held"
+  ( cd /; trap '' HUP
+    until [ -f "$FORK_AFTER.go" ]; do sleep 0.05; done
+    # Two generations that fork and exit: only the grandchild stays.
+    ( (exec sleep 30 3<"$T/debug/held") & echo $! > "$FORK_AFTER.child" ) &
+  ) &
+  echo $! > "$FORK_AFTER"
+fi
+sleep "${SLEEP:-0}"
+echo "end $name" >> "$LOG""#;
+
+struct Lab {
+    sb: Sandbox,
+    main: PathBuf,
+    worktrees: Vec<PathBuf>,
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+        .args(["-c", "protocol.file.allow=always"])
+        .args(args)
+        .current_dir(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+fn crate_dir(dir: &Path) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"w\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.rs"), "").unwrap();
+    fs::write(dir.join(".gitignore"), "target\n").unwrap();
+}
+
+/// A repo `repo/` and `n` linked worktrees `wt/w<i>` (the managed root).
+fn lab(n: usize) -> Lab {
+    let sb = Sandbox::new(2, CARGO);
+    let main = sb.root.join("repo");
+    crate_dir(&main);
+    git(&main, &["init", "-q"]);
+    git(&main, &["add", "-A"]);
+    git(&main, &["commit", "-qm", "init"]);
+    fs::create_dir_all(sb.root.join("wt")).unwrap();
+    let mut worktrees = Vec::new();
+    for i in 0..n {
+        let path = sb.root.join(format!("wt/w{i}"));
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("b{i}"),
+                path.to_str().unwrap(),
+            ],
+        );
+        worktrees.push(path.canonicalize().unwrap());
+    }
+    Lab {
+        sb,
+        main: main.canonicalize().unwrap(),
+        worktrees,
+    }
+}
+
+impl Lab {
+    /// Builds in `dir` through the shim (registers its target).
+    fn build_in(&self, dir: &Path, envs: &[(&str, &str)]) -> Supervised {
+        let mut cmd = self.sb.command(self.sb.root.join("home/bin/cargo"));
+        cmd.arg("build").current_dir(dir);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        Supervised::spawn(cmd)
+    }
+
+    fn build(&self, i: usize) {
+        let mut run = self.build_in(&self.worktrees[i], &[]);
+        assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    }
+
+    fn target(&self, i: usize) -> PathBuf {
+        self.worktrees[i].join("target")
+    }
+
+    fn id(&self, target: &Path) -> String {
+        ferric::target::target_id(target)
+    }
+
+    fn cfg(&self) -> Config {
+        Config {
+            managed_roots: vec![self.sb.root.join("wt")],
+            ..Config::default()
+        }
+    }
+
+    /// A complete, fresh hints answer with these states.
+    fn hints(&self, states: &[(&Path, &str)]) -> Hints {
+        let worktrees: Vec<serde_json::Value> = states
+            .iter()
+            .map(|(path, state)| serde_json::json!({ "path": path, "state": state }))
+            .collect();
+        let json = serde_json::json!({
+            "root": self.sb.root.join("wt"),
+            "complete": true,
+            "observed_at": ferric::events::now_ms(),
+            "worktrees": worktrees,
+        });
+        ferric::hints::parse(&json.to_string(), "file").unwrap()
+    }
+
+    fn plan_for(&self, cfg: &Config, hints: Option<&Hints>, target: &Path) -> prune::Plan {
+        prune::plan(&self.sb.home(), cfg, hints, &Options::default())
+            .into_iter()
+            .find(|p| p.target == target)
+            .unwrap_or_else(|| panic!("no plan for {}", target.display()))
+    }
+}
+
+/// Nothing uses anything.
+fn idle(_: &[&Path], _: bool) -> std::io::Result<Option<String>> {
+    Ok(None)
+}
+
+/// Sets the modification time of `path` and everything below it.
+fn age(path: &Path, days: u64) {
+    let when = SystemTime::now() - Duration::from_secs(days * 86_400);
+    let meta = fs::symlink_metadata(path).unwrap();
+    // A link is aged itself, never what it points to.
+    if meta.file_type().is_symlink() {
+        age_link(path, days);
+        return;
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            age(&entry.unwrap().path(), days);
+        }
+    }
+    fs::File::open(path).unwrap().set_modified(when).unwrap();
+}
+
+fn unmanaged(plan: &prune::Plan) -> String {
+    match &plan.managed {
+        Err(why) => why.clone(),
+        Ok(evidence) => panic!("{} is managed ({evidence:?})", plan.target.display()),
+    }
+}
+
+#[test]
+fn a_dry_run_deletes_nothing() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let plans = prune::plan(
+        &lab.sb.home(),
+        &lab.cfg(),
+        Some(&hints),
+        &Options::default(),
+    );
+    let plan = plans.iter().find(|p| p.target == t).unwrap();
+    assert_eq!(plan.action, Action::Delete);
+    // Planning (and the CLI without --apply) changes nothing.
+    let out = lab
+        .sb
+        .command(common::FERRIC)
+        .args(["prune", "--json"])
+        .env(ferric::hints::FILE_ENV, write_hints(&lab, &hints))
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(t.join("debug").is_dir(), "a dry run deleted the target");
+}
+
+fn write_hints(lab: &Lab, hints: &Hints) -> PathBuf {
+    let path = lab.sb.root.join("hints.json");
+    let worktrees: Vec<serde_json::Value> = hints
+        .worktrees
+        .iter()
+        .map(|w| serde_json::json!({ "path": w.path, "state": serde_json::to_value(w.state).unwrap() }))
+        .collect();
+    fs::write(
+        &path,
+        serde_json::json!({
+            "root": lab.sb.root.join("wt"),
+            "complete": true,
+            "observed_at": ferric::events::now_ms(),
+            "worktrees": worktrees,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn a_surplus_target_is_deleted_and_its_entry_says_so() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    assert!(!t.exists(), "the target is still there");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "deleted");
+    assert_eq!(entry.generation, 1);
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+    // Nothing else in the worktree went.
+    assert!(lab.worktrees[0].join("Cargo.toml").exists());
+    let leftovers: Vec<_> = fs::read_dir(&lab.worktrees[0])
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-removing"))
+        .collect();
+    assert!(leftovers.is_empty(), "an aside copy was left");
+}
+
+#[test]
+fn targets_ferric_does_not_manage_are_never_touched() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let home = lab.sb.home();
+    // The main worktree, even inside managed_roots.
+    let mut run = lab.build_in(&lab.main, &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let main_t = lab.main.join("target");
+    // w1's marker names another path.
+    let t1 = lab.target(1);
+    let mut marker = ferric::target::read_marker(&t1).unwrap().unwrap();
+    marker.target = lab.sb.root.join("elsewhere");
+    fs::write(
+        t1.join(ferric::target::MARKER),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+    // An unregistered target.
+    let stray = lab.sb.root.join("wt/stray/target");
+    fs::create_dir_all(stray.join("debug")).unwrap();
+
+    let mut cfg = lab.cfg();
+    cfg.managed_roots.push(lab.sb.root.clone());
+    let everything_surplus = lab.hints(&[
+        (&lab.worktrees[0], "surplus"),
+        (&lab.worktrees[1], "surplus"),
+        (&lab.main, "surplus"),
+    ]);
+    let plans = prune::plan(&home, &cfg, Some(&everything_surplus), &Options::default());
+    assert!(
+        plans.iter().all(|p| p.target != stray),
+        "an unregistered target was planned"
+    );
+    let main_plan = plans.iter().find(|p| p.target == main_t).unwrap();
+    assert_eq!(unmanaged(main_plan), "main-worktree");
+    let t1_plan = plans.iter().find(|p| p.target == t1).unwrap();
+    assert_eq!(unmanaged(t1_plan), "marker-mismatch");
+    for plan in &plans {
+        let _ = prune::apply(&home, &cfg, Some(&everything_surplus), plan, &idle);
+    }
+    assert!(
+        main_t.join("debug").is_dir(),
+        "the main worktree's target was deleted"
+    );
+    assert!(
+        t1.join("debug").is_dir(),
+        "a marker-mismatch target was deleted"
+    );
+    assert!(
+        stray.join("debug").is_dir(),
+        "an unregistered target was deleted"
+    );
+    assert!(
+        !lab.target(0).exists(),
+        "the managed surplus target wasn't deleted"
+    );
+}
+
+#[test]
+fn protected_roots_win() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let hints = lab.hints(&[
+        (&lab.worktrees[0], "surplus"),
+        (&lab.worktrees[1], "surplus"),
+    ]);
+    let mut cfg = lab.cfg();
+    // w0's target itself, and a subtree inside w1's target.
+    cfg.protected_roots = vec![lab.target(0), lab.target(1).join("debug")];
+    let home = lab.sb.home();
+    for i in 0..2 {
+        let plan = lab.plan_for(&cfg, Some(&hints), &lab.target(i));
+        assert_eq!(unmanaged(&plan), "protected");
+        let _ = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+        assert!(
+            lab.target(i).join("debug").is_dir(),
+            "a protected target was deleted"
+        );
+    }
+}
+
+#[test]
+fn busy_and_failed_hints_allow_nothing() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let hints = lab.hints(&[(&lab.worktrees[0], "busy"), (&lab.worktrees[1], "failed")]);
+    let cfg = lab.cfg();
+    for i in 0..2 {
+        let t = lab.target(i);
+        fs::create_dir_all(t.join("debug/incremental/w-1")).unwrap();
+        age(&t.join("debug/incremental"), 30);
+        let plan = lab.plan_for(&cfg, Some(&hints), &t);
+        assert!(
+            matches!(plan.action, Action::Nothing { .. }),
+            "{:?}",
+            plan.action
+        );
+        let _ = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+        assert!(t.join("debug/incremental/w-1").is_dir());
+    }
+}
+
+#[test]
+fn a_symlinked_or_nonstandard_target_is_never_managed() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let hints = lab.hints(&[
+        (&lab.worktrees[0], "surplus"),
+        (&lab.worktrees[1], "surplus"),
+    ]);
+    let cfg = lab.cfg();
+    let home = lab.sb.home();
+    // w0: `target` replaced by a symlink to the worktree's own `src`.
+    let t0 = lab.target(0);
+    fs::rename(&t0, lab.sb.root.join("t0-real")).unwrap();
+    std::os::unix::fs::symlink(lab.worktrees[0].join("src"), &t0).unwrap();
+    // w1: the registered target holds a Cargo.toml (a crate dir).
+    let t1 = lab.target(1);
+    fs::write(t1.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    for (t, i) in [(&t0, 0), (&t1, 1)] {
+        let plan = lab.plan_for(&cfg, Some(&hints), t);
+        let why = unmanaged(&plan);
+        assert!(
+            [
+                "not-canonical",
+                "target-not-a-real-directory",
+                "source",
+                "marker-mismatch",
+                "no-marker"
+            ]
+            .contains(&why.as_str()),
+            "w{i}: {why}"
+        );
+        let _ = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    }
+    assert!(
+        lab.worktrees[0].join("src/lib.rs").exists(),
+        "a symlinked target's source was deleted"
+    );
+    assert!(
+        t1.join("Cargo.toml").exists(),
+        "a target holding Cargo.toml was deleted"
+    );
+}
+
+#[test]
+fn a_target_whose_lease_a_build_holds_is_skipped() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let home = lab.sb.home();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    let held = ferric::lease::shared(&home, &lab.id(&t), || {}).unwrap();
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert!(t.join("debug").is_dir());
+    drop(held);
+}
+
+#[test]
+fn a_held_cargo_lock_is_skipped_and_renamed_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let home = lab.sb.home();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.join("debug/.cargo-lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        matches!(outcome, Outcome::RenamedBack { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        t.join("debug").is_dir(),
+        "a target with a held .cargo-lock was deleted"
+    );
+    let entry = ferric::target::entry(&home, &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "active");
+    assert!(entry.pending.is_none());
+}
+
+#[test]
+fn an_in_use_copy_is_renamed_back_and_a_recreated_target_is_a_conflict() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let cfg = lab.cfg();
+    let home = lab.sb.home();
+    let hints = lab.hints(&[
+        (&lab.worktrees[0], "surplus"),
+        (&lab.worktrees[1], "surplus"),
+    ]);
+    // w0: in use: renamed back.
+    let t0 = lab.target(0);
+    let busy = |_: &[&Path], _: bool| Ok(Some("a test process".to_owned()));
+    let plan = lab.plan_for(&cfg, Some(&hints), &t0);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &busy);
+    assert!(
+        matches!(outcome, Outcome::RenamedBack { .. }),
+        "{outcome:?}"
+    );
+    assert!(t0.join("debug").is_dir());
+    // w1: in use, and a cargo outside ferric recreated T meanwhile: the
+    // copy stays for a person, as a durable conflict, never finished.
+    let t1 = lab.target(1);
+    let recreate = |_: &[&Path], _: bool| {
+        fs::create_dir_all(lab.target(1).join("debug")).unwrap();
+        Ok(Some("a test process".to_owned()))
+    };
+    let plan = lab.plan_for(&cfg, Some(&hints), &t1);
+    // The event log can't be written: the conflict stays durable anyway.
+    let _ = fs::remove_file(home.events_path());
+    fs::create_dir_all(home.events_path()).unwrap();
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &recreate);
+    let Outcome::Conflict { aside } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(aside.join("debug").is_dir(), "the in-use copy went");
+    let entry = ferric::target::entry(&home, &lab.id(&t1)).unwrap();
+    assert_eq!(entry.state, "conflict");
+    let finished = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    assert!(finished.is_empty(), "a conflict was finished: {finished:?}");
+    assert!(
+        aside.join("debug").is_dir(),
+        "a conflict's copy was deleted"
+    );
+    // A build keeps the conflict visible.
+    lab.build(1);
+    let entry = ferric::target::entry(&home, &lab.id(&t1)).unwrap();
+    assert_eq!(entry.state, "conflict");
+}
+
+#[test]
+fn two_pruners_delete_once() {
+    // Two pruners at the same time: the first holds its locks (paused)
+    // while the second runs its whole pass. Exactly one deletes.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.locked:{}", pauses.display());
+    let mut first = prune_cli_to(
+        &lab,
+        "first.json",
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(
+        reached(&pauses, "prune.locked"),
+        "the first pruner never took its locks"
+    );
+    let mut second = prune_cli_to(&lab, "second.json", "surplus", &["--apply"], &[]);
+    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
+    go(&pauses, "prune.locked");
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let out = |name: &str| fs::read_to_string(lab.sb.root.join(name)).unwrap_or_default();
+    let dones = [out("first.json"), out("second.json")]
+        .iter()
+        .map(|o| o.matches("\"result\": \"done\"").count())
+        .sum::<usize>();
+    assert_eq!(
+        dones,
+        1,
+        "first: {} second: {}",
+        out("first.json"),
+        out("second.json")
+    );
+    assert!(!t.exists());
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.generation, 1, "deleted twice");
+}
+
+#[test]
+fn a_leftover_aside_is_finished_only_from_its_record() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let home = lab.sb.home();
+    // w0: a pruner died after renaming aside: the record names the copy.
+    let t0 = lab.target(0);
+    let id0 = lab.id(&t0);
+    let mut entry = ferric::target::entry(&home, &id0).unwrap();
+    let (dev, ino) = ferric::target::ids(&t0).unwrap();
+    let aside = lab.worktrees[0].join(".target.ferric-removing-1-1");
+    entry.generation += 1;
+    entry.state = "deleting".to_owned();
+    entry.pending = Some(ferric::target::Pending::Deleting {
+        aside: aside.clone(),
+        dev,
+        ino,
+        generation: entry.generation,
+    });
+    fs::write(
+        home.targets_dir().join(format!("{id0}.json")),
+        serde_json::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
+    fs::rename(&t0, &aside).unwrap();
+    // w1: a directory with a matching name but no record.
+    let unrecorded = lab.worktrees[1].join(".target.ferric-removing-2-2");
+    fs::create_dir_all(unrecorded.join("debug")).unwrap();
+    // A copy whose dev and inode don't match its record is never deleted.
+    let decoy = lab.worktrees[0].join(".decoy");
+    fs::rename(&aside, &decoy).unwrap();
+    fs::create_dir_all(aside.join("debug")).unwrap();
+    let finished = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    assert!(
+        aside.join("debug").is_dir(),
+        "a copy that doesn't match its record was deleted: {finished:?}"
+    );
+    fs::remove_dir_all(&aside).unwrap();
+    fs::rename(&decoy, &aside).unwrap();
+    // Now it matches: finished, after the in-use checks.
+    let busy = |_: &[&Path], _: bool| Ok(Some("a test process".to_owned()));
+    let _ = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &busy);
+    assert!(aside.is_dir(), "an in-use leftover was deleted");
+    let finished = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    assert!(
+        !aside.exists(),
+        "the recorded leftover wasn't finished: {finished:?}"
+    );
+    assert!(
+        ferric::target::entry(&home, &id0)
+            .unwrap()
+            .pending
+            .is_none()
+    );
+    assert!(
+        unrecorded.join("debug").is_dir(),
+        "a dir with no record was deleted"
+    );
+}
+
+#[test]
+fn a_trim_removes_only_aged_items() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let cfg = lab.cfg();
+    let old = t.join("debug/incremental/w-old");
+    let new = t.join("debug/incremental/w-new");
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir_all(&new).unwrap();
+    fs::write(old.join("x"), "x").unwrap();
+    fs::write(new.join("x"), "x").unwrap();
+    age(&old, 30);
+    // A dSYM whose binary is gone.
+    fs::create_dir_all(t.join("debug/deps/gone.dSYM")).unwrap();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    assert_eq!(plan.action, Action::Trim);
+    let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    assert!(!old.exists(), "an aged incremental entry wasn't trimmed");
+    assert!(
+        new.join("x").exists(),
+        "a fresh incremental entry was trimmed"
+    );
+    assert!(!t.join("debug/deps/gone.dSYM").exists());
+    assert!(t.join("debug/deps").is_dir());
+}
+
+/// `ferric prune <args>` with a hints file saying `state` for w0.
+fn prune_cli(lab: &Lab, state: &str, args: &[&str], envs: &[(&str, &str)]) -> Supervised {
+    prune_cli_to(lab, "prune-out.json", state, args, envs)
+}
+
+/// As [`prune_cli`], with its JSON written to `out` (under the sandbox).
+fn prune_cli_to(
+    lab: &Lab,
+    out: &str,
+    state: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> Supervised {
+    let hints = write_hints(lab, &lab.hints(&[(&lab.worktrees[0], state)]));
+    let mut cmd = lab.sb.command(common::FERRIC);
+    // JSON on a file, for the assertions' messages (see `prune_out`).
+    let out = fs::File::create(lab.sb.root.join(out)).unwrap();
+    // These tests check the lease and the prune's steps, not the process
+    // scan: let a host's own unreadable processes (a Linux `systemd
+    // --user` isn't dumpable) not count. A readable process, such as a
+    // test's squatter, is still found.
+    cmd.arg("prune")
+        .arg("--json")
+        .args(args)
+        .env(ferric::hints::FILE_ENV, hints)
+        .stdout(out);
+    let mut faults = "procscan-skip-uninspectable".to_owned();
+    for (k, v) in envs {
+        if *k == "FERRIC_TEST_FAULT" {
+            (*v).clone_into(&mut faults);
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    // `--apply` runs on macOS only. These tests check the prune's steps,
+    // which Linux CI runs too, past that gate (debug builds only).
+    if cfg!(not(target_os = "macos")) {
+        faults.push_str(",prune-any-os");
+    }
+    cmd.env("FERRIC_TEST_FAULT", faults);
+    Supervised::spawn(cmd)
+}
+
+/// What the last `prune_cli` printed.
+fn prune_out(lab: &Lab) -> String {
+    fs::read_to_string(lab.sb.root.join("prune-out.json")).unwrap_or_default()
+}
+
+fn reached(pauses: &Path, point: &str) -> bool {
+    common::wait_until(Duration::from_secs(20), || {
+        pauses.join(format!("{point}.reached")).exists()
+    })
+}
+
+fn go(pauses: &Path, point: &str) {
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+}
+
+fn events(lab: &Lab, kind: &str) -> usize {
+    fs::read_to_string(lab.sb.home().events_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(&format!("\"kind\":\"{kind}\"")))
+        .count()
+}
+
+/// A process whose cwd is `dir`, killed on drop.
+struct Squatter(std::process::Child);
+
+impl Squatter {
+    fn new(dir: &Path) -> Squatter {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .current_dir(dir)
+            .spawn()
+            .unwrap();
+        // It runs from `dir` once it has started.
+        std::thread::sleep(Duration::from_millis(200));
+        Squatter(child)
+    }
+}
+
+impl Drop for Squatter {
+    fn drop(&mut self) {
+        let _ = ferric::sig::kill_child(&mut self.0);
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_build_waiting_on_a_delete_is_admitted_again_into_a_fresh_target() {
+    // The pruner holds the lease (paused after taking its locks). A build
+    // of w0 begins admission and waits on the lease. The pruner deletes
+    // the target. The build must notice (a new generation), release
+    // everything and be admitted again, once, into a fresh target: the old
+    // inode is never shared.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // Marks the old directory: inode numbers can be reused at once (Linux).
+    fs::write(t.join("old-target"), "").unwrap();
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let trace = lab.sb.root.join("trace");
+    let spec = format!("prune.locked:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(
+        reached(&pauses, "prune.locked"),
+        "the pruner never took its locks"
+    );
+    let mut build = lab.build_in(
+        &lab.worktrees[0],
+        &[("FERRIC_TEST_TRACE", trace.to_str().unwrap())],
+    );
+    assert!(
+        common::wait_until(Duration::from_secs(20), || fs::read_to_string(&trace)
+            .is_ok_and(|t| t.contains("lease.waiting"))),
+        "the build never waited on the lease"
+    );
+    go(&pauses, "prune.locked");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_eq!(build.wait(), Some(0), "{}", build.stderr());
+    assert_eq!(
+        events(&lab, "lease.restart"),
+        1,
+        "the build wasn't admitted again exactly once: {}",
+        prune_out(&lab)
+    );
+    assert!(
+        t.is_dir(),
+        "the build made no fresh target: {}",
+        prune_out(&lab)
+    );
+    assert!(
+        !t.join("old-target").exists(),
+        "the build used the deleted target: {}",
+        prune_out(&lab)
+    );
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(
+        entry.state, "active",
+        "the build didn't set the entry back to active"
+    );
+    assert_eq!(entry.generation, 1);
+}
+
+#[test]
+fn a_build_after_a_prune_is_admitted_at_once() {
+    let lab = lab(1);
+    lab.build(0);
+    let mut pruner = prune_cli(&lab, "surplus", &["--apply"], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(!lab.target(0).exists(), "not deleted: {}", prune_out(&lab));
+    lab.build(0);
+    assert_eq!(events(&lab, "lease.restart"), 0);
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&lab.target(0))).unwrap();
+    assert_eq!(entry.state, "active");
+    assert_eq!(entry.generation, 1, "the generation wasn't kept");
+}
+
+#[test]
+fn an_in_use_copy_is_renamed_back_before_a_waiting_build_sees_it() {
+    // A process works inside the target. The pruner renames the target
+    // aside, finds that process, and renames it back while it still holds
+    // the lease: the build waiting on the lease never sees a half-state.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let old = ferric::target::ids(&t).unwrap();
+    let _squatter = Squatter::new(&t.join("debug"));
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let trace = lab.sb.root.join("trace");
+    let spec = format!("prune.locked:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(reached(&pauses, "prune.locked"));
+    let mut build = lab.build_in(
+        &lab.worktrees[0],
+        &[("FERRIC_TEST_TRACE", trace.to_str().unwrap())],
+    );
+    assert!(common::wait_until(Duration::from_secs(20), || {
+        fs::read_to_string(&trace).is_ok_and(|t| t.contains("lease.waiting"))
+    }));
+    go(&pauses, "prune.locked");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_eq!(build.wait(), Some(0), "{}", build.stderr());
+    assert_eq!(
+        ferric::target::ids(&t),
+        Some(old),
+        "the in-use target wasn't renamed back"
+    );
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "active");
+    assert!(entry.pending.is_none());
+}
+
+#[test]
+fn source_that_appears_in_the_aside_copy_stops_the_delete() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.renamed:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(reached(&pauses, "prune.renamed"));
+    let aside = fs::read_dir(&lab.worktrees[0])
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("ferric-removing"))
+        .expect("the aside copy");
+    fs::create_dir_all(aside.join(".git")).unwrap();
+    go(&pauses, "prune.renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        t.join(".git").is_dir(),
+        "a copy that held source wasn't renamed back"
+    );
+}
+
+/// Registers `t` (in worktree `w`) as the shim would: a marker in it and a
+/// registry entry, copied from w0's entry with the paths changed.
+fn register(lab: &Lab, w: &Path, t: &Path) {
+    let home = lab.sb.home();
+    let t = t.canonicalize().unwrap();
+    let id = ferric::target::target_id(&t);
+    let marker = ferric::target::Marker {
+        schema: 1,
+        target: t.clone(),
+        id: id.clone(),
+        created_ms: ferric::events::now_ms(),
+    };
+    fs::write(
+        t.join(ferric::target::MARKER),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+    let mut entry = ferric::target::entry(&home, &lab.id(&lab.target(0))).unwrap();
+    entry.id = id.clone();
+    entry.target = t.clone();
+    entry.worktree = w.canonicalize().unwrap();
+    entry.workspace = entry.worktree.clone();
+    entry.standard = false;
+    let (dev, ino) = ferric::target::ids(&t).unwrap();
+    entry.dev = dev;
+    entry.ino = ino;
+    fs::write(
+        home.targets_dir().join(format!("{id}.json")),
+        serde_json::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn nonstandard_targets_and_submodules_are_never_managed() {
+    let lab = lab(1);
+    lab.build(0);
+    let w = lab.worktrees[0].clone();
+    // A target at `--target-dir W/crates/widget` (a crate dir), and one at
+    // `W/src`.
+    let widget = w.join("crates/widget");
+    fs::create_dir_all(widget.join("debug")).unwrap();
+    fs::write(widget.join("Cargo.toml"), "[package]\nname = \"widget\"\n").unwrap();
+    register(&lab, &w, &widget);
+    register(&lab, &w, &w.join("src"));
+    // A submodule of the main worktree, inside managed_roots.
+    let sub_origin = lab.sb.root.join("sub-origin");
+    crate_dir(&sub_origin);
+    git(&sub_origin, &["init", "-q"]);
+    git(&sub_origin, &["add", "-A"]);
+    git(&sub_origin, &["commit", "-qm", "init"]);
+    git(
+        &lab.main,
+        &[
+            "submodule",
+            "add",
+            "-q",
+            sub_origin.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    let sub = lab.main.join("sub");
+    let mut run = lab.build_in(&sub, &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let sub_t = sub.join("target");
+    assert!(sub_t.is_dir(), "the submodule's build made no target");
+
+    let mut cfg = lab.cfg();
+    cfg.managed_roots.push(lab.sb.root.clone());
+    let hints = lab.hints(&[(&w, "surplus"), (&lab.main, "surplus"), (&sub, "surplus")]);
+    let home = lab.sb.home();
+    let plans = prune::plan(&home, &cfg, Some(&hints), &Options::default());
+    for (t, expected) in [
+        (widget.canonicalize().unwrap(), "source"),
+        (w.join("src").canonicalize().unwrap(), "nonstandard-target"),
+        (sub_t.canonicalize().unwrap(), "not-a-linked-worktree"),
+    ] {
+        let plan = plans
+            .iter()
+            .find(|p| p.target == t)
+            .unwrap_or_else(|| panic!("no plan for {}", t.display()));
+        let why = unmanaged(plan);
+        assert!(
+            why == expected || why == "nonstandard-target",
+            "{}: {why}",
+            t.display()
+        );
+        let _ = prune::apply(&home, &cfg, Some(&hints), plan, &idle);
+    }
+    assert!(
+        widget.join("Cargo.toml").exists(),
+        "a crate dir was deleted"
+    );
+    assert!(w.join("src/lib.rs").exists(), "W/src was deleted");
+    assert!(sub_t.is_dir(), "a submodule's target was deleted");
+}
+
+#[test]
+fn a_trim_never_follows_a_symlink_out_of_the_target() {
+    // `T/debug/deps` is a symlink to a directory outside T that holds an
+    // old dSYM. Neither the plan nor apply may reach through it.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let outside = lab.sb.root.join("outside");
+    fs::create_dir_all(outside.join("victim.dSYM")).unwrap();
+    fs::write(outside.join("victim.dSYM/keep"), "x").unwrap();
+    age(&outside, 30);
+    fs::remove_dir_all(t.join("debug/deps")).unwrap();
+    std::os::unix::fs::symlink(&outside, t.join("debug/deps")).unwrap();
+    // Something else to trim, so the plan is a trim.
+    fs::create_dir_all(t.join("debug/incremental/w-old")).unwrap();
+    age(&t.join("debug/incremental"), 30);
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    assert!(
+        plan.items
+            .iter()
+            .all(|i| i.path.starts_with(&t) && !i.path.starts_with(t.join("debug/deps"))),
+        "the plan reached through a symlink: {:?}",
+        plan.items
+    );
+    let _ = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        outside.join("victim.dSYM/keep").exists(),
+        "a trim deleted outside the target"
+    );
+}
+
+#[test]
+fn a_hint_that_changes_after_the_plan_never_becomes_another_action() {
+    // Planned as a surplus delete. By apply time the hints are gone (stale):
+    // the evidence is `managed_roots` only, which never allows that delete.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    assert_eq!(plan.action, Action::Delete);
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert!(t.join("debug").is_dir(), "a delete ran on changed evidence");
+}
+
+#[test]
+fn a_trim_item_used_after_the_plan_is_kept() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let entry = t.join("debug/incremental/w-old");
+    fs::create_dir_all(entry.join("s-1")).unwrap();
+    age(&t.join("debug/incremental"), 30);
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    assert!(
+        plan.items.iter().any(|i| i.path == entry),
+        "{:?}",
+        plan.items
+    );
+    // A build writes a new session into it after the plan.
+    fs::create_dir_all(entry.join("s-2")).unwrap();
+    let _ = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        entry.join("s-2").is_dir(),
+        "an entry used after the plan was trimmed"
+    );
+}
+
+#[test]
+fn leftover_recovery_honors_protection_and_sets_the_state() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let home = lab.sb.home();
+    // Each worktree: a pruner died after recording the delete. w0 renamed T
+    // aside, w1 died before the rename.
+    let mut asides = Vec::new();
+    for i in 0..2 {
+        let t = lab.target(i);
+        let id = lab.id(&t);
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        let (dev, ino) = ferric::target::ids(&t).unwrap();
+        let aside = lab.worktrees[i].join(format!(".target.ferric-removing-{i}-1"));
+        entry.generation += 1;
+        entry.state = "deleting".to_owned();
+        entry.pending = Some(ferric::target::Pending::Deleting {
+            aside: aside.clone(),
+            dev,
+            ino,
+            generation: entry.generation,
+        });
+        fs::write(
+            home.targets_dir().join(format!("{id}.json")),
+            serde_json::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+        if i == 0 {
+            fs::rename(&t, &aside).unwrap();
+        }
+        asides.push(aside);
+    }
+    // Protected now: recovery must not delete w0's copy.
+    let mut cfg = lab.cfg();
+    cfg.protected_roots = vec![lab.worktrees[0].clone()];
+    let _ = prune::finish_leftovers(&home, &cfg, &Options::default(), &idle);
+    assert!(asides[0].is_dir(), "recovery deleted a protected copy");
+    // w1: no copy (the rename never happened): `active` again.
+    let w1 = ferric::target::entry(&home, &lab.id(&lab.target(1))).unwrap();
+    assert!(w1.pending.is_none());
+    assert_eq!(
+        w1.state, "active",
+        "a delete that never renamed left `deleting`"
+    );
+    // Unprotected: w0's copy goes, and its state says `deleted`.
+    let _ = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    assert!(!asides[0].exists());
+    let w0 = ferric::target::entry(&home, &lab.id(&lab.target(0))).unwrap();
+    assert!(w0.pending.is_none());
+    assert_eq!(w0.state, "deleted", "recovery left `deleting`");
+}
+
+#[test]
+fn a_parent_swapped_for_a_symlink_after_the_checks_never_redirects_a_trim() {
+    // The trim has checked its items and recorded them. Then a process
+    // replaces the item's parent directory with a symlink to an outside
+    // directory holding an entry of the same name. The rename and delete
+    // act on the directory that was checked, never on the outside one.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let inc = t.join("debug/incremental");
+    fs::create_dir_all(inc.join("w-old")).unwrap();
+    age(&inc, 30);
+    let outside = lab.sb.root.join("outside");
+    fs::create_dir_all(outside.join("w-old")).unwrap();
+    fs::write(outside.join("w-old/keep"), "x").unwrap();
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renaming:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        reached(&pauses, "prune.trim-renaming"),
+        "{}",
+        prune_out(&lab)
+    );
+    fs::rename(&inc, t.join("debug/incremental-moved")).unwrap();
+    std::os::unix::fs::symlink(&outside, &inc).unwrap();
+    go(&pauses, "prune.trim-renaming");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        outside.join("w-old/keep").exists(),
+        "a trim was redirected through a symlink: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn trim_recovery_never_follows_a_symlinked_parent() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    // A pruner died after renaming an item aside.
+    let inc = t.join("debug/incremental");
+    let aside = inc.join(".w-old.ferric-trim-1-1");
+    fs::create_dir_all(&aside).unwrap();
+    let ids = ferric::target::ids(&aside);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(ferric::target::Pending::Trimming {
+        items: vec![(inc.join("w-old"), aside.clone())],
+        ids: vec![ids],
+    });
+    fs::write(
+        home.targets_dir().join(format!("{id}.json")),
+        serde_json::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
+    // Its parent became a symlink to an outside dir with the same name in it.
+    let outside = lab.sb.root.join("outside");
+    fs::create_dir_all(outside.join(".w-old.ferric-trim-1-1")).unwrap();
+    fs::write(outside.join(".w-old.ferric-trim-1-1/keep"), "x").unwrap();
+    fs::rename(&inc, t.join("debug/incremental-moved")).unwrap();
+    std::os::unix::fs::symlink(&outside, &inc).unwrap();
+    let _ = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    assert!(
+        outside.join(".w-old.ferric-trim-1-1/keep").exists(),
+        "recovery followed a symlinked parent"
+    );
+    // The record stays: that aside wasn't finished.
+    assert!(
+        ferric::target::entry(&home, &id).unwrap().pending.is_some(),
+        "recovery dropped the record of an aside it left alone"
+    );
+}
+
+#[test]
+fn a_trim_reports_the_items_it_could_not_move() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let inc = t.join("debug/incremental");
+    fs::create_dir_all(inc.join("w-old")).unwrap();
+    age(&inc, 30);
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    // The item's directory can't be written: its rename aside fails.
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(&inc, fs::Permissions::from_mode(0o555)).unwrap();
+    let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+    fs::set_permissions(&inc, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(outcome, Outcome::Failed { .. }), "{outcome:?}");
+    assert!(inc.join("w-old").is_dir());
+}
+
+#[test]
+fn an_explicit_delete_needs_the_target_idle_at_apply_time() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let set_last_used = |ms: u64| {
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        entry.last_used_ms = ms;
+        fs::write(
+            home.targets_dir().join(format!("{id}.json")),
+            serde_json::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+    };
+    set_last_used(ferric::events::now_ms() - 30 * 86_400_000);
+    let cfg = lab.cfg();
+    let options = Options {
+        target: Some(t.clone()),
+        delete: true,
+        incremental: false,
+    };
+    let plan = prune::plan(&home, &cfg, None, &options).remove(0);
+    assert_eq!(plan.action, Action::Delete);
+    // A build ran after the plan.
+    set_last_used(ferric::events::now_ms());
+    let outcome = prune::apply(&home, &cfg, None, &plan, &idle);
+    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert!(t.join("debug").is_dir());
+}
+
+#[test]
+fn leftover_recovery_honors_target_and_a_returned_binary_keeps_its_dsym() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let home = lab.sb.home();
+    // Leftover delete records in both worktrees.
+    let mut asides = Vec::new();
+    for i in 0..2 {
+        let t = lab.target(i);
+        let id = lab.id(&t);
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        let (dev, ino) = ferric::target::ids(&t).unwrap();
+        let aside = lab.worktrees[i].join(format!(".target.ferric-removing-{i}-9"));
+        entry.generation += 1;
+        entry.state = "deleting".to_owned();
+        entry.pending = Some(ferric::target::Pending::Deleting {
+            aside: aside.clone(),
+            dev,
+            ino,
+            generation: entry.generation,
+        });
+        fs::write(
+            home.targets_dir().join(format!("{id}.json")),
+            serde_json::to_vec(&entry).unwrap(),
+        )
+        .unwrap();
+        fs::rename(&t, &aside).unwrap();
+        asides.push(aside);
+    }
+    let only_w1 = Options {
+        target: Some(lab.target(1)),
+        delete: false,
+        incremental: false,
+    };
+    let _ = prune::finish_leftovers(&home, &lab.cfg(), &only_w1, &idle);
+    assert!(asides[0].is_dir(), "recovery went beyond --target");
+    assert!(
+        !asides[1].exists(),
+        "the selected target's leftover wasn't finished"
+    );
+
+    // A dSYM selected because its binary was gone: the binary returns.
+    let lab = self::lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::create_dir_all(t.join("debug/deps/x.dSYM")).unwrap();
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    assert!(
+        plan.items.iter().any(|i| i.path.ends_with("x.dSYM")),
+        "{:?}",
+        plan.items
+    );
+    fs::write(t.join("debug/deps/x"), "binary").unwrap();
+    let _ = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        t.join("debug/deps/x.dSYM").is_dir(),
+        "a dSYM whose binary returned was trimmed"
+    );
+}
+
+#[test]
+fn a_trim_that_freed_some_bytes_still_runs_kache_gc() {
+    // Two aged items. One's directory can't be written, so its rename
+    // fails. The other is trimmed. The pass freed bytes, so `kache gc`
+    // must run (its `prune.gc` event), though the trim reports a failure.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::create_dir_all(t.join("debug/incremental/w-a")).unwrap();
+    fs::write(t.join("debug/incremental/w-a/x"), "x").unwrap();
+    fs::create_dir_all(t.join("debug/incremental.kache-auto/w-b")).unwrap();
+    age(&t.join("debug"), 30);
+    use std::os::unix::fs::PermissionsExt as _;
+    let locked = t.join("debug/incremental.kache-auto");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[]);
+    let code = pruner.wait();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, Some(0), "{}", pruner.stderr());
+    assert!(
+        !t.join("debug/incremental/w-a").exists(),
+        "{}",
+        prune_out(&lab)
+    );
+    assert!(locked.join("w-b").is_dir());
+    assert!(prune_out(&lab).contains("partial"), "{}", prune_out(&lab));
+    assert_eq!(
+        events(&lab, "prune.gc"),
+        1,
+        "kache gc didn't run: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn a_directory_swapped_in_under_the_aside_name_is_never_emptied() {
+    // The delete checked its aside copy. Before it opens the copy to empty
+    // it, a process moves the copy away and puts W/src under its name. The
+    // delete must check the identity on what it opened, and stop.
+    let lab = lab(1);
+    lab.build(0);
+    let w = lab.worktrees[0].clone();
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("fsat.before-open:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(reached(&pauses, "fsat.before-open"), "{}", prune_out(&lab));
+    let aside = fs::read_dir(&w)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("ferric-removing"))
+        .expect("the aside copy");
+    fs::rename(&aside, lab.sb.root.join("moved-copy")).unwrap();
+    fs::rename(w.join("src"), &aside).unwrap();
+    go(&pauses, "fsat.before-open");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        aside.join("lib.rs").exists(),
+        "a directory swapped in under the aside name was emptied: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn directories_are_never_opened_through_a_symlinked_parent() {
+    let lab = lab(1);
+    let real = lab.sb.root.join("real-dir");
+    fs::create_dir_all(real.join("child")).unwrap();
+    let link = lab.sb.root.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(ferric::fsat::Dir::open(&real.join("child")).is_ok());
+    assert!(
+        ferric::fsat::Dir::open(&link.join("child")).is_err(),
+        "a directory was opened through a symlinked parent"
+    );
+}
+
+/// The single aside entry in `dir` whose name contains `mark`.
+fn find_aside(dir: &Path, mark: &str) -> PathBuf {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains(mark))
+        .unwrap_or_else(|| panic!("no aside with {mark} in {}", dir.display()))
+}
+
+#[test]
+fn a_directory_swapped_in_below_the_aside_is_never_emptied() {
+    // The delete is emptying its aside copy. Just before it opens the
+    // copy's `debug` directory, a process moves `debug` away and puts W/src
+    // in its place. The delete must check `debug`'s identity on what it
+    // opened, and stop.
+    let lab = lab(1);
+    lab.build(0);
+    let w = lab.worktrees[0].clone();
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("fsat.nested-before-open:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(
+        reached(&pauses, "fsat.nested-before-open"),
+        "{}",
+        prune_out(&lab)
+    );
+    let aside = find_aside(&w, "ferric-removing");
+    fs::rename(aside.join("debug"), lab.sb.root.join("moved-debug")).unwrap();
+    fs::rename(w.join("src"), aside.join("debug")).unwrap();
+    go(&pauses, "fsat.nested-before-open");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        aside.join("debug/lib.rs").exists(),
+        "a directory swapped in below the aside was emptied: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn a_file_aside_that_became_a_directory_is_never_emptied() {
+    // A trim renamed an orphan `.dsym.tar` file aside. Before it unlinks
+    // the file, a process puts W/src under that name. A file is only ever
+    // unlinked, which fails on a directory: W/src stays whole.
+    let lab = lab(1);
+    lab.build(0);
+    let w = lab.worktrees[0].clone();
+    let deps = lab.target(0).join("debug/deps");
+    fs::write(deps.join("gone.dsym.tar"), "tar").unwrap();
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("fsat.before-unlink:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        reached(&pauses, "fsat.before-unlink"),
+        "{}",
+        prune_out(&lab)
+    );
+    let aside = find_aside(&deps, "ferric-trim");
+    fs::remove_file(&aside).unwrap();
+    fs::rename(w.join("src"), &aside).unwrap();
+    go(&pauses, "fsat.before-unlink");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        aside.join("lib.rs").exists(),
+        "a directory under a file aside's name was emptied: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn a_delete_that_fails_partway_still_runs_kache_gc() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::write(t.join("debug/deps/stuck"), "x").unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(t.join("debug/deps"), fs::Permissions::from_mode(0o555)).unwrap();
+    let mut pruner = prune_cli(&lab, "surplus", &["--apply"], &[]);
+    let code = pruner.wait();
+    // Let the temp dir clean up.
+    let aside = find_aside(&lab.worktrees[0], "ferric-removing");
+    fs::set_permissions(aside.join("debug/deps"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(code, Some(0), "{}", pruner.stderr());
+    assert!(prune_out(&lab).contains("partial"), "{}", prune_out(&lab));
+    assert_eq!(
+        events(&lab, "prune.gc"),
+        1,
+        "kache gc didn't run: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn a_permission_error_never_clears_a_leftover_record() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    let (dev, ino) = ferric::target::ids(&t).unwrap();
+    let aside = lab.worktrees[0].join(".target.ferric-removing-7-7");
+    entry.generation += 1;
+    entry.state = "deleting".to_owned();
+    entry.pending = Some(ferric::target::Pending::Deleting {
+        aside: aside.clone(),
+        dev,
+        ino,
+        generation: entry.generation,
+    });
+    fs::write(
+        home.targets_dir().join(format!("{id}.json")),
+        serde_json::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
+    fs::rename(&t, &aside).unwrap();
+    // The worktree can't be searched: whether the copy exists is unknown.
+    use std::os::unix::fs::PermissionsExt as _;
+    let w = lab.worktrees[0].clone();
+    fs::set_permissions(&w, fs::Permissions::from_mode(0o000)).unwrap();
+    let _ = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    fs::set_permissions(&w, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(aside.is_dir());
+    assert!(
+        ferric::target::entry(&home, &id).unwrap().pending.is_some(),
+        "a permission error cleared the only record of an aside"
+    );
+}
+
+#[test]
+fn a_trim_item_deleted_partway_still_runs_kache_gc() {
+    // An injected failure right after a confirmed unlink: the trim deletes
+    // part of its item and fails. Something was freed, so `kache gc` runs.
+    // The same for the recovery of a trim record.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let item = t.join("debug/incremental/w-a");
+    fs::create_dir_all(&item).unwrap();
+    fs::write(item.join("one"), "x").unwrap();
+    fs::write(item.join("two"), "x").unwrap();
+    age(&t.join("debug"), 30);
+    let faults = "procscan-skip-uninspectable,fsat-fail-after-unlink";
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_FAULT", faults)]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(prune_out(&lab).contains("partial"), "{}", prune_out(&lab));
+    assert_eq!(
+        events(&lab, "prune.gc"),
+        1,
+        "kache gc didn't run: {}",
+        prune_out(&lab)
+    );
+    // The trim record stays (an aside was left): the next pass recovers it,
+    // and fails the same way, partway.
+    let home = lab.sb.home();
+    assert!(
+        ferric::target::entry(&home, &lab.id(&t))
+            .unwrap()
+            .pending
+            .is_some()
+    );
+    let mut again = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_FAULT", faults)]);
+    assert_eq!(again.wait(), Some(0), "{}", again.stderr());
+    assert!(prune_out(&lab).contains("partial"), "{}", prune_out(&lab));
+    assert_eq!(
+        events(&lab, "prune.gc"),
+        2,
+        "recovery's kache gc didn't run: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn a_surviving_build_process_keeps_the_target_lease() {
+    // Cargo exits, but a child it started still runs and holds a target
+    // file open. Its executable and cwd are outside the target, so the
+    // process scan can't see it: only the lease protects it. The holder
+    // must keep the lease (and only the lease) until the child is gone.
+    let lab = lab(1);
+    let pidfile = lab.sb.root.join("survivor.pid");
+    let mut run = lab.build_in(&lab.worktrees[0], &[("LINGER", pidfile.to_str().unwrap())]);
+    // Recorded by identity as soon as its pid file appears, before the
+    // build's end or a go can end it.
+    let survivor = pid_file(&lab, &mut run, &pidfile);
+    let cleanup = common::KillPids::new(vec![survivor]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let t = lab.target(0);
+    // The slots are free again: a build can run.
+    assert!(
+        slots::usage(&lab.sb.pool(Pool::Build)).is_ok_and(|u| u.held.is_empty()),
+        "the slots stayed with the survivor"
+    );
+    let mut pruner = prune_cli(&lab, "surplus", &["--apply"], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        t.join("debug/held").exists(),
+        "deleted under a surviving build process: {}",
+        prune_out(&lab)
+    );
+    assert!(prune_out(&lab).contains("lease"), "{}", prune_out(&lab));
+    // Once it is gone, the lease is free and the prune goes ahead.
+    drop(cleanup);
+    assert!(
+        common::wait_until(Duration::from_secs(10), || {
+            ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&t)).is_ok_and(|l| l.is_some())
+        }),
+        "the lease stayed after the survivor was gone"
+    );
+    let mut pruner = prune_cli(&lab, "surplus", &["--apply"], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(!t.exists(), "{}", prune_out(&lab));
+}
+
+/// A small disk image attached (no window: `-nobrowse`) at a directory,
+/// detached on drop. macOS only.
+#[cfg(target_os = "macos")]
+struct Image {
+    mountpoint: PathBuf,
+    /// The whole disk (`/dev/diskN`): detached by device, since a prune may
+    /// rename the mount point's parent.
+    device: String,
+}
+
+#[cfg(target_os = "macos")]
+impl Image {
+    fn attach(scratch: &Path, mountpoint: &Path) -> Image {
+        let image = scratch.join("disk.dmg");
+        let status = std::process::Command::new("hdiutil")
+            .args([
+                "create",
+                "-quiet",
+                "-size",
+                "2m",
+                "-fs",
+                "HFS+",
+                "-volname",
+                "ferrictest",
+            ])
+            .arg(&image)
+            .status()
+            .unwrap();
+        assert!(status.success(), "hdiutil create failed");
+        fs::create_dir_all(mountpoint).unwrap();
+        let out = std::process::Command::new("hdiutil")
+            .args(["attach", "-plist", "-nobrowse", "-mountpoint"])
+            .arg(mountpoint)
+            .arg(&image)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "hdiutil attach failed");
+        // The first dev-entry in hdiutil's answer is the whole disk.
+        let plist = String::from_utf8_lossy(&out.stdout);
+        let device = plist
+            .split("<key>dev-entry</key>")
+            .nth(1)
+            .and_then(|rest| rest.split("<string>").nth(1))
+            .and_then(|rest| rest.split("</string>").next())
+            .map(|dev| dev.trim().to_owned())
+            .expect("no dev-entry in hdiutil's answer");
+        Image {
+            mountpoint: mountpoint.to_path_buf(),
+            device,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Image {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force", &self.device])
+            .status();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mount_inside_a_target_is_never_deleted_through() {
+    // A disk image is mounted inside the target, with a sentinel file.
+    // The plan says `mount-point`, and an apply (planned before the mount
+    // appeared) refuses it too: the image's data stays.
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let scratch = lab.sb.root.join("img");
+    fs::create_dir_all(&scratch).unwrap();
+    // w1: planned first, then the image is mounted, then applied.
+    let hints = lab.hints(&[
+        (&lab.worktrees[0], "surplus"),
+        (&lab.worktrees[1], "surplus"),
+    ]);
+    let cfg = lab.cfg();
+    let late_plan = lab.plan_for(&cfg, Some(&hints), &lab.target(1));
+    let late = Image::attach(&scratch, &lab.target(1).join("debug/mnt"));
+    fs::write(late.mountpoint.join("sentinel"), "keep").unwrap();
+    let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &late_plan, &idle);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.starts_with("mount-point")),
+        "{outcome:?}"
+    );
+    assert!(
+        lab.target(1).join("debug").is_dir(),
+        "the target moved: {outcome:?}"
+    );
+    assert!(
+        late.mountpoint.join("sentinel").exists(),
+        "an apply deleted through a mount: {outcome:?}"
+    );
+    drop(late);
+    // w0: the image is there when the plan is made.
+    let scratch0 = lab.sb.root.join("img0");
+    fs::create_dir_all(&scratch0).unwrap();
+    let image = Image::attach(&scratch0, &lab.target(0).join("debug/mnt"));
+    fs::write(image.mountpoint.join("sentinel"), "keep").unwrap();
+    let plan = lab.plan_for(&cfg, Some(&hints), &lab.target(0));
+    let why = unmanaged(&plan);
+    assert!(why.starts_with("mount-point"), "{why}");
+    let _ = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        image.mountpoint.join("sentinel").exists(),
+        "a delete crossed a mount point"
+    );
+}
+
+// macOS only: its default volumes are case-insensitive, where `.GIT` is
+// the same name as `.git`. On a case-sensitive file system (Linux ext4)
+// `.GIT` is another name, and git doesn't treat it as metadata.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_nested_checkout_whose_metadata_differs_in_case_is_source() {
+    // On a case-insensitive volume, `.GIT` is the same name as `.git`. A
+    // nested checkout with it makes the target unmanaged.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::create_dir_all(t.join("debug/vendored/.GIT")).unwrap();
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let plan = lab.plan_for(&lab.cfg(), Some(&hints), &t);
+    assert_eq!(unmanaged(&plan), "source");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_tree_delete_stops_at_another_file_system() {
+    // The last layer on its own: deleting a directory that holds a mount
+    // point empties nothing on the mounted file system.
+    let lab = lab(1);
+    let parent = lab.sb.root.join("parent");
+    let victim = parent.join("victim");
+    fs::create_dir_all(&victim).unwrap();
+    let scratch = lab.sb.root.join("img");
+    fs::create_dir_all(&scratch).unwrap();
+    let image = Image::attach(&scratch, &victim.join("mnt"));
+    fs::write(image.mountpoint.join("sentinel"), "keep").unwrap();
+    let ids = ferric::target::ids(&victim).unwrap();
+    let dir = ferric::fsat::Dir::open(&parent).unwrap();
+    let result = dir.remove_expected(std::ffi::OsStr::new("victim"), ids);
+    assert!(result.is_err(), "a delete across a mount point succeeded");
+    assert!(
+        image.mountpoint.join("sentinel").exists(),
+        "the delete emptied a mounted file system"
+    );
+}
+
+#[test]
+fn hints_that_change_before_the_apply_stop_it() {
+    // The plan sees `surplus`. Before the apply, the harness marks the
+    // worktree `busy`. The CLI reads the hints again and must not delete.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.planned:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(reached(&pauses, "prune.planned"), "{}", prune_out(&lab));
+    write_hints(&lab, &lab.hints(&[(&lab.worktrees[0], "busy")]));
+    go(&pauses, "prune.planned");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        t.join("debug").is_dir(),
+        "an apply ignored hints that changed: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn the_delete_record_and_the_aside_rename_are_synced_in_order() {
+    let lab = lab(1);
+    lab.build(0);
+    let trace = lab.sb.root.join("trace");
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_TRACE", trace.to_str().unwrap())],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let markers: Vec<String> = fs::read_to_string(&trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.splitn(3, ' ').nth(2).map(str::to_owned))
+        .collect();
+    let at = |m: &str| markers.iter().position(|x| x == m);
+    let renamed = at("prune.aside-renamed").expect("no aside rename traced");
+    // The `deleting` record: file synced, then its directory, before the
+    // rename. The rename is synced before anything is deleted.
+    let record = markers[..renamed]
+        .iter()
+        .rposition(|m| m == "registry.dir-synced")
+        .expect("the record's directory wasn't synced before the rename");
+    assert!(
+        markers[..record]
+            .iter()
+            .any(|m| m == "registry.file-synced"),
+        "{markers:?}"
+    );
+    assert_eq!(
+        markers.get(renamed + 1).map(String::as_str),
+        Some("prune.aside-synced"),
+        "{markers:?}"
+    );
+}
+
+#[test]
+fn an_unreadable_mount_list_fails_closed() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let faults = "procscan-skip-uninspectable,mount-list-error";
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", faults)],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        t.join("debug").is_dir(),
+        "a prune ran without its mount list: {}",
+        prune_out(&lab)
+    );
+    assert!(
+        prune_out(&lab).contains("mount list can't be read"),
+        "{}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn a_failed_git_lookup_fails_closed() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let faults = "procscan-skip-uninspectable,git-lookup-error";
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", faults)],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        t.join("debug").is_dir(),
+        "a prune ran past a failed .git lookup: {}",
+        prune_out(&lab)
+    );
+    assert!(
+        prune_out(&lab).contains("injected lookup error"),
+        "{}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn a_trim_rename_that_isnt_durable_keeps_its_record() {
+    // The rename aside succeeds, but its directory sync fails (injected):
+    // the item is not deleted, and the trim record stays.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::create_dir_all(t.join("debug/incremental/w-a")).unwrap();
+    age(&t.join("debug"), 30);
+    let faults = "procscan-skip-uninspectable,fsat-sync-error";
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_FAULT", faults)]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let aside = find_aside(&t.join("debug/incremental"), "ferric-trim");
+    assert!(
+        aside.is_dir(),
+        "an aside whose rename wasn't durable was deleted"
+    );
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(
+        entry.pending.is_some(),
+        "the record of an undurable rename was cleared: {}",
+        prune_out(&lab)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_mount_list_is_parsed_and_read() {
+    // A bind mount on the same device shows up only in this list.
+    let text = "36 35 98:0 /mnt1 /mnt\\040with\\040space rw - ext3 /dev/root rw\n\
+                37 35 98:0 / /home/u/w/target/debug/cache rw - ext4 /dev/sda1 rw\n";
+    let points = ferric::fsat::parse_mountinfo(text).unwrap();
+    assert_eq!(
+        points,
+        vec![
+            PathBuf::from("/mnt with space"),
+            PathBuf::from("/home/u/w/target/debug/cache")
+        ]
+    );
+    assert!(ferric::fsat::parse_mountinfo("garbage").is_err());
+    let live = ferric::fsat::mount_points().unwrap();
+    assert!(live.contains(&PathBuf::from("/")), "{live:?}");
+}
+
+/// The pid in `path`, once it is there. On a timeout the failure says how
+/// long it waited, whether the process that the test started had exited
+/// (its status), whether the fake cargo started, and the sandbox's events:
+/// a slow start and an early failure then look different. It
+/// never reads the process's stderr: a survivor can hold that pipe open, so
+/// a read to its end could hang the failed test.
+fn pid_file(lab: &Lab, run: &mut Supervised, path: &Path) -> i32 {
+    let start = std::time::Instant::now();
+    let found = common::wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(path).is_ok_and(|t| t.trim().parse::<i32>().is_ok())
+    });
+    if !found {
+        let waited = start.elapsed();
+        let state = run
+            .exited()
+            .map_or_else(|| "still runs".to_owned(), |s| format!("exited ({s})"));
+        let log = fs::read_to_string(lab.sb.log()).unwrap_or_default();
+        let events = fs::read_to_string(lab.sb.home().events_path()).unwrap_or_default();
+        panic!(
+            "no pid in {} after {waited:?}; the process that the test started {state}\n\
+             cargo log: {log}\nevents:\n{events}",
+            path.display()
+        );
+    }
+    fs::read_to_string(path).unwrap().trim().parse().unwrap()
+}
+
+fn lease_free(lab: &Lab, t: &Path) -> bool {
+    ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(t)).is_ok_and(|l| l.is_some())
+}
+
+#[test]
+fn a_survivors_later_child_keeps_the_lease() {
+    // The listed survivor forks a child after the hand-off, then exits. The
+    // child (in the build's process group) still uses a target file: the
+    // lease stays until the child is gone too.
+    let lab = lab(1);
+    let base = lab.sb.root.join("survivor");
+    let mut run = lab.build_in(&lab.worktrees[0], &[("FORK_AFTER", base.to_str().unwrap())]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let survivor = pid_file(&lab, &mut run, &base);
+    // Recorded by identity before the go lets it exit (its pid could be
+    // reused after that).
+    let _survivor = common::KillPids::new(vec![survivor]);
+    fs::write(format!("{}.go", base.display()), "").unwrap();
+    let child = pid_file(
+        &lab,
+        &mut run,
+        &PathBuf::from(format!("{}.child", base.display())),
+    );
+    let cleanup = common::KillPids::new(vec![child]);
+    assert!(
+        common::wait_until(Duration::from_secs(10), || !ferric::procinfo::alive(
+            survivor
+        ) || ferric::procinfo::is_zombie(
+            survivor
+        )),
+        "the survivor didn't exit"
+    );
+    let t = lab.target(0);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        !lease_free(&lab, &t),
+        "the lease ended while the survivor's child ran"
+    );
+    drop(cleanup);
+    assert!(
+        common::wait_until(Duration::from_secs(10), || lease_free(&lab, &t)),
+        "the lease stayed after the last build process was gone"
+    );
+}
+
+#[test]
+fn an_inspection_error_keeps_the_lingering_lease() {
+    let lab = lab(1);
+    let pidfile = lab.sb.root.join("survivor.pid");
+    let mut run = lab.build_in(
+        &lab.worktrees[0],
+        &[
+            ("LINGER", pidfile.to_str().unwrap()),
+            ("FERRIC_TEST_FAULT", "holder-inspect-error"),
+        ],
+    );
+    // Recorded by identity as soon as its pid file appears, before the
+    // build's end or a go can end it.
+    let survivor = pid_file(&lab, &mut run, &pidfile);
+    let survivor_kill = common::KillPids::new(vec![survivor]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let _holder = common::KillPids::of(vec![lingering_holder_id(&lab)]);
+    drop(survivor_kill);
+    let t = lab.target(0);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(
+        !lease_free(&lab, &t),
+        "an inspection error let the lease go"
+    );
+}
+
+#[test]
+fn a_stopped_holder_at_the_hand_off_is_replaced() {
+    // The holder is stopped when the shim hands it the lease. The hand-off
+    // times out: a replacement keeper takes the lease first, then the old
+    // holder is killed. The lease never ends while the survivor runs.
+    let lab = lab(1);
+    let pidfile = lab.sb.root.join("survivor.pid");
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("linger.before-send:{}", pauses.display());
+    let mut run = lab.build_in(
+        &lab.worktrees[0],
+        &[
+            ("LINGER", pidfile.to_str().unwrap()),
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_HOLDER_REPLY_MS", "1500"),
+        ],
+    );
+    assert!(reached(&pauses, "linger.before-send"));
+    let shim = run.pgid;
+    let old_id = common::holder_of(shim).expect("the build's holder");
+    let old = old_id.pid;
+    let cleanup_old = common::KillPids::of(vec![old_id]);
+    common::send(&old_id, libc::SIGSTOP);
+    // Recorded by identity before the go (the build's child started it
+    // and wrote its pid file before the hand-off's pause).
+    let survivor = pid_file(&lab, &mut run, &pidfile);
+    let cleanup = common::KillPids::new(vec![survivor]);
+    go(&pauses, "linger.before-send");
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert!(
+        !ferric::procinfo::alive(old) || ferric::procinfo::is_zombie(old),
+        "the stopped holder wasn't ended"
+    );
+    drop(cleanup_old);
+    let t = lab.target(0);
+    assert!(
+        !lease_free(&lab, &t),
+        "the lease ended with a failed hand-off"
+    );
+    assert_eq!(events(&lab, "lease.replaced"), 1, "no replacement keeper");
+    drop(cleanup);
+    assert!(
+        common::wait_until(Duration::from_secs(10), || lease_free(&lab, &t)),
+        "the replacement kept the lease after the survivor was gone"
+    );
+}
+
+#[test]
+fn a_chain_of_forks_and_exits_after_the_hand_off_keeps_the_lease() {
+    // After the hand-off, the survivor forks a child, which forks a
+    // grandchild, and both exit. Only the grandchild, in the build's
+    // process group, still uses a target file: the lease must stay. The
+    // holder asks the kernel about the whole group at once, so no chain can
+    // slip between scans.
+    let lab = lab(1);
+    let base = lab.sb.root.join("survivor");
+    let mut run = lab.build_in(&lab.worktrees[0], &[("FORK_AFTER", base.to_str().unwrap())]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let survivor = pid_file(&lab, &mut run, &base);
+    // Recorded by identity before the go lets it exit (its pid could be
+    // reused after that).
+    let _survivor = common::KillPids::new(vec![survivor]);
+    fs::write(format!("{}.go", base.display()), "").unwrap();
+    let grandchild = pid_file(
+        &lab,
+        &mut run,
+        &PathBuf::from(format!("{}.child", base.display())),
+    );
+    let cleanup = common::KillPids::new(vec![grandchild]);
+    assert!(common::wait_until(Duration::from_secs(10), || {
+        !ferric::procinfo::alive(survivor) || ferric::procinfo::is_zombie(survivor)
+    }));
+    let t = lab.target(0);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(
+        !lease_free(&lab, &t),
+        "the lease ended while a grandchild ran"
+    );
+    drop(cleanup);
+    assert!(common::wait_until(Duration::from_secs(10), || lease_free(
+        &lab, &t
+    )));
+}
+
+#[test]
+fn a_failed_replacement_leaves_the_stopped_holder_with_the_lease() {
+    // The holder is stopped at the hand-off, and the replacement keeper
+    // fails (injected). Killing the old holder would free the lease while
+    // the survivor runs: it must stay, holding the lease. (When the shim
+    // exits, the orphaned group's stopped holder gets SIGCONT, and it can
+    // still take the request waiting in its input.)
+    let lab = lab(1);
+    let pidfile = lab.sb.root.join("survivor.pid");
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let trace = lab.sb.root.join("trace");
+    let spec = format!("linger.before-send:{}", pauses.display());
+    let mut run = lab.build_in(
+        &lab.worktrees[0],
+        &[
+            ("LINGER", pidfile.to_str().unwrap()),
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_HOLDER_REPLY_MS", "1500"),
+            ("FERRIC_TEST_FAULT", "lease-replacement-fails"),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+        ],
+    );
+    assert!(reached(&pauses, "linger.before-send"));
+    let old_id = common::holder_of(run.pgid).expect("the build's holder");
+    let old = old_id.pid;
+    let cleanup_old = common::KillPids::of(vec![old_id]);
+    common::send(&old_id, libc::SIGSTOP);
+    // Recorded by identity before the go (the build's child started it
+    // and wrote its pid file before the hand-off's pause).
+    let survivor = pid_file(&lab, &mut run, &pidfile);
+    let cleanup = common::KillPids::new(vec![survivor]);
+    go(&pauses, "linger.before-send");
+    // Not its stderr: the survivor keeps that pipe open (a read would wait
+    // for the survivor to exit).
+    assert_eq!(run.wait(), Some(0));
+    assert_eq!(
+        events(&lab, "lease.handoff_failed"),
+        1,
+        "the replacement didn't fail"
+    );
+    let lease_events: Vec<String> = fs::read_to_string(lab.sb.home().events_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("lease.") || l.contains("holder."))
+        .map(str::to_owned)
+        .collect();
+    // Barrier: the old holder, continued once the shim's exit orphaned its
+    // group, read the request waiting in its input, failed its late reply,
+    // and lingers.
+    assert!(
+        traced(&trace, old, "holder.linger-replied") && traced(&trace, old, "holder.lingering"),
+        "the old holder never took its late request: {lease_events:?}"
+    );
+    assert!(
+        ferric::procinfo::alive(old) && !ferric::procinfo::is_zombie(old),
+        "the old holder was ended though its replacement failed: {lease_events:?}"
+    );
+    assert!(
+        !lease_free(&lab, &lab.target(0)),
+        "the lease ended with a failed replacement"
+    );
+    drop(cleanup);
+    drop(cleanup_old);
+}
+
+#[test]
+fn recovery_keeps_the_record_when_it_cant_sync_a_gone_aside() {
+    // A pruner died after recording a delete, before its rename. The aside
+    // is gone (never made). Recovery may clear the record only once the
+    // worktree directory is synced. With the sync failing (injected), the
+    // record stays.
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    let (dev, ino) = ferric::target::ids(&t).unwrap();
+    entry.generation += 1;
+    entry.state = "deleting".to_owned();
+    entry.pending = Some(ferric::target::Pending::Deleting {
+        aside: lab.worktrees[0].join(".target.ferric-removing-5-5"),
+        dev,
+        ino,
+        generation: entry.generation,
+    });
+    fs::write(
+        home.targets_dir().join(format!("{id}.json")),
+        serde_json::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
+    let faults = "procscan-skip-uninspectable,fsat-sync-error";
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_FAULT", faults)]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        ferric::target::entry(&home, &id).unwrap().pending.is_some(),
+        "a record was cleared without a durable directory: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn trim_recovery_keeps_the_record_when_it_cant_sync_a_gone_aside() {
+    // A trim record whose aside is already gone: recovery may clear it only
+    // after syncing that aside's directory. With the sync failing
+    // (injected), the record stays.
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let inc = t.join("debug/incremental");
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(ferric::target::Pending::Trimming {
+        items: vec![(inc.join("w-old"), inc.join(".w-old.ferric-trim-6-6"))],
+        ids: vec![Some((1, 1))],
+    });
+    fs::write(
+        home.targets_dir().join(format!("{id}.json")),
+        serde_json::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
+    let faults = "procscan-skip-uninspectable,fsat-sync-error";
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_FAULT", faults)]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        ferric::target::entry(&home, &id).unwrap().pending.is_some(),
+        "a trim record was cleared without a durable directory: {}",
+        prune_out(&lab)
+    );
+}
+
+/// The lingering holder's pid, from the hand-off event.
+fn lingering_holder(lab: &Lab) -> i32 {
+    fs::read_to_string(lab.sb.home().events_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("\"kind\":\"lease.lingering\""))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| v["holder"].as_i64())
+        .next_back()
+        .and_then(|p| i32::try_from(p).ok())
+        .expect("no lease.lingering event")
+}
+
+/// The lingering holder ([`lingering_holder`]), by identity, checked to run
+/// as a holder.
+fn lingering_holder_id(lab: &Lab) -> ferric::procinfo::Ident {
+    common::holder(lingering_holder(lab)).expect("the lingering holder")
+}
+
+/// Waits until the trace file `trace` has `marker` from process `pid`.
+fn traced(trace: &Path, pid: i32, marker: &str) -> bool {
+    let line = format!(" {pid} {marker}");
+    common::wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(trace).is_ok_and(|t| t.lines().any(|l| l.ends_with(&line)))
+    })
+}
+
+/// Waits until `pid` is gone (or a zombie).
+fn gone(pid: i32) -> bool {
+    common::wait_until(Duration::from_secs(10), || {
+        !ferric::procinfo::alive(pid) || ferric::procinfo::is_zombie(pid)
+    })
+}
+
+#[test]
+fn a_fork_between_the_last_snapshot_and_its_check_keeps_the_lease() {
+    // The build's last tree snapshot sees the survivor. Before its status
+    // check, the survivor forks a child that forks a grandchild, and both
+    // exit: the snapshot has no live survivor, and it never saw the
+    // grandchild, which still uses a target file. The shim asks the build's
+    // process group too, so the lease stays with the grandchild.
+    let lab = lab(1);
+    let base = lab.sb.root.join("survivor");
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("retire.after-sweep:{}", pauses.display());
+    let mut run = lab.build_in(
+        &lab.worktrees[0],
+        &[
+            ("FORK_AFTER", base.to_str().unwrap()),
+            ("FERRIC_TEST_PAUSE", &spec),
+        ],
+    );
+    assert!(reached(&pauses, "retire.after-sweep"));
+    let survivor = pid_file(&lab, &mut run, &base);
+    // Recorded by identity before the go lets it exit (its pid could be
+    // reused after that).
+    let _survivor = common::KillPids::new(vec![survivor]);
+    fs::write(format!("{}.go", base.display()), "").unwrap();
+    let grandchild = pid_file(
+        &lab,
+        &mut run,
+        &PathBuf::from(format!("{}.child", base.display())),
+    );
+    let cleanup = common::KillPids::new(vec![grandchild]);
+    assert!(gone(survivor), "the survivor didn't exit");
+    go(&pauses, "retire.after-sweep");
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let t = lab.target(0);
+    assert!(
+        !lease_free(&lab, &t),
+        "the lease ended while a grandchild the snapshot missed ran"
+    );
+    drop(cleanup);
+    assert!(
+        common::wait_until(Duration::from_secs(10), || lease_free(&lab, &t)),
+        "the lease stayed after the grandchild was gone"
+    );
+}
+
+#[test]
+fn an_oversized_survivor_list_keeps_the_lease() {
+    // 5000 survivors (the list padded, injected) are far more than one
+    // 64 KiB request holds. The hand-off sends them in short lines, so the
+    // holder takes it: no replacement, and the lease stays until the
+    // survivor is gone.
+    let lab = lab(1);
+    let pidfile = lab.sb.root.join("survivor.pid");
+    let mut run = lab.build_in(
+        &lab.worktrees[0],
+        &[
+            ("LINGER", pidfile.to_str().unwrap()),
+            ("FERRIC_TEST_LINGER_PAD", "5000"),
+        ],
+    );
+    // Recorded by identity as soon as its pid file appears, before the
+    // build's end or a go can end it.
+    let survivor = pid_file(&lab, &mut run, &pidfile);
+    let cleanup = common::KillPids::new(vec![survivor]);
+    // Not its stderr: the survivor keeps that pipe open.
+    assert_eq!(run.wait(), Some(0));
+    assert_eq!(
+        (
+            events(&lab, "lease.replaced"),
+            events(&lab, "lease.handoff_failed")
+        ),
+        (0, 0),
+        "the hand-off failed"
+    );
+    let t = lab.target(0);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        !lease_free(&lab, &t),
+        "the lease ended with an oversized survivor list"
+    );
+    drop(cleanup);
+    assert!(
+        common::wait_until(Duration::from_secs(10), || lease_free(&lab, &t)),
+        "the lease stayed after the survivor was gone"
+    );
+}
+
+#[test]
+fn a_kill_error_keeps_the_lingering_lease() {
+    // The group check fails with EPERM (injected), not ESRCH: that is no
+    // proof the group is empty, so the lease stays after the survivor is
+    // gone.
+    let lab = lab(1);
+    let pidfile = lab.sb.root.join("survivor.pid");
+    let trace = lab.sb.root.join("trace");
+    let mut run = lab.build_in(
+        &lab.worktrees[0],
+        &[
+            ("LINGER", pidfile.to_str().unwrap()),
+            ("FERRIC_TEST_FAULT", "holder-kill-error"),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+        ],
+    );
+    // Recorded by identity as soon as its pid file appears, before the
+    // build's end or a go can end it.
+    let survivor = pid_file(&lab, &mut run, &pidfile);
+    let survivor_kill = common::KillPids::new(vec![survivor]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let holder_id = lingering_holder_id(&lab);
+    let holder = holder_id.pid;
+    let _holder = common::KillPids::of(vec![holder_id]);
+    drop(survivor_kill);
+    assert!(gone(survivor));
+    assert!(traced(&trace, holder, "holder.linger-kill-error"));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        ferric::procinfo::alive(holder) && !ferric::procinfo::is_zombie(holder),
+        "the holder stopped lingering on a kill error"
+    );
+    assert!(
+        !lease_free(&lab, &lab.target(0)),
+        "a kill error let the lease go"
+    );
+}
+
+#[test]
+fn a_failed_setpgid_keeps_the_lingering_lease() {
+    // The holder can't leave the build's group (injected). It stays in it,
+    // so the group never looks empty and the lease stays: protection is
+    // never lost for it.
+    let lab = lab(1);
+    let pidfile = lab.sb.root.join("survivor.pid");
+    let trace = lab.sb.root.join("trace");
+    let mut run = lab.build_in(
+        &lab.worktrees[0],
+        &[
+            ("LINGER", pidfile.to_str().unwrap()),
+            ("FERRIC_TEST_FAULT", "holder-setpgid-fails"),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+        ],
+    );
+    // Recorded by identity as soon as its pid file appears, before the
+    // build's end or a go can end it.
+    let survivor = pid_file(&lab, &mut run, &pidfile);
+    let survivor_kill = common::KillPids::new(vec![survivor]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let holder_id = lingering_holder_id(&lab);
+    let holder = holder_id.pid;
+    let _holder = common::KillPids::of(vec![holder_id]);
+    assert!(traced(&trace, holder, "holder.linger-in-group"));
+    drop(survivor_kill);
+    assert!(gone(survivor));
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        !lease_free(&lab, &lab.target(0)),
+        "the lease ended though the holder couldn't leave the group"
+    );
+}
+
+#[test]
+fn a_new_leader_of_the_group_number_ends_the_group_watch() {
+    // The build runs under a shell that leads its process group and stays
+    // (an unrelated member that would keep the lease). The holder recorded
+    // the leader's start off by one (injected): the process with the
+    // group's number is not the recorded leader, as when the original
+    // group emptied and its number went to a new group. That group never
+    // counts: the lease ends with the last listed survivor, while the shell
+    // still runs.
+    let lab = lab(1);
+    let pidfile = lab.sb.root.join("survivor.pid");
+    let trace = lab.sb.root.join("trace");
+    let mut cmd = lab.sb.command("/bin/sh");
+    cmd.arg("-c")
+        .arg(r#""$0" build; sleep 30"#)
+        .arg(lab.sb.root.join("home/bin/cargo"))
+        .current_dir(&lab.worktrees[0])
+        .env("LINGER", &pidfile)
+        .env("FERRIC_TEST_FAULT", "holder-leader-skew")
+        .env("FERRIC_TEST_TRACE", &trace);
+    let mut run = Supervised::spawn(cmd);
+    let survivor = pid_file(&lab, &mut run, &pidfile);
+    let cleanup = common::KillPids::new(vec![survivor]);
+    assert!(
+        common::wait_until(Duration::from_secs(20), || events(&lab, "lease.lingering")
+            == 1),
+        "no hand-off"
+    );
+    let holder_id = lingering_holder_id(&lab);
+    let holder = holder_id.pid;
+    let _holder = common::KillPids::of(vec![holder_id]);
+    let t = lab.target(0);
+    assert!(
+        !lease_free(&lab, &t),
+        "the lease ended under a listed survivor"
+    );
+    drop(cleanup);
+    assert!(
+        common::wait_until(Duration::from_secs(10), || lease_free(&lab, &t)),
+        "the lease followed a group that is no longer the build's"
+    );
+    assert!(traced(&trace, holder, "holder.linger-group-reused"));
+    assert!(
+        ferric::procinfo::alive(run.pgid),
+        "the shell left before the check"
+    );
+    drop(run);
+}
+
+#[test]
+fn trim_recovery_syncs_the_nearest_directory_of_a_gone_parent() {
+    // A trim record whose aside's whole directory is gone: recovery may
+    // clear it only after syncing the nearest directory that still exists.
+    // With the sync failing (injected), the record stays.
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let gone_dir = t.join("debug/incremental/gone-dir");
+    assert!(!gone_dir.exists());
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(ferric::target::Pending::Trimming {
+        items: vec![(
+            gone_dir.join("w-old"),
+            gone_dir.join(".w-old.ferric-trim-7-7"),
+        )],
+        ids: vec![Some((1, 1))],
+    });
+    fs::write(
+        home.targets_dir().join(format!("{id}.json")),
+        serde_json::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
+    let faults = "procscan-skip-uninspectable,fsat-sync-error";
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_FAULT", faults)]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        ferric::target::entry(&home, &id).unwrap().pending.is_some(),
+        "a trim record was cleared without syncing a surviving directory: {}",
+        prune_out(&lab)
+    );
+    // Without the fault, recovery syncs it and clears the record.
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        ferric::target::entry(&home, &id).unwrap().pending.is_none(),
+        "recovery kept a record it could finish: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn a_failed_group_list_keeps_the_lease() {
+    // The group list fails the way libproc reports it: 0 bytes, with errno
+    // set (injected). That is no proof the build left nothing running, so
+    // the shim hands the lease to a lingering holder instead of releasing
+    // it. The holder's own check then finds the group empty and ends it.
+    let lab = lab(1);
+    let mut run = lab.build_in(
+        &lab.worktrees[0],
+        &[("FERRIC_TEST_FAULT", "proc-listpids-error")],
+    );
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        events(&lab, "lease.lingering"),
+        1,
+        "a failed group list released the lease"
+    );
+    let t = lab.target(0);
+    assert!(
+        common::wait_until(Duration::from_secs(10), || lease_free(&lab, &t)),
+        "the lease stayed after the build's group was empty"
+    );
+}
+
+#[test]
+fn a_failed_process_list_counts_as_in_use() {
+    // The process list fails the way libproc reports it: 0, with errno set
+    // (injected; on Linux, an empty list). That proves nothing about who
+    // uses the target, so the prune skips it.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let faults = "procscan-skip-uninspectable,proc-listallpids-error";
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", faults)],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        t.join("debug").is_dir(),
+        "a prune deleted without a process list: {}",
+        prune_out(&lab)
+    );
+    assert!(
+        prune_out(&lab).contains("can't be scanned"),
+        "{}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn prune_apply_refuses_on_another_os() {
+    // On an OS other than macOS (injected), `--apply` refuses before it
+    // touches anything: no delete, and no leftover finished, even one whose
+    // record could be cleared. The dry run still reports.
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let inc = t.join("debug/incremental");
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(ferric::target::Pending::Trimming {
+        items: vec![(inc.join("w-old"), inc.join(".w-old.ferric-trim-8-8"))],
+        ids: vec![Some((1, 1))],
+    });
+    fs::write(
+        home.targets_dir().join(format!("{id}.json")),
+        serde_json::to_vec(&entry).unwrap(),
+    )
+    .unwrap();
+    let faults = "procscan-skip-uninspectable,prune-os-unsupported";
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", faults)],
+    );
+    assert_ne!(pruner.wait(), Some(0), "--apply ran on another OS");
+    assert!(pruner.stderr().contains("macOS only"), "no clear error");
+    assert!(t.join("debug").is_dir(), "deleted on another OS");
+    assert!(
+        ferric::target::entry(&home, &id).unwrap().pending.is_some(),
+        "a leftover was finished on another OS"
+    );
+    let mut dry = prune_cli(&lab, "surplus", &[], &[("FERRIC_TEST_FAULT", faults)]);
+    assert_eq!(dry.wait(), Some(0), "{}", dry.stderr());
+    // It plans the target (no action yet: its record is still pending).
+    let out: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    assert!(
+        out["plans"]
+            .as_array()
+            .is_some_and(|plans| plans.iter().any(|p| p["target"] == t.to_str().unwrap())),
+        "{out}"
+    );
+}
+
+/// The aside copy of w0's target, while a prune holds it aside.
+fn aside_copy(lab: &Lab) -> PathBuf {
+    fs::read_dir(&lab.worktrees[0])
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("ferric-removing"))
+        .expect("the aside copy")
+}
+
+#[test]
+fn a_checkout_that_appears_in_the_copy_after_the_locks_is_kept() {
+    // The plan's deep walk found no `.git`. After the locks are released,
+    // before the delete, a nested checkout appears in the aside copy (a
+    // `git worktree add` into T in the gap). The copy must stay, recorded
+    // as a conflict, never deleted.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.unlocked:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(reached(&pauses, "prune.unlocked"));
+    let aside = aside_copy(&lab);
+    fs::create_dir_all(aside.join("debug/nested/.git")).unwrap();
+    go(&pauses, "prune.unlocked");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        aside.join("debug/nested/.git").is_dir(),
+        "a copy that held a checkout was deleted: {}",
+        prune_out(&lab)
+    );
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "conflict", "{}", prune_out(&lab));
+    assert!(matches!(
+        entry.pending,
+        Some(ferric::target::Pending::Conflict { .. })
+    ));
+}
+
+#[test]
+fn a_held_cargo_lock_at_depth_three_is_renamed_back() {
+    // A cargo outside ferric builds a lane with a target triple:
+    // `T/<lane>/<triple>/<profile>/.cargo-lock`. The prune must see it.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let profile = t.join("rust-analyzer/aarch64-apple-darwin/debug");
+    fs::create_dir_all(&profile).unwrap();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(profile.join(".cargo-lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        matches!(outcome, Outcome::RenamedBack { .. }),
+        "{outcome:?}"
+    );
+    assert!(t.join("debug").is_dir(), "deleted under a depth-3 cargo");
+}
+
+#[test]
+fn a_fifo_cargo_lock_never_hangs_the_pruner() {
+    // A `.cargo-lock` that is a FIFO with no writer: a plain open would
+    // block forever while the pruner holds the locks. It must fail closed
+    // at once.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let fifo = std::ffi::CString::new(t.join("debug/.cargo-lock").to_str().unwrap()).unwrap();
+    // SAFETY: a valid C string and mode.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let home = lab.sb.home();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(prune::apply(&home, &cfg, Some(&hints), &plan, &idle));
+    });
+    let outcome = receiver
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the pruner hung on a FIFO");
+    assert!(
+        matches!(outcome, Outcome::RenamedBack { .. }),
+        "{outcome:?}"
+    );
+    assert!(t.join("debug").is_dir());
+}
+
+#[test]
+fn a_lease_held_past_the_limit_restarts_admission() {
+    // A pruner holds the lease and doesn't let go (stopped, say). The
+    // build's wait has a limit: it gives its slots back and admits again,
+    // then runs once the lease is free.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let held = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&t))
+        .unwrap()
+        .expect("the lease");
+    let mut run = lab.build_in(&lab.worktrees[0], &[("FERRIC_TEST_LEASE_WAIT_MS", "300")]);
+    assert!(
+        common::wait_until(Duration::from_secs(15), || events(
+            &lab,
+            "lease.wait_timeout"
+        ) >= 2),
+        "the build never gave up its lease wait"
+    );
+    drop(held);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+}
+
+#[test]
+fn a_failed_conflict_write_is_retried() {
+    // The aside copy is in use (source appeared in it) and T exists again,
+    // so the copy is a conflict. Its first two registry writes fail
+    // (injected): the retries must still record it.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.renamed:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            (
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,conflict-write-fails#2",
+            ),
+        ],
+    );
+    assert!(reached(&pauses, "prune.renamed"));
+    let aside = aside_copy(&lab);
+    fs::create_dir_all(aside.join(".git")).unwrap();
+    fs::create_dir_all(&t).unwrap();
+    go(&pauses, "prune.renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "conflict", "{}", prune_out(&lab));
+    assert!(aside.join(".git").is_dir());
+}
+
+#[test]
+fn a_dangling_dsym_link_doesnt_stop_the_trim() {
+    // cargo's `T/debug/w.dSYM` is a symlink into `deps`. Its target is gone
+    // (an earlier pass trimmed it), so the link dangles. The process scan
+    // can't resolve it, but a symlink is never an executable or a cwd:
+    // the trim must go on.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    std::os::unix::fs::symlink("deps/w-0000.dSYM", t.join("debug/w.dSYM")).unwrap();
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        fs::symlink_metadata(t.join("debug/w.dSYM")).is_err(),
+        "the dangling link stopped the trim: {}",
+        prune_out(&lab)
+    );
+}
+
+/// Every file under `root` with its bytes (directories by name), sorted.
+fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                found.push((path.clone(), None));
+                stack.push(path);
+            } else if meta.is_file() {
+                found.push((path.clone(), Some(fs::read(&path).unwrap_or_default())));
+            } else {
+                found.push((path, None));
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
+#[test]
+fn a_cli_dry_run_changes_nothing() {
+    // Without `--apply`, the prune only reads: no lease or lock file, no
+    // registry write, no event, and nothing in the worktree changes.
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.root.join("home");
+    let before = (snapshot(&home), snapshot(&lab.worktrees[0]));
+    let mut dry = prune_cli(&lab, "surplus", &[], &[]);
+    assert_eq!(dry.wait(), Some(0), "{}", dry.stderr());
+    assert!(
+        prune_out(&lab).contains("\"applied\": false"),
+        "{}",
+        prune_out(&lab)
+    );
+    let after = (snapshot(&home), snapshot(&lab.worktrees[0]));
+    assert!(before.0 == after.0, "the dry run changed FERRIC_HOME");
+    assert!(before.1 == after.1, "the dry run changed the worktree");
+}
+
+#[test]
+fn an_occupied_aside_name_stops_the_delete() {
+    // The aside name is taken already (a fixed name, injected; the real
+    // names are random). The aside rename never replaces it: the delete
+    // fails, and T stays.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let taken = lab.worktrees[0].join(".target.ferric-removing-fixed");
+    fs::create_dir_all(&taken).unwrap();
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,aside-fixed-name",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(t.join("debug").is_dir(), "{}", prune_out(&lab));
+    assert!(taken.is_dir(), "the taken name was replaced");
+    assert!(
+        prune_out(&lab).contains("rename aside"),
+        "{}",
+        prune_out(&lab)
+    );
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "active");
+}
+
+#[test]
+fn a_brief_hold_of_kaches_lock_doesnt_skip_the_prune() {
+    // Kache's `target-use.lock` is held for a few milliseconds (a child that
+    // a fork gave a copy of it, until it execs). That is no Kache build: the
+    // prune must still run.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let home = lab.sb.home();
+    fs::create_dir_all(home.kache_store()).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.kache_store().join("target-use.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        drop(held);
+    });
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    release.join().unwrap();
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    assert!(!t.exists());
+}
+
+// The incremental sweep: only whole `incremental/` dirs, of a
+// target that is idle or over the cap, never under a build. Synthetic
+// targets only (the fake cargo makes `debug/incremental` and `debug/deps`).
+
+/// The lab's config with the sweep's settings.
+fn sweep_cfg(lab: &Lab, idle_hours: u64, cap_gib: u64) -> Config {
+    let mut cfg = lab.cfg();
+    cfg.prune.incremental_idle_hours = idle_hours;
+    cfg.prune.incremental_cap_gib = cap_gib;
+    // The opt-in, in this test's own config only (off by default).
+    cfg.prune.incremental_delete = true;
+    cfg
+}
+
+/// Applies a sweep plan the only way it runs: paced (large limits, no
+/// real sleeps).
+fn sweep_apply(lab: &Lab, cfg: &Config, plan: &prune::Plan) -> Outcome {
+    let home = lab.sb.home();
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 40,
+        pause: Duration::from_secs(120),
+        day_bytes: 1 << 40,
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, ferric::events::now_ms, |_| {});
+    prune::apply_paced(&home, cfg, None, plan, &idle, &mut pacer)
+}
+
+fn sweep_plan(lab: &Lab, cfg: &Config, target: &Path) -> prune::Plan {
+    let options = Options {
+        incremental: true,
+        ..Options::default()
+    };
+    prune::plan(&lab.sb.home(), cfg, None, &options)
+        .into_iter()
+        .find(|p| p.target == target)
+        .unwrap_or_else(|| panic!("no plan for {}", target.display()))
+}
+
+/// Puts some data in `t`'s incremental dir and next to it, in a cargo
+/// profile dir (with cargo's `.fingerprint/` and `build/`).
+fn fill(t: &Path) {
+    fs::create_dir_all(t.join("debug/.fingerprint")).unwrap();
+    fs::create_dir_all(t.join("debug/build")).unwrap();
+    fs::create_dir_all(t.join("debug/incremental/w-1abc/s-x")).unwrap();
+    fs::write(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin"),
+        vec![7u8; 64 << 10],
+    )
+    .unwrap();
+    fs::write(t.join("debug/deps/libw-1abc.rlib"), b"rlib").unwrap();
+    fs::create_dir_all(t.join("debug/incremental-old")).unwrap();
+    fs::write(t.join("debug/incremental-old/keep"), b"keep").unwrap();
+}
+
+#[test]
+fn the_sweep_selects_only_an_idle_or_over_cap_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // Just built, and under the cap: nothing.
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 4, 20), &t);
+    assert!(
+        matches!(plan.action, Action::Nothing { .. }),
+        "{:?}",
+        plan.action
+    );
+    assert!(plan.why.is_none());
+    // Idle (the limit is 0 h): its whole incremental dir, and nothing else.
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 20), &t);
+    assert_eq!(plan.action, Action::Trim);
+    assert!(
+        plan.why.as_deref().is_some_and(|w| w.starts_with("idle")),
+        "{:?}",
+        plan.why
+    );
+    let paths: Vec<_> = plan.items.iter().map(|i| i.path.clone()).collect();
+    assert_eq!(paths, [t.join("debug/incremental/w-1abc")]);
+    // Recently built but over the cap (0 GiB): selected for the cap.
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 1000, 0), &t);
+    assert_eq!(plan.action, Action::Trim);
+    assert!(
+        plan.why.as_deref().is_some_and(|w| w.starts_with("cap")),
+        "{:?}",
+        plan.why
+    );
+}
+
+#[test]
+fn the_sweep_deletes_only_whole_incremental_dirs() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &t);
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(outcome.freed() > 0, "{outcome:?}");
+    assert!(
+        !t.join("debug/incremental/w-1abc").exists(),
+        "the crate dir stayed"
+    );
+    assert!(
+        t.join("debug/deps/libw-1abc.rlib").is_file(),
+        "deps/ was touched"
+    );
+    assert!(
+        t.join("debug/incremental-old/keep").is_file(),
+        "another dir was touched"
+    );
+    assert!(lab.worktrees[0].join("Cargo.toml").is_file());
+}
+
+#[test]
+fn the_sweep_skips_a_target_a_build_holds() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let home = lab.sb.home();
+    let plan = sweep_plan(&lab, &cfg, &t);
+    // A build holds the target's lease: skipped, nothing deleted.
+    let held = ferric::lease::shared(&home, &lab.id(&t), || {}).unwrap();
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+    drop(held);
+    // A cargo holds a `.cargo-lock` in the target: skipped too.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.join("debug/.cargo-lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let plan = sweep_plan(&lab, &cfg, &t);
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+}
+
+#[test]
+fn the_sweep_never_follows_a_symlinked_incremental_dir() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let outside = lab.sb.root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("precious"), b"keep").unwrap();
+    fs::remove_dir_all(t.join("debug/incremental")).unwrap();
+    std::os::unix::fs::symlink(&outside, t.join("debug/incremental")).unwrap();
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 0), &t);
+    assert!(
+        plan.items.is_empty() && matches!(plan.action, Action::Nothing { .. }),
+        "{:?} {:?}",
+        plan.action,
+        plan.items
+    );
+    assert!(outside.join("precious").is_file());
+}
+
+/// `config.toml` for the CLI and the shim: the lab's managed root and the
+/// sweep's settings.
+fn write_sweep_config(lab: &Lab, idle_hours: u64) {
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = {idle_hours}\nincremental_delete = true\n",
+        lab.sb.root.join("wt").display()
+    ));
+}
+
+#[test]
+fn the_incremental_dry_run_deletes_nothing_and_says_why() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    write_sweep_config(&lab, 0);
+    let out = lab
+        .sb
+        .command(common::FERRIC)
+        .args(["prune", "--incremental", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let plan = report["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["target"] == t.to_str().unwrap())
+        .unwrap();
+    assert!(
+        plan["why"].as_str().is_some_and(|w| w.starts_with("idle")),
+        "{plan}"
+    );
+    assert_eq!(report["applied"], false);
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_build_starts_the_background_sweep_at_most_once_an_hour() {
+    // w1's target is idle (the limit is 0 h); a build in w0 starts the
+    // sweep, which sweeps every target ferric knows, w1's included.
+    let lab = lab(2);
+    lab.build(1);
+    let t1 = lab.target(1);
+    fill(&t1);
+    write_sweep_config(&lab, 0);
+    let mut envs: Vec<(&str, &str)> = vec![("FERRIC_PRUNE_SWEEP", "1")];
+    // The sweep runs where `--apply` may: macOS (debug builds: any OS in
+    // this test, as the other prune tests do).
+    if cfg!(not(target_os = "macos")) {
+        envs.push(("FERRIC_TEST_FAULT", "prune-any-os"));
+    }
+    let mut run = lab.build_in(&lab.worktrees[0], &envs);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert!(
+        common::wait_until(Duration::from_secs(30), || events(
+            &lab,
+            "prune.incremental"
+        ) >= 1),
+        "the background sweep never acted on the idle target"
+    );
+    // macOS: the idle target's incremental dir is gone. (Elsewhere the
+    // process scan can't prove a target unused, so every trim is skipped,
+    // as the README's "Linux limit" says: the sweep still runs and logs.)
+    if cfg!(target_os = "macos") {
+        assert!(
+            common::wait_until(Duration::from_secs(30), || !t1
+                .join("debug/incremental/w-1abc")
+                .exists()),
+            "the background sweep never swept the idle target"
+        );
+    }
+    assert!(
+        t1.join("debug/deps/libw-1abc.rlib").is_file(),
+        "deps/ was touched"
+    );
+    assert_eq!(events(&lab, "prune.sweep_started"), 1);
+    // The worker exits by itself: its machine-wide lock is free again.
+    let lock = lab.sb.home().root().join("prune-sweep.lock");
+    assert!(
+        common::wait_until(Duration::from_secs(20), || fs::OpenOptions::new()
+            .write(true)
+            .open(&lock)
+            .is_ok_and(|f| f.try_lock().is_ok())),
+        "the sweep worker never let its lock go"
+    );
+    // A second build within the hour starts no second sweep.
+    let mut run = lab.build_in(&lab.worktrees[0], &envs);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        events(&lab, "prune.sweep_started"),
+        1,
+        "a second sweep started within the hour"
+    );
+}
+
+// Bounded deletes (required after a
+// 423 GiB delete broke macOS FSEvents): batches, a pause after each, and a
+// cap per UTC day. Synthetic dirs only; the clock and the sleeps are the
+// test's own, so no test waits for a real pause.
+
+const DAY_MS: u64 = 86_400_000;
+
+/// `t`'s incremental dir with six 64 KiB files (see [`fill`]).
+fn fill_six(t: &Path) {
+    fill(t);
+    for n in 0..5 {
+        fs::write(
+            t.join(format!("debug/incremental/w-1abc/s-x/q-{n}.bin")),
+            vec![9u8; 64 << 10],
+        )
+        .unwrap();
+    }
+}
+
+/// The files left under `t`'s incremental dirs and their asides.
+fn files_left(t: &Path) -> usize {
+    fn walk(dir: &Path, n: &mut usize) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                walk(&entry.path(), n);
+            } else {
+                *n += 1;
+            }
+        }
+    }
+    let mut n = 0;
+    for entry in fs::read_dir(t.join("debug")).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "incremental" || name.starts_with(".incremental.ferric-trim-") {
+            walk(&entry.path(), &mut n);
+        }
+    }
+    n
+}
+
+/// Limits of about two of [`fill_six`]'s files per batch (each file is at
+/// least 64 KiB allocated, and well under 75 KiB).
+fn two_files() -> u64 {
+    150_000
+}
+
+#[test]
+fn the_sweep_deletes_in_batches_with_a_pause_after_each() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill_six(&t);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &t);
+    let limits = ferric::pace::Limits {
+        batch_bytes: two_files(),
+        pause: Duration::from_secs(120),
+        day_bytes: 1 << 40,
+    };
+    let clock = std::cell::Cell::new(1_000 * DAY_MS);
+    let mut pauses = Vec::new();
+    let mut lease_free = Vec::new();
+    let outcome = {
+        let mut pacer = ferric::pace::Pacer::with_clock(
+            &home,
+            limits,
+            || clock.get(),
+            |pause: Duration| {
+                // No build waits for a pause: the target's lease is free.
+                lease_free.push(
+                    ferric::lease::try_exclusive_briefly(&home, &id)
+                        .unwrap()
+                        .is_some(),
+                );
+                pauses.push(pause);
+                clock.set(clock.get() + u64::try_from(pause.as_millis()).unwrap());
+            },
+        );
+        let outcome = prune::apply_paced(&home, &cfg, None, &plan, &idle, &mut pacer);
+        pacer.finish();
+        outcome
+    };
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    assert_eq!(files_left(&t), 0);
+    // Six files, two per batch: three batches, a pause between each two
+    // (the pause after the last one comes at the start of the next run).
+    assert_eq!(pauses, [Duration::from_secs(120); 2]);
+    assert!(lease_free.iter().all(|free| *free), "{lease_free:?}");
+    assert_eq!(events(&lab, "prune.batch"), 3);
+    assert!(
+        t.join("debug/deps/libw-1abc.rlib").is_file(),
+        "deps/ was touched"
+    );
+}
+
+#[test]
+fn the_day_cap_stops_the_delete_and_recovery_leaves_the_rest_for_a_person() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill_six(&t);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &t);
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 30,
+        pause: Duration::from_secs(120),
+        day_bytes: two_files(),
+    };
+    let day = std::cell::Cell::new(1_000u64);
+    let (d, h) = (&day, &home);
+    let pacer =
+        move || ferric::pace::Pacer::with_clock(h, limits, move || d.get() * DAY_MS + 1, |_| {});
+    // Day 1: two files go, then the cap stops the delete between files.
+    let outcome = prune::apply_paced(&home, &cfg, None, &plan, &idle, &mut pacer());
+    assert!(matches!(outcome, Outcome::Deferred { .. }), "{outcome:?}");
+    assert_eq!(files_left(&t), 4);
+    let pending = ferric::target::entry(&home, &id).unwrap().pending;
+    assert!(
+        matches!(pending, Some(ferric::target::Pending::Sweeping { .. })),
+        "{pending:?}"
+    );
+    // The same day: no more files go.
+    let again =
+        prune::finish_leftovers_paced(&home, &cfg, &Options::default(), &idle, &mut pacer());
+    assert!(again.iter().all(|(_, o)| o.freed() == 0), "{again:?}");
+    assert_eq!(files_left(&t), 4);
+    // An unlimited prune leaves the sweep's leftover alone.
+    let plain = prune::finish_leftovers(&home, &cfg, &Options::default(), &idle);
+    assert!(
+        matches!(&plain[..], [(_, Outcome::Skipped { .. })]),
+        "{plain:?}"
+    );
+    assert_eq!(files_left(&t), 4);
+    // Later days: recovery never removes a `sweeping` record's asides. The
+    // data and the record stay, for a person.
+    for _ in 0..3 {
+        day.set(day.get() + 1);
+        let done =
+            prune::finish_leftovers_paced(&home, &cfg, &Options::default(), &idle, &mut pacer());
+        assert!(
+            matches!(&done[..], [(_, Outcome::Skipped { reason })] if reason.contains("recovery never removes")),
+            "{done:?}"
+        );
+        assert_eq!(files_left(&t), 4);
+    }
+    let entry = ferric::target::entry(&home, &id).unwrap();
+    assert!(
+        matches!(
+            entry.pending,
+            Some(ferric::target::Pending::Sweeping { .. })
+        ),
+        "{:?}",
+        entry.pending
+    );
+}
+
+/// Sets the time of the link `path` itself (not its target).
+fn age_link(path: &Path, days: u64) {
+    use std::os::unix::ffi::OsStrExt as _;
+    let when = (SystemTime::now() - Duration::from_secs(days * 86_400))
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let ts = libc::timespec {
+        tv_sec: libc::time_t::try_from(when.as_secs()).unwrap(),
+        tv_nsec: 0,
+    };
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: a valid C string and two valid timespecs.
+    let rc = unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            [ts, ts].as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    assert_eq!(rc, 0);
+}
+
+#[test]
+fn the_tree_walks_never_follow_a_link() {
+    use std::os::unix::fs::MetadataExt as _;
+    let lab = lab(1);
+    let base = lab.sb.root.join("walks");
+    let real = base.join("real");
+    fs::create_dir_all(real.join("sub")).unwrap();
+    fs::write(real.join("a.bin"), vec![1u8; 8192]).unwrap();
+    fs::write(real.join("sub/b.bin"), vec![2u8; 8192]).unwrap();
+    // The tree is aged before any link exists. The outside tree is bigger
+    // than any bound below, new, and holds a marker.
+    age(&real, 30);
+    let outside = base.join("outside");
+    fs::create_dir_all(outside.join("deep")).unwrap();
+    fs::write(outside.join("big.bin"), vec![3u8; 1 << 20]).unwrap();
+    fs::write(outside.join("deep").join(ferric::target::MARKER), b"{}").unwrap();
+    let steady = prune::walk_allocated(&real);
+    let (_, steady_largest, _) = prune::walk_with_hook(&real, false, &mut |_| {}).unwrap();
+    // A link to the outside tree and a link to a file, inside the tree,
+    // aged themselves.
+    let (dir_link, file_link) = (real.join("sub/link"), real.join("flink"));
+    std::os::unix::fs::symlink(&outside, &dir_link).unwrap();
+    std::os::unix::fs::symlink(outside.join("big.bin"), &file_link).unwrap();
+    // Making a link changes its directory's time: age the whole tree again
+    // (a link is aged itself, never what it points to; the outside tree
+    // stays new).
+    age(&real, 30);
+    let own = |p: &Path| fs::symlink_metadata(p).unwrap().blocks() * 512;
+    // The links count their own blocks and nothing of what they point at
+    // (the outside tree is over 1 MiB; the allowed slack is 16 KiB).
+    let linked = prune::walk_allocated(&real);
+    assert!(
+        linked <= steady + own(&dir_link) + own(&file_link) + (16 << 10),
+        "{linked} vs {steady}"
+    );
+    assert_eq!(prune::walk_largest(&real).unwrap(), steady_largest);
+    let newest = prune::walk_newest(&real).unwrap();
+    assert!(
+        newest < SystemTime::now() - Duration::from_secs(10 * 86_400),
+        "a link's target was read"
+    );
+    assert!(!prune::walk_holds_marker(&real));
+    // A path through a link, and a link as the path itself.
+    std::os::unix::fs::symlink(&real, base.join("real-link")).unwrap();
+    let through = base.join("real-link/sub");
+    assert_eq!(prune::walk_allocated(&through), 0);
+    assert!(prune::walk_largest(&through).is_err());
+    assert!(prune::walk_newest(&through).is_none());
+    assert!(prune::walk_holds_marker(&through));
+    // A link as the path itself, to a tree bigger than the bound: its own
+    // blocks, exactly.
+    let out_link = base.join("outside-link");
+    std::os::unix::fs::symlink(&outside, &out_link).unwrap();
+    assert_eq!(prune::walk_allocated(&out_link), own(&out_link));
+    assert!(!prune::walk_holds_marker(&out_link));
+    // Control: the marker is found in a real tree.
+    assert!(prune::walk_holds_marker(&outside));
+    assert!(!prune::walk_holds_marker(&base.join("missing")));
+    assert!(!prune::walk_holds_marker(&real.join("a.bin")));
+}
+
+#[test]
+fn a_tree_walk_that_sees_a_change_is_strict_or_an_estimate() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("tree-changes");
+    let make = |name: &str| {
+        let root = base.join(name);
+        fs::create_dir_all(root.join("s-1")).unwrap();
+        fs::create_dir_all(root.join("s-2")).unwrap();
+        fs::write(root.join("s-1/a"), vec![1u8; 64 << 10]).unwrap();
+        fs::write(root.join("s-2/b"), vec![2u8; 8 << 10]).unwrap();
+        age(&root, 30);
+        root
+    };
+    let swap = |root: &Path, done: &mut bool| {
+        if !*done {
+            *done = true;
+            fs::create_dir(root.join("s-new")).unwrap();
+            fs::write(root.join("s-new/n"), b"new").unwrap();
+            fs::rename(
+                root.join("s-1"),
+                base.join(format!(
+                    "aside-{}",
+                    root.file_name().unwrap().to_string_lossy()
+                )),
+            )
+            .unwrap();
+            fs::rename(root.join("s-new"), root.join("s-1")).unwrap();
+        }
+    };
+    let steady = make("steady");
+    let (full, _, _) = prune::walk_with_hook(&steady, false, &mut |_| {}).unwrap();
+    // Strict: a replaced dir fails the walk.
+    let strict = make("strict");
+    let mut done = false;
+    let got = prune::walk_with_hook(&strict, false, &mut |stage| {
+        if stage == "listed" {
+            swap(&strict, &mut done);
+        }
+    });
+    assert!(got.is_none(), "{got:?}");
+    // An estimate: the replaced dir is skipped, never followed or counted:
+    // exactly the retained entries' no-follow blocks.
+    let lenient = make("lenient");
+    let mut done = false;
+    let (bytes, _, _) = prune::walk_with_hook(&lenient, true, &mut |stage| {
+        if stage == "listed" {
+            swap(&lenient, &mut done);
+        }
+    })
+    .unwrap();
+    let own =
+        |p: &Path| std::os::unix::fs::MetadataExt::blocks(&fs::symlink_metadata(p).unwrap()) * 512;
+    let retained = own(&lenient) + own(&lenient.join("s-2")) + own(&lenient.join("s-2/b"));
+    assert_eq!(bytes, retained, "{bytes} vs {retained} (full {full})");
+    // The age rule gets no timestamp when the walk fails (never aged):
+    // a steady aged tree is aged, and one that is too deep is not.
+    assert!(
+        prune::walk_newest(&steady).unwrap() < SystemTime::now() - Duration::from_secs(10 * 86_400)
+    );
+    let mut deep = base.join("deep");
+    for level in 0..130 {
+        deep = deep.join(format!("d{level}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("leaf"), b"x").unwrap();
+    fs::write(base.join("deep/keep.bin"), vec![5u8; 16 << 10]).unwrap();
+    // A big file in the dir at level 127 (the first one the walk can't enter).
+    let mut too_deep_dir = base.join("deep");
+    for level in 0..128 {
+        too_deep_dir = too_deep_dir.join(format!("d{level}"));
+    }
+    fs::write(too_deep_dir.join("big.bin"), vec![6u8; 256 << 10]).unwrap();
+    age(&base.join("deep"), 30);
+    let top = base.join("deep");
+    // An estimate skips the subtree that is too deep, and still counts the
+    // rest; a strict walk fails.
+    assert!(prune::walk_with_hook(&top, false, &mut |_| {}).is_none());
+    let (bytes, _, _) = prune::walk_with_hook(&top, true, &mut |_| {}).unwrap();
+    // The file at the top still counts: only the deep subtree is skipped.
+    let mut expected = own(&base.join("deep")) + own(&base.join("deep/keep.bin"));
+    let mut level_dir = base.join("deep");
+    for level in 0..127 {
+        level_dir = level_dir.join(format!("d{level}"));
+        expected += own(&level_dir);
+    }
+    assert_eq!(
+        bytes, expected,
+        "the too-deep subtree was counted or the rest was not"
+    );
+    let (failed_path, reason) = prune::walk_largest(&top).unwrap_err();
+    assert!(reason.contains("deeper than 128"), "{reason}");
+    assert!(
+        failed_path.starts_with(&top) && failed_path != top,
+        "{failed_path:?}"
+    );
+    assert!(prune::walk_newest(&top).is_none());
+}
+
+#[test]
+fn a_failed_estimate_drops_the_subtree_that_changed() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("estimate-drop");
+    let make = |name: &str| {
+        let root = base.join(name);
+        fs::create_dir_all(root.join("only")).unwrap();
+        fs::write(root.join("small"), vec![1u8; 4 << 10]).unwrap();
+        fs::write(root.join("only/big"), vec![2u8; 256 << 10]).unwrap();
+        root
+    };
+    let steady = make("steady");
+    let (full, _, _) = prune::walk_with_hook(&steady, true, &mut |_| {}).unwrap();
+    assert!(full >= 256 << 10);
+    // The only child dir is replaced after its own listing: its final check
+    // fails, and its bytes are not counted.
+    let root = make("swapped");
+    let mut listings = 0;
+    let (bytes, _, _) = prune::walk_with_hook(&root, true, &mut |stage| {
+        if stage == "listed" {
+            listings += 1;
+            if listings == 2 {
+                fs::create_dir(root.join("only-new")).unwrap();
+                fs::rename(root.join("only"), base.join("aside-only")).unwrap();
+                fs::rename(root.join("only-new"), root.join("only")).unwrap();
+            }
+        }
+    })
+    .unwrap();
+    assert!(bytes < 128 << 10, "{bytes} counted a dir that was replaced");
+    // The root itself replaced after its listing: no estimate at all.
+    let top = make("top");
+    let mut done = false;
+    let got = prune::walk_with_hook(&top, true, &mut |stage| {
+        if stage == "listed" && !done {
+            done = true;
+            fs::create_dir(base.join("top-new")).unwrap();
+            fs::rename(&top, base.join("aside-top")).unwrap();
+            fs::rename(base.join("top-new"), &top).unwrap();
+        }
+    });
+    assert!(got.is_none(), "{got:?}");
+}
+
+#[test]
+fn a_marker_walk_holds_a_marker_for_every_change_during_the_scan() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("marker-changes");
+    let make = |name: &str| {
+        let root = base.join(name);
+        fs::create_dir_all(root.join("a/inner")).unwrap();
+        fs::write(root.join("a/inner/f"), b"x").unwrap();
+        fs::write(root.join("top"), b"x").unwrap();
+        root
+    };
+    // Steady: no marker, and the walk says so.
+    let steady = make("steady");
+    assert!(!prune::walk_holds_marker(&steady));
+    // A child dir is swapped for one that holds a marker after the walk of
+    // the child returned (the old, marker-free descriptor was scanned).
+    let swapped = make("swapped");
+    let mut done = false;
+    let held = prune::walk_holds_marker_with(&swapped, None, &mut |stage| {
+        if stage == "after-child:a" && !done {
+            done = true;
+            fs::create_dir_all(swapped.join("a-new")).unwrap();
+            fs::write(swapped.join("a-new").join(ferric::target::MARKER), b"{}").unwrap();
+            fs::rename(swapped.join("a"), base.join("aside-a")).unwrap();
+            fs::rename(swapped.join("a-new"), swapped.join("a")).unwrap();
+        }
+    });
+    assert!(held, "a swap after the child's scan passed");
+    // A listed entry vanishes before its stat.
+    let vanished = make("vanished");
+    let mut done = false;
+    let held = prune::walk_holds_marker_with(&vanished, None, &mut |stage| {
+        if stage == "listed" && !done {
+            done = true;
+            fs::remove_file(vanished.join("top")).unwrap();
+        }
+    });
+    assert!(held, "a vanished entry passed as no marker");
+    // A listed entry is replaced by another one (another inode).
+    let replaced = make("replaced");
+    let mut done = false;
+    let held = prune::walk_holds_marker_with(&replaced, None, &mut |stage| {
+        if stage == "listed" && !done {
+            done = true;
+            fs::write(replaced.join("top-new"), b"y").unwrap();
+            fs::rename(replaced.join("top"), base.join("aside-top")).unwrap();
+            fs::rename(replaced.join("top-new"), replaced.join("top")).unwrap();
+        }
+    });
+    assert!(held, "a replaced entry passed");
+    // The scan root is replaced after the scan.
+    let root = make("root");
+    let mut done = false;
+    let held = prune::walk_holds_marker_with(&root, None, &mut |stage| {
+        if stage == "after-root" && !done {
+            done = true;
+            fs::create_dir(base.join("root-new")).unwrap();
+            fs::write(base.join("root-new").join(ferric::target::MARKER), b"{}").unwrap();
+            fs::rename(&root, base.join("aside-root")).unwrap();
+            fs::rename(base.join("root-new"), &root).unwrap();
+        }
+    });
+    assert!(held, "a root swapped after the scan passed");
+}
+
+#[test]
+fn an_item_whose_age_cannot_be_read_is_never_aged_even_at_a_zero_cutoff() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let mut cfg = lab.cfg();
+    cfg.prune.incremental_days = 0;
+    let inc = t.join("debug/incremental");
+    let (old, deep, late) = (inc.join("w-old"), inc.join("w-deep"), inc.join("w-late"));
+    for dir in [&old, &deep, &late] {
+        fs::create_dir_all(dir.join("s")).unwrap();
+        fs::write(dir.join("s/x"), b"x").unwrap();
+    }
+    // The age walk of `w-deep` fails (a tree deeper than the walk goes).
+    let too_deep = |dir: &Path| {
+        let mut path = dir.join("s");
+        for level in 0..130 {
+            path = path.join(format!("d{level}"));
+        }
+        fs::create_dir_all(path).unwrap();
+    };
+    too_deep(&deep);
+    for dir in [&old, &deep, &late] {
+        age(dir, 30);
+    }
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    let paths: Vec<_> = plan.items.iter().map(|i| i.path.clone()).collect();
+    assert!(paths.contains(&old), "{:?} {paths:?}", plan.action);
+    assert!(
+        !paths.contains(&deep),
+        "an item whose age could not be read was planned as aged: {paths:?}"
+    );
+    // At apply (the recheck): an item that was planned, and whose age can't
+    // be read any more, is not applied.
+    assert!(paths.contains(&late), "{paths:?}");
+    too_deep(&late);
+    let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        late.join("s/x").is_file(),
+        "{outcome:?}: an item whose age could not be read was trimmed"
+    );
+    assert!(deep.join("s/x").is_file());
+    assert!(!old.exists(), "{outcome:?}: the aged item was kept");
+}
+
+#[test]
+fn a_candidate_moved_into_a_replacement_parent_is_not_missing_and_not_counted() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("parent-swap");
+    let make = |name: &str| {
+        let parent = base.join(name);
+        fs::create_dir_all(parent.join("cand")).unwrap();
+        fs::write(parent.join("cand/f"), vec![1u8; 64 << 10]).unwrap();
+        parent
+    };
+    // The marker walk: a marked candidate moves into a replacement parent
+    // before the lookup. The old parent descriptor says "missing".
+    let parent = make("marker");
+    fs::write(parent.join("cand").join(ferric::target::MARKER), b"{}").unwrap();
+    let cand = parent.join("cand");
+    let mut done = false;
+    let held = prune::walk_holds_marker_with(&cand, None, &mut |stage| {
+        if stage == "before-lookup" && !done {
+            done = true;
+            fs::rename(&parent, base.join("aside-marker")).unwrap();
+            fs::create_dir(&parent).unwrap();
+            fs::rename(base.join("aside-marker/cand"), &cand).unwrap();
+        }
+    });
+    assert!(
+        held,
+        "a candidate moved into a replacement parent passed as missing"
+    );
+    // Control: a candidate that is really missing, with a steady parent.
+    assert!(!prune::walk_holds_marker(&base.join("marker/absent")));
+    // The estimate: the parent is replaced after the scan; the bytes of the
+    // detached tree are discarded.
+    let parent = make("estimate");
+    let cand = parent.join("cand");
+    let mut done = false;
+    let got = prune::walk_with_hook(&cand, true, &mut |stage| {
+        if stage == "after-scan" && !done {
+            done = true;
+            fs::rename(&parent, base.join("aside-estimate")).unwrap();
+            fs::create_dir_all(parent.join("cand")).unwrap();
+        }
+    });
+    assert!(
+        got.is_none(),
+        "{got:?}: the bytes of a detached tree were kept"
+    );
+    // A strict walk too.
+    let parent = make("strict");
+    let cand = parent.join("cand");
+    let mut done = false;
+    let got = prune::walk_with_hook(&cand, false, &mut |stage| {
+        if stage == "after-scan" && !done {
+            done = true;
+            fs::rename(&parent, base.join("aside-strict")).unwrap();
+            fs::create_dir_all(parent.join("cand")).unwrap();
+        }
+    });
+    assert!(got.is_none(), "{got:?}");
+}
+
+#[test]
+fn the_cap_is_checked_again_on_the_candidates_that_passed_both_walks() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // Recently built, a cap of 1 GiB: the real data is far under it.
+    let section = "incremental_idle_hours = 100000\nincremental_cap_gib = 1";
+    let plain = plan_with_config(&lab, &t, "none", section);
+    assert!(
+        plain["action"]
+            .to_string()
+            .contains("under the incremental cap"),
+        "{plain}"
+    );
+    // The planner's own measure says 2 GiB more (as a swapped candidate would
+    // make it): the walk that agreed with the candidate says what it is, and
+    // the cap decides on that.
+    let plan = plan_with_config(&lab, &t, "main-bytes-inflate", section);
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    assert!(
+        plan["action"]
+            .to_string()
+            .contains("under the incremental cap"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn the_oversize_veto_uses_the_walk_that_agreed_with_the_candidate() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let section = "incremental_idle_hours = 0\nincremental_batch_gib = 1";
+    let plain = plan_with_config(&lab, &t, "none", section);
+    assert_eq!(plain["items"].as_array().map(Vec::len), Some(1), "{plain}");
+    // The descriptor walk measured a file larger than a batch where the
+    // planner's own measure saw none: the target is left, before a rename.
+    let plan = plan_with_config(&lab, &t, "sweep-walk-largest", section);
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    assert!(
+        plan["action"].to_string().contains("larger than a batch"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_file_larger_than_the_pacers_batch_stops_the_item_before_the_rename() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let home = lab.sb.home();
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert_eq!(plan.action, Action::Trim);
+    // A pacer whose batch is smaller than the candidate's 64 KiB file.
+    let limits = ferric::pace::Limits {
+        batch_bytes: 4096,
+        pause: Duration::from_secs(120),
+        day_bytes: 1 << 40,
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || 1_000 * DAY_MS, |_| {});
+    let outcome = prune::apply_paced(&home, &cfg, None, &plan, &idle, &mut pacer);
+    let cand = t.join("debug/incremental/w-1abc");
+    assert!(
+        cand.join("s-x/dep-graph.bin").is_file(),
+        "{outcome:?}: the candidate was renamed or deleted"
+    );
+    let asides: Vec<_> = fs::read_dir(t.join("debug/incremental"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
+        .collect();
+    assert!(asides.is_empty(), "{outcome:?}: an aside was made");
+    assert!(!matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_change_under_an_aged_item_after_the_locks_keeps_it() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let item = t.join("debug/incremental/w-old");
+    fs::create_dir_all(item.join("s")).unwrap();
+    fs::write(item.join("s/x"), b"x").unwrap();
+    age(&item, 30);
+    age(&t.join("debug/incremental"), 30);
+    let pauses = lab.sb.root.join("pauses-aged");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.locked:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        reached(&pauses, "prune.locked"),
+        "the pruner never took its locks"
+    );
+    // After the deep check before the locks, a file appears deep in the item:
+    // the item's own time (the shallow check under the locks) is unchanged.
+    let own_before = fs::symlink_metadata(&item).unwrap().modified().unwrap();
+    fs::write(item.join("s/new-session"), b"y").unwrap();
+    assert_eq!(
+        fs::symlink_metadata(&item).unwrap().modified().unwrap(),
+        own_before
+    );
+    go(&pauses, "prune.locked");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        item.join("s/new-session").is_file(),
+        "an item that was used after the locks was trimmed: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn an_item_whose_walk_saw_another_entry_is_not_selected() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let item = t.join("debug/incremental/w-old");
+    fs::create_dir_all(item.join("s")).unwrap();
+    fs::write(item.join("s/x"), b"x").unwrap();
+    age(&item, 30);
+    age(&t.join("debug/incremental"), 30);
+    // The age walk reports another entry's identity than the item's own.
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,newest-ids-swap",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        item.join("s/x").is_file(),
+        "the item was trimmed on another entry's age: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn an_item_whose_deep_walk_at_apply_saw_another_entry_is_kept() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let item = t.join("debug/incremental/w-old");
+    fs::create_dir_all(item.join("s")).unwrap();
+    fs::write(item.join("s/x"), b"x").unwrap();
+    age(&item, 30);
+    age(&t.join("debug/incremental"), 30);
+    // The plan selects it; the apply's own deep walk reports another entry.
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,newest-ids-swap-apply",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        item.join("s/x").is_file(),
+        "the item was trimmed on a walk of another entry: {}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn one_candidate_that_fails_the_locked_check_leaves_the_whole_sweep() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // Two candidates: one small, one with a file over the pacer's batch below.
+    fs::remove_dir_all(t.join("debug/incremental/w-1abc")).unwrap();
+    let (small, big) = (
+        t.join("debug/incremental/w-a"),
+        t.join("debug/incremental/w-b"),
+    );
+    fs::create_dir_all(small.join("s")).unwrap();
+    fs::write(small.join("s/f"), vec![1u8; 1024]).unwrap();
+    fs::create_dir_all(big.join("s")).unwrap();
+    fs::write(big.join("s/f"), vec![2u8; 64 << 10]).unwrap();
+    let home = lab.sb.home();
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert_eq!(plan.items.len(), 2, "{:?}", plan.items);
+    let limits = ferric::pace::Limits {
+        batch_bytes: 8192,
+        pause: Duration::from_secs(120),
+        day_bytes: 1 << 40,
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || 1_000 * DAY_MS, |_| {});
+    let outcome = prune::apply_paced(&home, &cfg, None, &plan, &idle, &mut pacer);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.starts_with("left alone: ")),
+        "{outcome:?}"
+    );
+    // Both stay where they were, with no aside, and no record was written.
+    assert!(small.join("s/f").is_file() && big.join("s/f").is_file());
+    let asides = fs::read_dir(t.join("debug/incremental"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
+        .count();
+    assert_eq!(asides, 0);
+    let entry = ferric::target::entry(&home, &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn a_marker_added_after_applys_first_scan_leaves_the_sweep() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    write_sweep_config(&lab, 0);
+    let pauses = lab.sb.root.join("pauses-deep");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.deep-check:{}", pauses.display());
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["prune", "--incremental", "--apply", "--json"])
+        .env("FERRIC_TEST_PAUSE", &spec)
+        .env(
+            "FERRIC_TEST_FAULT",
+            if cfg!(target_os = "macos") {
+                "procscan-skip-uninspectable".to_owned()
+            } else {
+                "procscan-skip-uninspectable,prune-any-os".to_owned()
+            },
+        )
+        .stdout(fs::File::create(lab.sb.root.join("deep-out.json")).unwrap());
+    let mut pruner = Supervised::spawn(cmd);
+    assert!(
+        reached(&pauses, "prune.deep-check"),
+        "the apply never got that far"
+    );
+    // After the early marker check and the process scan: a marker appears
+    // inside the candidate.
+    let nested = t.join("debug/incremental/w-1abc/s-x");
+    fs::write(nested.join(ferric::target::MARKER), b"{}").unwrap();
+    go(&pauses, "prune.deep-check");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(nested.join(ferric::target::MARKER).is_file());
+    assert!(
+        nested.join("dep-graph.bin").is_file(),
+        "the candidate was trimmed"
+    );
+    let report = fs::read_to_string(lab.sb.root.join("deep-out.json")).unwrap_or_default();
+    assert!(report.contains("marker"), "{report}");
+}
+
+#[test]
+fn the_first_largest_file_walk_must_have_seen_the_candidate() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let plain = plan_with_fault(&lab, &t, "none");
+    assert_eq!(plain["items"].as_array().map(Vec::len), Some(1), "{plain}");
+    // The first largest-file walk reports another identity than the item's.
+    let plan = plan_with_fault(&lab, &t, "largest-ids-swap");
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    assert!(
+        plan["action"]
+            .to_string()
+            .contains("the walk saw another entry than the candidate"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_size_only_change_and_a_non_dir_root_that_changes_fail_a_strict_walk() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("size-only");
+    fs::create_dir_all(&base).unwrap();
+    // A file rewritten with another length in the same allocation, its time
+    // put back: only the logical size tells.
+    let rewrite = |path: &Path| {
+        let before = fs::metadata(path).unwrap().modified().unwrap();
+        fs::write(path, vec![7u8; 1001]).unwrap();
+        fs::File::open(path).unwrap().set_modified(before).unwrap();
+    };
+    for lenient in [false, true] {
+        let root = base.join(format!("dir-{lenient}"));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a"), vec![1u8; 1000]).unwrap();
+        age(&root, 30);
+        let mut done = false;
+        let got = prune::walk_with_hook(&root, lenient, &mut |stage| {
+            if stage == "file:a" && !done {
+                done = true;
+                rewrite(&root.join("a"));
+            }
+        });
+        assert_eq!(got.is_none(), !lenient, "dir, lenient {lenient}: {got:?}");
+        // A root that is a file, read once and changed after.
+        let file = base.join(format!("file-{lenient}"));
+        fs::write(&file, vec![1u8; 1000]).unwrap();
+        age(&file, 30);
+        let mut done = false;
+        let got = prune::walk_with_hook(&file, lenient, &mut |stage| {
+            if stage == "root-file" && !done {
+                done = true;
+                rewrite(&file);
+            }
+        });
+        assert_eq!(got.is_none(), !lenient, "file, lenient {lenient}: {got:?}");
+    }
+}
+
+#[test]
+fn a_strict_walk_that_reads_too_many_entries_fails_closed() {
+    let lab = lab(1);
+    let root = lab.sb.root.join("many");
+    fs::create_dir_all(&root).unwrap();
+    for n in 0..20 {
+        fs::write(root.join(format!("f{n}")), b"x").unwrap();
+    }
+    assert!(prune::walk_with_entry_limit(&root, 100).is_some());
+    assert!(prune::walk_with_entry_limit(&root, 10).is_none());
+}
+
+#[test]
+fn a_marker_in_an_ancestor_dir_is_found_through_descriptors_and_fails_closed() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // A marker in the profile dir, an ancestor of the candidate: the plan
+    // (a dry run too) leaves the target alone.
+    fs::write(t.join("debug").join(ferric::target::MARKER), b"{}").unwrap();
+    let plan = plan_with_fault(&lab, &t, "none");
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    assert!(
+        plan["action"].to_string().contains("left alone: ")
+            && plan["action"].to_string().contains("marker"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_listing_stops_at_the_limit_and_does_not_read_the_whole_dir() {
+    let lab = lab(1);
+    let dir = lab.sb.root.join("big-listing");
+    fs::create_dir_all(&dir).unwrap();
+    for n in 0..200 {
+        fs::write(dir.join(format!("f{n}")), b"x").unwrap();
+    }
+    let open = ferric::fsat::Dir::open(&dir).unwrap();
+    // Reading stops at limit + 1: it read 11 of the 200, never all of them.
+    let (names, over) = open.entries_limited(10).unwrap();
+    assert!(over);
+    assert_eq!(names.len(), 11);
+    let (names, over) = open.entries_limited(200).unwrap();
+    assert!(!over);
+    assert_eq!(names.len(), 200);
+    // The strict walk and the marker walk stop the same way, and the count is
+    // for the whole target (across dirs), not per dir.
+    let tree = lab.sb.root.join("two-dirs");
+    for sub in ["a", "b"] {
+        fs::create_dir_all(tree.join(sub)).unwrap();
+        for n in 0..8 {
+            fs::write(tree.join(sub).join(format!("f{n}")), b"x").unwrap();
+        }
+    }
+    assert!(prune::walk_with_entry_limit(&tree, 100).is_some());
+    // 2 dirs + 16 files = 18 entries: past 12 in total, though no dir holds
+    // more than 8.
+    assert!(prune::walk_with_entry_limit(&tree, 12).is_none());
+    assert!(prune::walk_marker_walk_over_limit(&tree, 12));
+    assert!(!prune::walk_marker_walk_over_limit(&tree, 100));
+}
+
+#[test]
+fn an_ancestor_is_listed_once_per_apply_and_fails_closed() {
+    let lab = lab(1);
+    let t = lab.sb.root.join("anc-target");
+    let make = |rel: &str| {
+        let p = t.join(rel);
+        fs::create_dir_all(&p).unwrap();
+        p
+    };
+    let cand = make("p/incremental/c1");
+    // Steady: no marker between the target and the candidate.
+    assert!(!prune::walk_marker_between(&t, &cand));
+    // A path that is the target itself, not below it, with `..`, with `.`.
+    assert!(prune::walk_marker_between(&t, &t));
+    assert!(prune::walk_marker_between(
+        &t,
+        &lab.sb.root.join("elsewhere/x")
+    ));
+    assert!(prune::walk_marker_between(
+        &t,
+        &t.join("p/../p/incremental/c1")
+    ));
+    assert!(prune::walk_marker_between(
+        &t,
+        &t.join("./p/incremental/c1")
+    ));
+    // An ancestor that can't be listed.
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let closed = t.join("p/incremental");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o300)).unwrap();
+        let held = prune::walk_marker_between(&t, &cand);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(held, "an unlistable ancestor passed as clean");
+    }
+    // A symlinked ancestor, whose target has NO marker (a path-based lookup
+    // finds none there, and passes).
+    let real = make("real/incremental");
+    fs::create_dir_all(real.join("c2")).unwrap();
+    std::os::unix::fs::symlink(t.join("real"), t.join("linked")).unwrap();
+    assert!(prune::walk_marker_between(
+        &t,
+        &t.join("linked/incremental/c2")
+    ));
+    // A marker in an ancestor, also in another letter case.
+    fs::write(t.join("p").join(ferric::target::MARKER), b"{}").unwrap();
+    assert!(prune::walk_marker_between(&t, &cand));
+    fs::remove_file(t.join("p").join(ferric::target::MARKER)).unwrap();
+    fs::write(t.join("p/.FERRIC-TARGET.JSON"), b"{}").unwrap();
+    assert!(prune::walk_marker_between(&t, &cand));
+    // An ancestor swapped during its read.
+    fs::remove_file(t.join("p/.FERRIC-TARGET.JSON")).unwrap();
+    assert!(prune::walk_marker_between_listings(&t, &cand) <= 2);
+}
+
+#[test]
+fn a_non_dir_item_that_changes_after_the_locked_walks_first_read_is_kept() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let item = t.join("debug/incremental/aged-file.bin");
+    fs::write(&item, vec![1u8; 1000]).unwrap();
+    age(&item, 30);
+    age(&t.join("debug/incremental"), 30);
+    let pauses = lab.sb.root.join("pauses-root");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.locked-root-recheck:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        reached(&pauses, "prune.locked-root-recheck"),
+        "the apply never got that far"
+    );
+    // A rewrite with another length in the same allocation, the time put back.
+    let before = fs::metadata(&item).unwrap().modified().unwrap();
+    fs::write(&item, vec![7u8; 1001]).unwrap();
+    fs::File::open(&item).unwrap().set_modified(before).unwrap();
+    go(&pauses, "prune.locked-root-recheck");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(
+        item.is_file(),
+        "a file that changed was trimmed: {}",
+        prune_out(&lab)
+    );
+}
+
+/// Two sweep candidates; the second is swapped for another dir at the pause.
+fn two_candidates(lab: &Lab, t: &Path) -> (PathBuf, PathBuf) {
+    fill(t);
+    fs::remove_dir_all(t.join("debug/incremental/w-1abc")).unwrap();
+    let (a, b) = (
+        t.join("debug/incremental/w-a"),
+        t.join("debug/incremental/w-b"),
+    );
+    for dir in [&a, &b] {
+        fs::create_dir_all(dir.join("s")).unwrap();
+        fs::write(dir.join("s/f"), vec![1u8; 4096]).unwrap();
+    }
+    write_sweep_config(lab, 0);
+    (a, b)
+}
+
+fn sweep_with_pause(lab: &Lab, point: &str, swap: &dyn Fn()) -> String {
+    let pauses = lab.sb.root.join(format!("pauses-{point}"));
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("{point}:{}", pauses.display());
+    let out = lab.sb.root.join(format!("{point}-out.json"));
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["prune", "--incremental", "--apply", "--json"])
+        .env("FERRIC_TEST_PAUSE", &spec)
+        .env(
+            "FERRIC_TEST_FAULT",
+            if cfg!(target_os = "macos") {
+                "procscan-skip-uninspectable".to_owned()
+            } else {
+                "procscan-skip-uninspectable,prune-any-os".to_owned()
+            },
+        )
+        .stdout(fs::File::create(&out).unwrap());
+    let mut pruner = Supervised::spawn(cmd);
+    assert!(reached(&pauses, point), "the apply never got to {point}");
+    swap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    fs::read_to_string(out).unwrap_or_default()
+}
+
+fn assert_whole_sweep_left(lab: &Lab, t: &Path, a: &Path, report: &str) {
+    // The untouched candidate stays too: nothing was renamed or recorded.
+    assert!(a.join("s/f").is_file(), "w-a was trimmed: {report}");
+    let asides = fs::read_dir(t.join("debug/incremental"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
+        .count();
+    assert_eq!(asides, 0, "an aside was made: {report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn a_candidate_swapped_before_the_identity_check_leaves_the_whole_sweep() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (a, b) = two_candidates(&lab, &t);
+    let report = sweep_with_pause(&lab, "prune.deep-check", &|| {
+        // After the cheap checks under the locks, before T2's identity check.
+        fs::rename(&b, b.with_file_name("w-b-aside")).unwrap();
+        fs::create_dir_all(b.join("s")).unwrap();
+        fs::write(b.join("s/f"), b"new").unwrap();
+    });
+    assert_whole_sweep_left(&lab, &t, &a, &report);
+    assert!(report.contains("left alone"), "{report}");
+}
+
+#[test]
+fn the_work_limit_under_the_locks_is_for_the_whole_target_not_per_item() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    fs::remove_dir_all(t.join("debug/incremental/w-1abc")).unwrap();
+    let (a, b) = (
+        t.join("debug/incremental/w-a"),
+        t.join("debug/incremental/w-b"),
+    );
+    // Each candidate: 1 dir + 6 files = 7 entries to read, once.
+    for dir in [&a, &b] {
+        fs::create_dir_all(dir.join("s")).unwrap();
+        for n in 0..6 {
+            fs::write(dir.join(format!("s/f{n}")), b"x").unwrap();
+        }
+    }
+    write_sweep_config(&lab, 0);
+    let run = |limit: &str| {
+        let out = lab.sb.root.join(format!("limit-{limit}.json"));
+        let mut cmd = lab.sb.command(common::FERRIC);
+        cmd.args(["prune", "--incremental", "--apply", "--json"])
+            .env("FERRIC_TEST_WORK_LIMIT", limit)
+            .env(
+                "FERRIC_TEST_FAULT",
+                if cfg!(target_os = "macos") {
+                    "procscan-skip-uninspectable".to_owned()
+                } else {
+                    "procscan-skip-uninspectable,prune-any-os".to_owned()
+                },
+            )
+            .stdout(fs::File::create(&out).unwrap());
+        let mut run = Supervised::spawn(cmd);
+        assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+        fs::read_to_string(out).unwrap_or_default()
+    };
+    // 10 entries: each candidate alone is under it, both together are over.
+    let report = run("10");
+    assert!(
+        a.join("s/f0").is_file() && b.join("s/f0").is_file(),
+        "{report}"
+    );
+    assert!(report.contains("skipped"), "{report}");
+    // A limit that covers both: the sweep runs.
+    let report = run("1000");
+    assert!(
+        !a.join("s/f0").exists() && !b.join("s/f0").exists(),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_candidate_swapped_before_the_locks_leaves_the_whole_sweep() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (a, b) = two_candidates(&lab, &t);
+    // Between the plan and the apply's first (pre-lock) selection check.
+    let report = sweep_with_pause(&lab, "prune.planned", &|| {
+        fs::rename(&b, b.with_file_name("w-b-aside")).unwrap();
+        fs::create_dir_all(b.join("s")).unwrap();
+        fs::write(b.join("s/f"), b"new").unwrap();
+    });
+    assert_whole_sweep_left(&lab, &t, &a, &report);
+}
+
+/// A sweep target with `n` candidates in each of the given profile dirs.
+fn pass_target(t: &Path, profiles: &[&str], n: usize) -> Vec<PathBuf> {
+    fill(t);
+    fs::remove_dir_all(t.join("debug/incremental/w-1abc")).unwrap();
+    let mut all = Vec::new();
+    for profile in profiles {
+        let base = t.join(profile);
+        fs::create_dir_all(base.join(".fingerprint")).unwrap();
+        fs::create_dir_all(base.join("build")).unwrap();
+        for i in 0..n {
+            let dir = base.join(format!("incremental/w-{i}abc"));
+            fs::create_dir_all(dir.join("s")).unwrap();
+            fs::write(dir.join("s/f"), vec![1u8; 4096]).unwrap();
+            all.push(dir);
+        }
+    }
+    all
+}
+
+fn sweep_cli(lab: &Lab, envs: &[(&str, &str)]) -> String {
+    sweep_cli_within(lab, envs, common::DEADLINE)
+}
+
+/// [`sweep_cli`], stopped by the supervisor only after `deadline`.
+fn sweep_cli_within(lab: &Lab, envs: &[(&str, &str)], deadline: Duration) -> String {
+    write_sweep_config(lab, 0);
+    let out = lab.sb.root.join("pass-out.json");
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["prune", "--incremental", "--apply", "--json"]);
+    let mut faults = "procscan-skip-uninspectable".to_owned();
+    for (k, v) in envs {
+        if *k == "FERRIC_TEST_FAULT" {
+            faults.push(',');
+            faults.push_str(v);
+        } else {
+            cmd.env(k, v);
+        }
+    }
+    if cfg!(not(target_os = "macos")) {
+        faults.push_str(",prune-any-os");
+    }
+    cmd.env("FERRIC_TEST_FAULT", faults)
+        .stdout(fs::File::create(&out).unwrap());
+    let mut run = Supervised::spawn(cmd).with_deadline(deadline);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    fs::read_to_string(out).unwrap_or_default()
+}
+
+#[test]
+fn the_pass_selects_what_the_planner_selected_over_several_parents() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug", "release"], 3);
+    let report = sweep_cli(&lab, &[]);
+    for dir in &all {
+        assert!(!dir.exists(), "{} was not swept: {report}", dir.display());
+    }
+    assert!(t.join("debug/deps/libw-1abc.rlib").is_file());
+}
+
+#[test]
+fn the_pass_keeps_one_descriptor_per_parent_not_one_per_candidate() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let _ = pass_target(&t, &["debug", "release"], 4);
+    let _ = sweep_cli(&lab, &[("FERRIC_TEST_FAULT", "report-open-parents")]);
+    let text = fs::read_to_string(lab.sb.home().events_path()).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("\"kind\":\"prune.pass\""))
+        .unwrap_or_else(|| panic!("no pass event: {text}"));
+    let event: serde_json::Value = serde_json::from_str(line).unwrap();
+    // 8 candidates, 2 parent dirs: 2 descriptors kept open.
+    assert_eq!(event["open_parents"], 2, "{line}");
+}
+
+#[test]
+fn a_target_with_more_parent_dirs_than_the_cap_waits_for_the_next_pass() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug", "release"], 2);
+    // A cap of 1 parent: two dirs hold candidates.
+    let report = sweep_cli(&lab, &[("FERRIC_TEST_PARENT_CAP", "1")]);
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    assert!(report.contains("one descriptor each"), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn an_ancestor_that_changes_between_two_items_is_listed_again() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    let pauses = lab.sb.root.join("pauses-item");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.pass-item:{}", pauses.display());
+    write_sweep_config(&lab, 0);
+    let out = lab.sb.root.join("item-out.json");
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["prune", "--incremental", "--apply", "--json"])
+        .env("FERRIC_TEST_PAUSE", &spec)
+        .env(
+            "FERRIC_TEST_FAULT",
+            if cfg!(target_os = "macos") {
+                "procscan-skip-uninspectable".to_owned()
+            } else {
+                "procscan-skip-uninspectable,prune-any-os".to_owned()
+            },
+        )
+        .stdout(fs::File::create(&out).unwrap());
+    let mut pruner = Supervised::spawn(cmd);
+    assert!(
+        reached(&pauses, "prune.pass-item"),
+        "the pass never got that far"
+    );
+    // After the first item was verified (its ancestors listed clean): a marker
+    // appears in an ancestor. The dir keeps its identity; its time changes.
+    fs::write(t.join("debug").join(ferric::target::MARKER), b"{}").unwrap();
+    go(&pauses, "prune.pass-item");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = fs::read_to_string(out).unwrap_or_default();
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    assert!(report.contains("marker"), "{report}");
+}
+
+/// The sweep was left whole: every candidate stays, no aside, no record.
+fn assert_sweep_left_whole(lab: &Lab, t: &Path, all: &[PathBuf], report: &str) {
+    for dir in all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    let asides = fs::read_dir(t.join("debug/incremental"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
+        .count();
+    assert_eq!(asides, 0, "an aside was made: {report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn a_target_root_replaced_after_the_seal_check_leaves_the_whole_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let aside = t.with_file_name("target-root-aside-seal");
+    // After the plan's sealed root identity was checked (and the lock-tree and
+    // process scans ran), before the pass opens the root: the root is
+    // replaced and the candidates' parent is moved into the new root (it keeps
+    // its identity). The pass must not bind to the replacement.
+    let report = sweep_with_pause(&lab, "prune.deep-check", &|| {
+        fs::rename(&t, &aside).unwrap();
+        fs::create_dir_all(t.join("debug")).unwrap();
+        fs::rename(aside.join("debug/incremental"), t.join("debug/incremental")).unwrap();
+    });
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("sealed"), "{report}");
+}
+
+#[test]
+fn an_entry_swapped_at_its_name_right_before_the_rename_is_never_moved() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    // After the record, before the renames: the first candidate's name now
+    // holds another dir (the planned one is put aside by the test).
+    let first = all[0].clone();
+    let report = sweep_with_pause(&lab, "prune.trim-renaming", &|| {
+        fs::rename(&first, first.with_file_name("w-0abc-planned")).unwrap();
+        fs::create_dir_all(first.join("s")).unwrap();
+        fs::write(first.join("s/f"), b"foreign").unwrap();
+    });
+    // The foreign dir stays at its name, and nothing was put aside for it.
+    assert_eq!(
+        fs::read(first.join("s/f")).unwrap(),
+        b"foreign",
+        "the foreign entry was moved: {report}"
+    );
+    let asides: Vec<_> = fs::read_dir(t.join("debug/incremental"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
+        .map(|e| e.file_name())
+        .collect();
+    assert!(
+        !asides
+            .iter()
+            .any(|n| n.to_string_lossy().contains("w-0abc.")
+                || n.to_string_lossy().starts_with(".w-0abc.ferric-trim")),
+        "an aside was made for the swapped name: {asides:?} {report}"
+    );
+    // The failure is reported with the item and the identity mismatch, and the
+    // record still lists the item, so a later pass or a person finds it.
+    // On the apply outcome of the target (not on the plan part of the report).
+    let json: serde_json::Value = serde_json::from_str(&report).expect("the JSON report");
+    let outcome = json["results"][0]["outcome"].to_string();
+    assert!(
+        outcome.contains("isn't the planned entry at the rename"),
+        "{outcome}"
+    );
+    assert!(outcome.contains("w-0abc"), "{outcome}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    match entry.pending {
+        Some(ferric::target::Pending::Sweeping { items, .. }) => {
+            assert!(
+                items.iter().any(|(from, _)| from == &first),
+                "the record lost the swapped item: {items:?}"
+            );
+        }
+        other => panic!("no sweeping record kept: {other:?}"),
+    }
+}
+
+#[test]
+fn a_target_swapped_right_before_the_whole_target_rename_is_never_moved() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-delete-recorded");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.delete-recorded:{}", pauses.display());
+    let trace = lab.sb.root.join("trace-delete-recorded");
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+        ],
+    );
+    assert!(reached(&pauses, "prune.delete-recorded"));
+    // After the delete record, before the rename: T is another dir.
+    let planned = t.with_file_name("target-planned");
+    fs::rename(&t, &planned).unwrap();
+    fs::create_dir_all(t.join("debug")).unwrap();
+    fs::write(t.join("debug/foreign"), b"foreign").unwrap();
+    go(&pauses, "prune.delete-recorded");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(
+        fs::read(t.join("debug/foreign")).unwrap(),
+        b"foreign",
+        "the foreign target was moved: {report}"
+    );
+    // The rename never ran (a rename and a rename back would leave the same
+    // final state): the trace has no aside-renamed marker.
+    // The trace must exist and hold a marker that has to be there (the record
+    // write), so a missing trace cannot pass for "no rename".
+    let steps = fs::read_to_string(&trace).expect("the trace file");
+    assert!(steps.contains("registry.file-synced"), "{steps}");
+    assert!(!steps.contains("prune.aside-renamed"), "{steps}");
+    // A good undo is a clean skip, with the identity-mismatch reason: on the
+    // outcome of THIS target in the apply report (not anywhere in the report).
+    let json: serde_json::Value = serde_json::from_str(&report).expect("the JSON report");
+    let here = t.display().to_string();
+    let result = json["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .find(|r| r["target"].as_str() == Some(here.as_str()))
+        .unwrap_or_else(|| panic!("no result for {here}: {report}"));
+    assert_eq!(result["outcome"]["result"], "skipped", "{result}");
+    assert!(
+        result["outcome"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("isn't the planned directory at the rename")),
+        "{result}"
+    );
+    let asides = fs::read_dir(&lab.worktrees[0])
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-removing"))
+        .count();
+    assert_eq!(asides, 0, "an aside was made: {report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "active", "{report}");
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn an_undo_that_fails_before_the_replacement_is_reported_as_failed_and_keeps_the_record() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-delete-undo");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.delete-recorded:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            (
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,delete-undo-write-error",
+            ),
+        ],
+    );
+    assert!(reached(&pauses, "prune.delete-recorded"));
+    // After the delete record, before the rename: T is another dir, and the
+    // write that would undo the record fails.
+    let planned = t.with_file_name("target-planned-undo");
+    fs::rename(&t, &planned).unwrap();
+    fs::create_dir_all(t.join("debug")).unwrap();
+    fs::write(t.join("debug/foreign"), b"foreign").unwrap();
+    go(&pauses, "prune.delete-recorded");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    // The outcome is a failure with the cause, never a clean "skipped": the
+    // deleting record is still on disk, and a person is told.
+    assert!(report.contains("\"failed\""), "{report}");
+    assert!(report.contains("not durable"), "{report}");
+    assert!(report.contains("injected write error"), "{report}");
+    assert!(!report.contains("\"skipped\""), "{report}");
+    assert_eq!(fs::read(t.join("debug/foreign")).unwrap(), b"foreign");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "deleting", "{report}");
+    assert!(entry.pending.is_some(), "{report}");
+}
+
+#[test]
+fn an_undo_that_is_replaced_but_not_durable_is_reported_as_not_durable() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-delete-undo-sync");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.delete-recorded:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            (
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,delete-undo-sync-error",
+            ),
+        ],
+    );
+    assert!(reached(&pauses, "prune.delete-recorded"));
+    // After the delete record, before the rename: T is another dir. The undo
+    // replaces the registry record, and the directory sync after the
+    // replacement fails.
+    let planned = t.with_file_name("target-planned-undo-sync");
+    fs::rename(&t, &planned).unwrap();
+    fs::create_dir_all(t.join("debug")).unwrap();
+    fs::write(t.join("debug/foreign"), b"foreign").unwrap();
+    go(&pauses, "prune.delete-recorded");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    // A failure whose text says that the undo is not durable and that the
+    // record on disk may be either one; the target was not moved.
+    assert!(report.contains("\"failed\""), "{report}");
+    assert!(report.contains("not durable"), "{report}");
+    assert!(report.contains("injected directory sync error"), "{report}");
+    assert!(!report.contains("\"skipped\""), "{report}");
+    assert_eq!(fs::read(t.join("debug/foreign")).unwrap(), b"foreign");
+    // The replacement did reach the registry: the visible record is active.
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "active", "{report}");
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn a_marker_added_to_an_ancestor_after_its_listing_stops_the_sweep_at_the_end() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    // After the last candidate walk, before the end of the pass: a ferric
+    // target marker appears in an ancestor that was listed clean before.
+    let report = sweep_with_pause(&lab, "prune.pass-done", &|| {
+        fs::write(t.join("debug").join(ferric::target::MARKER), b"{}").unwrap();
+    });
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("marker"), "{report}");
+}
+
+#[test]
+fn a_marker_added_inside_a_candidate_after_its_walk_stops_the_sweep_at_the_end() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    // After the last candidate walk: a marker appears inside the FIRST
+    // candidate (its own walk was done earlier).
+    let first = all[0].clone();
+    let report = sweep_with_pause(&lab, "prune.pass-done", &|| {
+        fs::write(first.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+    });
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("marker"), "{report}");
+}
+
+#[test]
+fn a_marker_added_inside_an_aged_item_after_its_walk_stops_an_ordinary_trim() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let old = t.join("debug/incremental/w-old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("x"), "x").unwrap();
+    age(&old, 30);
+    // A SECOND aged item, with no marker: an item-local veto would still trim
+    // it. The late marker in the first item leaves the WHOLE target.
+    let other = t.join("debug/incremental/w-other");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("y"), "y").unwrap();
+    age(&other, 30);
+    let pauses = lab.sb.root.join("pauses-ordinary-done");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.pass-done:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, "prune.pass-done"));
+    // After the item's walk: a marker appears inside it.
+    fs::write(old.join(ferric::target::MARKER), b"{}").unwrap();
+    go(&pauses, "prune.pass-done");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(old.join("x").is_file(), "the item was trimmed: {report}");
+    assert!(
+        other.join("y").is_file(),
+        "the other item was trimmed (an item-local veto): {report}"
+    );
+    let asides = fs::read_dir(t.join("debug/incremental"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
+        .count();
+    assert_eq!(asides, 0, "an aside was made: {report}");
+    assert!(report.contains("marker"), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn a_failed_final_lookup_of_a_candidate_leaves_the_whole_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    // The first lookup of a candidate at the end of the pass fails (and a
+    // second lookup would find the planned dir): the failure must not be
+    // lost. The whole target is left.
+    let report = sweep_cli(&lab, &[("FERRIC_TEST_FAULT", "finish-lookup-error")]);
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+}
+
+#[test]
+fn an_ancestor_marker_added_during_the_candidate_reads_stops_the_sweep() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    // After the candidate re-reads, before the ancestors are read again: a
+    // marker appears in an ancestor.
+    let report = sweep_with_pause(&lab, "prune.finish-candidates", &|| {
+        fs::write(t.join("debug").join(ferric::target::MARKER), b"{}").unwrap();
+    });
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("marker"), "{report}");
+}
+
+#[test]
+fn a_target_root_replaced_during_the_pass_leaves_the_whole_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let aside = t.with_file_name("target-root-aside");
+    // After the candidate reads: the target root is replaced, the kept parent
+    // is moved into the new root (same file system: it keeps its identity),
+    // the old tree keeps a clean look-alike chain, and a marker is in the
+    // live ancestor. The ancestor read must not read the old tree.
+    let report = sweep_with_pause(&lab, "prune.finish-candidates", &|| {
+        fs::rename(&t, &aside).unwrap();
+        fs::create_dir_all(t.join("debug")).unwrap();
+        fs::rename(aside.join("debug/incremental"), t.join("debug/incremental")).unwrap();
+        fs::create_dir_all(aside.join("debug/incremental")).unwrap();
+        fs::write(t.join("debug").join(ferric::target::MARKER), b"{}").unwrap();
+    });
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    let asides = fs::read_dir(t.join("debug/incremental"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
+        .count();
+    assert_eq!(asides, 0, "an aside was made: {report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn a_parent_swapped_during_the_final_marker_reads_is_found_before_the_record() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    // The pass is inside `finish`, after the final marker reads: the parent
+    // dir is replaced by another one at the same path. The identity check of
+    // the kept parents is the LAST step, so the whole target is left.
+    let incremental = t.join("debug/incremental");
+    let report = sweep_with_pause(&lab, "prune.finish-reads", &|| {
+        fs::rename(&incremental, t.join("debug/incremental-aside")).unwrap();
+        fs::create_dir_all(&incremental).unwrap();
+    });
+    let aside = t.join("debug/incremental-aside");
+    for dir in &all {
+        let name = dir.file_name().unwrap();
+        assert!(aside.join(name).join("s/f").is_file(), "{name:?}: {report}");
+    }
+    let asides = fs::read_dir(&aside)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
+        .count();
+    assert_eq!(asides, 0, "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn an_aged_regular_file_is_still_trimmed_after_the_final_marker_read() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // An aged `.dsym.tar` file (not a dir: it has no marker walk) and an aged
+    // incremental entry: the ordinary trim takes both.
+    let tar = t.join("debug/deps/old.dsym.tar");
+    fs::write(&tar, vec![1u8; 4096]).unwrap();
+    age(&tar, 40);
+    let old = t.join("debug/incremental/w-old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("x"), "x").unwrap();
+    age(&old, 30);
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(!tar.exists(), "the aged file was not trimmed: {report}");
+    assert!(!old.exists(), "the aged entry was not trimmed: {report}");
+}
+
+#[test]
+fn a_parent_swapped_after_the_last_verdict_is_found_before_the_record() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    let pauses = lab.sb.root.join("pauses-done");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.pass-done:{}", pauses.display());
+    write_sweep_config(&lab, 0);
+    let out = lab.sb.root.join("done-out.json");
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["prune", "--incremental", "--apply", "--json"])
+        .env("FERRIC_TEST_PAUSE", &spec)
+        .env(
+            "FERRIC_TEST_FAULT",
+            if cfg!(target_os = "macos") {
+                "procscan-skip-uninspectable".to_owned()
+            } else {
+                "procscan-skip-uninspectable,prune-any-os".to_owned()
+            },
+        )
+        .stdout(fs::File::create(&out).unwrap());
+    let mut pruner = Supervised::spawn(cmd);
+    assert!(
+        reached(&pauses, "prune.pass-done"),
+        "the pass never got that far"
+    );
+    // The parent dir is replaced by another one at the same path.
+    let incremental = t.join("debug/incremental");
+    fs::rename(&incremental, t.join("debug/incremental-aside")).unwrap();
+    fs::create_dir_all(&incremental).unwrap();
+    go(&pauses, "prune.pass-done");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = fs::read_to_string(out).unwrap_or_default();
+    let aside = t.join("debug/incremental-aside");
+    for dir in &all {
+        let name = dir.file_name().unwrap();
+        assert!(aside.join(name).join("s/f").is_file(), "{name:?}: {report}");
+    }
+    let asides = fs::read_dir(&aside)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
+        .count();
+    assert_eq!(asides, 0, "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+    assert!(
+        report.contains("is not the dir that was checked"),
+        "{report}"
+    );
+}
+
+#[test]
+fn an_aside_name_the_file_system_cannot_take_is_refused_before_the_record() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 1);
+    let long = t.join(format!("debug/incremental/{}-abc123", "c".repeat(236)));
+    fs::create_dir_all(long.join("s")).unwrap();
+    fs::write(long.join("s/f"), vec![1u8; 4096]).unwrap();
+    let report = sweep_cli(&lab, &[]);
+    assert!(long.join("s/f").is_file(), "{report}");
+    assert!(
+        all[0].join("s/f").is_file(),
+        "the whole sweep stays: {report}"
+    );
+    assert!(report.contains("aside name"), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn the_cargo_lock_scan_fails_closed_on_a_dir_it_cannot_list() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    // Searchable but not listable (mode 311): a lock path under it still
+    // resolves (nothing found), so only the listing's own error stops the
+    // scan. A scan that took that error for an empty dir would say "no lock".
+    let closed = t.join("closed-dir");
+    fs::create_dir_all(closed.join("sub")).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o311)).unwrap();
+    let direct = prune::walk_cargo_lock_held(&t, 0);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(direct.is_err(), "{direct:?}");
+    // Closed after the plan (at `prune.planned`, so the plan stays managed):
+    // the scan at apply can't list it, and the sweep leaves the whole target.
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_pause(&lab, "prune.planned", &|| {
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o311)).unwrap();
+    });
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    assert!(report.contains(".cargo-lock can't be checked"), "{report}");
+    // The scan counts against the budget too.
+    let steady = lab.sb.root.join("scan-budget");
+    fs::create_dir_all(steady.join("a/b")).unwrap();
+    for n in 0..10 {
+        fs::write(steady.join(format!("f{n}")), b"x").unwrap();
+    }
+    assert!(prune::walk_cargo_lock_held(&steady, 0).is_ok());
+    assert!(prune::walk_cargo_lock_held(&steady, 5).is_err());
+}
+
+#[test]
+fn the_budget_stays_exhausted_and_charges_the_name_checks() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("sticky");
+    let big = base.join("big");
+    let empty = base.join("empty");
+    fs::create_dir_all(&big).unwrap();
+    fs::create_dir_all(&empty).unwrap();
+    for n in 0..6 {
+        fs::write(big.join(format!("f{n}")), b"x").unwrap();
+    }
+    // A listing over the limit fails, and so does every later one (an empty
+    // dir too).
+    assert_eq!(prune::walk_work_sticky(&big, &empty, 3), (true, true));
+    assert_eq!(prune::walk_work_sticky(&big, &empty, 100), (false, false));
+    // The name checks of the allowlist are charged: a path whose dirs hold
+    // more entries than the limit is not allowed.
+    let t = lab.sb.root.join("names-target");
+    let profile = t.join("debug");
+    for sub in [".fingerprint", "build", "incremental/w-1abc"] {
+        fs::create_dir_all(profile.join(sub)).unwrap();
+    }
+    let cand = profile.join("incremental/w-1abc");
+    assert!(prune::walk_sweep_allowed_charged(&t, &cand, 0));
+    assert!(!prune::walk_sweep_allowed_charged(&t, &cand, 2));
+}
+
+#[test]
+fn an_ordinary_trim_past_the_parent_cap_leaves_the_whole_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // Two aged items in two parent dirs (an incremental entry and a dSYM
+    // whose binary is gone), and a cap of one parent: the whole target waits.
+    let old = t.join("debug/incremental/w-old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("x"), "x").unwrap();
+    age(&old, 30);
+    let dsym = t.join("debug/deps/gone.dSYM");
+    fs::create_dir_all(&dsym).unwrap();
+    fs::write(dsym.join("x"), "x").unwrap();
+    age(&dsym, 30);
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[("FERRIC_TEST_PARENT_CAP", "1")],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(old.join("x").is_file(), "an item was trimmed: {report}");
+    assert!(dsym.join("x").is_file(), "an item was trimmed: {report}");
+    assert!(report.contains("one descriptor each"), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn many_candidates_in_one_dir_fit_the_budget_when_each_dir_is_listed_once() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // 700 candidates in one incremental dir. A name check that lists that dir
+    // again for each candidate reads about 700 x 700 entries; one listing
+    // per dir reads the dir once.
+    let all = pass_target(&t, &["debug"], 700);
+    // The supervisor's fixed wall-clock deadline (45 s) is too short for 700
+    // candidates when the machine is heavily loaded (two timeouts on record:
+    // the work itself is bounded by the work limit, not by the clock): this
+    // one test gets a longer deadline. Its budget and its counts are as they
+    // were.
+    let report = sweep_cli_within(
+        &lab,
+        &[("FERRIC_TEST_WORK_LIMIT", "10000")],
+        Duration::from_secs(180),
+    );
+    for dir in &all {
+        assert!(!dir.exists(), "{} was not swept: {report}", dir.display());
+    }
+}
+
+/// A whole-target delete (`surplus`) with a work limit: the trace of its steps.
+fn delete_with_limit(lab: &Lab, limit: u64) -> (String, String) {
+    let trace = lab.sb.root.join(format!("trace-{limit}"));
+    let _ = fs::remove_file(&trace);
+    let mut pruner = prune_cli(
+        lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_WORK_LIMIT", &limit.to_string()),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    (
+        prune_out(lab),
+        fs::read_to_string(&trace).unwrap_or_default(),
+    )
+}
+
+#[test]
+fn a_whole_target_delete_leaves_a_target_whose_lock_scan_is_over_the_limit() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let old = ferric::target::ids(&t).unwrap();
+    let id = lab.id(&t);
+    let generation = ferric::target::entry(&lab.sb.home(), &id)
+        .unwrap()
+        .generation;
+    // More entries under T than the limit: the scan stops at the limit and
+    // the target is left before it is renamed aside.
+    for n in 0..20 {
+        fs::write(t.join(format!("debug/f{n}")), b"x").unwrap();
+    }
+    let (report, trace) = delete_with_limit(&lab, 5);
+    assert_eq!(ferric::target::ids(&t), Some(old), "T was moved: {report}");
+    assert!(report.contains("can't be checked"), "{report}");
+    // A skip BEFORE the rename: no aside was made (a rename and a rename
+    // back would leave the same final state), no record, no new generation.
+    assert!(!trace.contains("prune.aside-renamed"), "{trace}");
+    assert!(report.contains("\"skipped\""), "{report}");
+    assert!(!report.contains("renamed_back"), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &id).unwrap();
+    assert_eq!(entry.state, "active", "{report}");
+    assert_eq!(entry.generation, generation, "{report}");
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn a_whole_target_delete_needs_room_for_both_lock_scans() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let old = ferric::target::ids(&t).unwrap();
+    // The entries that one scan reads.
+    let one = (1..1000u64)
+        .find(|limit| prune::walk_cargo_lock_held(&t, *limit).is_ok())
+        .expect("a limit that one scan fits in");
+    // A limit for one scan, not for two (the scan before the rename and the
+    // scan after it share one budget): the target is left before the rename.
+    let (report, trace) = delete_with_limit(&lab, one);
+    assert_eq!(ferric::target::ids(&t), Some(old), "T was moved: {report}");
+    assert!(!trace.contains("prune.aside-renamed"), "{trace}");
+    assert!(report.contains("both scans"), "{report}");
+    // A limit for two: the delete goes on.
+    let (report, _) = delete_with_limit(&lab, one * 2);
+    assert!(!t.exists(), "not deleted with room for both: {report}");
+}
+
+#[test]
+fn a_listing_error_after_a_good_open_stops_the_lock_scan() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    // The dir opens, and its read fails: never "no lock here".
+    let report = sweep_cli(&lab, &[("FERRIC_TEST_FAULT", "lock-scan-list-error")]);
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    assert!(report.contains(".cargo-lock can't be checked"), "{report}");
+    assert!(report.contains("injected listing error"), "{report}");
+}
+
+#[test]
+fn a_read_error_in_a_dir_stops_the_lock_scan() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    // The dir opens, and its read fails after an entry (the branch of a real
+    // `readdir` error, not an error from the scan's own callback): the scan
+    // must not take it for the end of the dir.
+    let report = sweep_cli(&lab, &[("FERRIC_TEST_FAULT", "lock-scan-readdir-error")]);
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    assert!(report.contains(".cargo-lock can't be checked"), "{report}");
+}
+
+#[test]
+fn the_second_lock_scan_of_a_delete_is_charged_to_the_same_budget() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let old = ferric::target::ids(&t).unwrap();
+    let one = (1..1000u64)
+        .find(|limit| prune::walk_cargo_lock_held(&t, *limit).is_ok())
+        .expect("a limit that one scan fits in");
+    // Exactly two scans fit: the pre-check passes. Then ONE more entry
+    // appears in the renamed copy: the scan after the rename needs one more
+    // than the shared budget has left, so the copy goes back. (A scan with a
+    // fresh budget would read it all and the delete would go on.)
+    let pauses = lab.sb.root.join("pauses-two-scans");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.renamed:{}", pauses.display());
+    let limit = (one * 2).to_string();
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_WORK_LIMIT", &limit),
+        ],
+    );
+    assert!(reached(&pauses, "prune.renamed"));
+    let aside = fs::read_dir(&lab.worktrees[0])
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".target.ferric-removing-"))
+        })
+        .expect("the renamed copy");
+    fs::write(aside.join("one-more"), b"x").unwrap();
+    go(&pauses, "prune.renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(
+        ferric::target::ids(&t),
+        Some(old),
+        "T was deleted: {report}"
+    );
+    assert!(t.join("one-more").is_file(), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "active", "{report}");
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn the_allowlist_cache_keeps_only_the_names_the_checks_look_for() {
+    let lab = lab(1);
+    let t = lab.sb.root.join("cache-target");
+    let profile = t.join("debug");
+    for sub in [".fingerprint", "build", "incremental/w-1abc"] {
+        fs::create_dir_all(profile.join(sub)).unwrap();
+    }
+    // A wide incremental dir and a wide profile: 300 unrelated names each.
+    for n in 0..300 {
+        fs::write(profile.join(format!("incremental/other-{n}")), b"x").unwrap();
+        fs::write(profile.join(format!("noise-{n}")), b"x").unwrap();
+    }
+    let cand = profile.join("incremental/w-1abc");
+    let (allowed, kept) = prune::walk_sweep_allowed_kept(&t, std::slice::from_ref(&cand), 0);
+    assert!(allowed);
+    // debug, incremental, w-1abc, .fingerprint, build: at most those.
+    assert!(kept <= 8, "the cache kept {kept} names");
+    // The listings were still charged once each (about 600 entries).
+    assert!(!prune::walk_sweep_allowed_charged(&t, &cand, 100));
+}
+
+#[test]
+fn a_name_that_only_another_dir_looks_for_is_not_kept() {
+    let lab = lab(1);
+    let t = lab.sb.root.join("cache-two-profiles");
+    let mut cands = Vec::new();
+    for (profile, entry) in [("debug", "w-1abc"), ("release", "w-2abc")] {
+        for sub in [".fingerprint", "build"] {
+            fs::create_dir_all(t.join(profile).join(sub)).unwrap();
+        }
+        let dir = t.join(profile).join("incremental").join(entry);
+        fs::create_dir_all(&dir).unwrap();
+        cands.push(dir);
+    }
+    // Names that a check looks for, but only in OTHER dirs, sit in
+    // debug/incremental and in debug.
+    for name in [
+        "w-2abc",
+        "release",
+        "debug",
+        "build",
+        ".fingerprint",
+        "incremental",
+    ] {
+        fs::write(t.join("debug/incremental").join(name), b"x").unwrap();
+    }
+    for name in ["w-1abc", "release", "w-2abc"] {
+        fs::write(t.join("debug").join(name), b"x").unwrap();
+    }
+    let (allowed, kept) = prune::walk_sweep_allowed_kept(&t, &cands, 0);
+    assert!(allowed);
+    // t: debug, release. Each profile: incremental, .fingerprint, build.
+    // Each incremental dir: its own candidate. 2 + 3 + 3 + 1 + 1.
+    assert_eq!(
+        kept, 10,
+        "the cache kept names that no check in that dir needs"
+    );
+}
+
+#[test]
+fn an_allowlist_check_that_cannot_finish_says_so_and_not_that_the_plan_is_wrong() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 3);
+    // A work limit below the entries that the name checks read: the plan is
+    // right, the check can't finish. The reason says so.
+    let report = sweep_cli(&lab, &[("FERRIC_TEST_WORK_LIMIT", "3")]);
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    assert!(report.contains("allowlist can't be checked"), "{report}");
+    assert!(!report.contains("not an incremental plan"), "{report}");
+}
+
+#[test]
+fn the_lock_scan_streams_a_wide_dir_within_the_limit() {
+    let lab = lab(1);
+    let wide = lab.sb.root.join("wide-scan");
+    fs::create_dir_all(wide.join("a")).unwrap();
+    for n in 0..300 {
+        fs::write(wide.join(format!("f{n}")), b"x").unwrap();
+    }
+    // 301 entries at the top level, 0 below: the limit counts every entry as
+    // it is read, and the scan stops at it (no whole-dir list first).
+    assert!(prune::walk_cargo_lock_held(&wide, 301).is_ok());
+    assert!(prune::walk_cargo_lock_held(&wide, 300).is_err());
+}
+
+#[test]
+fn a_strict_walk_fails_on_a_change_it_sees_and_an_estimate_does_not() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("strict-changes");
+    let make = |name: &str| {
+        let root = base.join(name);
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("a"), vec![1u8; 8 << 10]).unwrap();
+        fs::write(root.join("d/b"), vec![2u8; 8 << 10]).unwrap();
+        age(&root, 30);
+        root
+    };
+    // A file written after its read: size and time change.
+    for lenient in [false, true] {
+        let root = make(&format!("file-{lenient}"));
+        let mut done = false;
+        let got = prune::walk_with_hook(&root, lenient, &mut |stage| {
+            if stage == "file:a" && !done {
+                done = true;
+                fs::write(root.join("a"), vec![9u8; 16 << 10]).unwrap();
+            }
+        });
+        assert_eq!(got.is_none(), !lenient, "file, lenient {lenient}: {got:?}");
+    }
+    // An entry added to a dir after its entries were walked.
+    for lenient in [false, true] {
+        let root = make(&format!("added-{lenient}"));
+        let mut done = false;
+        let got = prune::walk_with_hook(&root, lenient, &mut |stage| {
+            if stage == "scanned" && !done {
+                done = true;
+                fs::write(root.join("late"), b"z").unwrap();
+            }
+        });
+        assert_eq!(got.is_none(), !lenient, "added, lenient {lenient}: {got:?}");
+    }
+}
+
+#[test]
+fn a_marker_lookup_expects_the_planned_candidate_and_sees_a_late_marker() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("marker-expect");
+    let make = |name: &str| {
+        let cand = base.join(name).join("cand");
+        fs::create_dir_all(cand.join("sub")).unwrap();
+        fs::write(cand.join("sub/f"), b"x").unwrap();
+        cand
+    };
+    let ids = |p: &Path| ferric::target::ids(p);
+    // Steady: no marker; the planned identity matches.
+    let steady = make("steady");
+    assert!(!prune::walk_holds_marker_with(
+        &steady,
+        ids(&steady),
+        &mut |_| {}
+    ));
+    // An expected candidate that is missing at the lookup, and moves back
+    // into the same parent after it, is not "none".
+    let back = make("back");
+    let planned = ids(&back);
+    let mut moved = false;
+    let held = prune::walk_holds_marker_with(&back, planned, &mut |stage| {
+        if stage == "before-lookup" && !moved {
+            moved = true;
+            fs::rename(&back, back.with_file_name("away")).unwrap();
+        } else if stage == "after-lookup" {
+            fs::rename(back.with_file_name("away"), &back).unwrap();
+        }
+    });
+    assert!(held, "a missing expected candidate passed");
+    // Another entry at the candidate's name than the planned one.
+    let other = make("other");
+    assert!(prune::walk_holds_marker_with(
+        &other,
+        Some((1, 1)),
+        &mut |_| {}
+    ));
+    // A marker added to a dir after the dir was listed (the dir's time
+    // changes): the root, and a child.
+    for (name, at) in [("late-root", 1), ("late-child", 2)] {
+        let cand = make(name);
+        let mut listings = 0;
+        let held = prune::walk_holds_marker_with(&cand, ids(&cand), &mut |stage| {
+            if stage == "listed" {
+                listings += 1;
+                if listings == at {
+                    let dir = if at == 1 {
+                        cand.clone()
+                    } else {
+                        cand.join("sub")
+                    };
+                    fs::write(dir.join(ferric::target::MARKER), b"{}").unwrap();
+                }
+            }
+        });
+        assert!(held, "{name}: a marker added after the listing passed");
+    }
+    // The marker's name, as the reader finds it on a case-insensitive volume.
+    let upper = make("upper");
+    fs::write(upper.join("sub/.FERRIC-TARGET.JSON"), b"{}").unwrap();
+    assert!(prune::walk_holds_marker(&upper));
+}
+
+#[test]
+fn a_marker_walk_fails_closed_on_an_unreadable_dir() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = lab(1);
+    let base = lab.sb.root.join("marker-walk");
+    let closed = base.join("a/closed");
+    fs::create_dir_all(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let held = prune::walk_holds_marker(&base.join("a"));
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(held, "an unreadable dir was taken for one without a marker");
+    assert!(!prune::walk_holds_marker(&base.join("a")));
+}
+
+#[test]
+fn a_file_the_sweep_cannot_measure_leaves_the_whole_target_alone() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // Deeper than the descriptor walks go (128 levels), below one candidate.
+    let mut deep = t.join("debug/incremental/w-1abc");
+    for level in 0..130 {
+        deep = deep.join(format!("d{level}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 0), &t);
+    assert!(plan.items.is_empty(), "{:?}", plan.items);
+    assert!(
+        matches!(&plan.action, Action::Nothing { reason } if reason.starts_with("left alone: ") && reason.contains("deeper than 128")),
+        "{:?}",
+        plan.action
+    );
+    let cand = t.join("debug/incremental/w-1abc");
+    assert!(
+        plan.refused.iter().any(|r| r.path.starts_with(&cand)
+            && r.path != cand
+            && r.reason.contains("deeper than 128")),
+        "{:?}",
+        plan.refused
+    );
+}
+
+#[test]
+fn the_pause_after_a_runs_last_batch_comes_before_the_next_run() {
+    let lab = lab(1);
+    let home = lab.sb.home();
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1_000,
+        pause: Duration::from_secs(120),
+        day_bytes: 1_000,
+    };
+    let clock = std::cell::Cell::new(1_000 * DAY_MS);
+    // A run that ends its last batch at the clock's time.
+    {
+        let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || clock.get(), |_| {});
+        pacer.step(5).unwrap();
+    }
+    // 30 s later, the next run waits the 90 s left before its first file.
+    clock.set(clock.get() + 30_000);
+    let mut pauses = Vec::new();
+    {
+        let mut pacer = ferric::pace::Pacer::with_clock(
+            &home,
+            limits,
+            || clock.get(),
+            |pause: Duration| pauses.push(pause),
+        );
+        assert_eq!(pacer.today(), Some(5));
+        pacer.step(5).unwrap();
+        // The day's cap: 5 + 5 counted, so 991 more bytes are refused.
+        let refused = pacer.step(991).unwrap_err();
+        assert!(ferric::pace::is_stop(&refused), "{refused}");
+    }
+    assert_eq!(pauses, [Duration::from_secs(90)]);
+    // A new UTC day starts at 0.
+    clock.set(clock.get() + DAY_MS);
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || clock.get(), |_| {});
+    assert_eq!(pacer.today(), Some(0));
+    assert!(!pacer.exhausted());
+}
+
+#[test]
+fn the_limits_hold_to_their_defaults_without_the_allowance() {
+    let lab = lab(1);
+    lab.build(0);
+    let base = format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_batch_gib = 50\n\
+         incremental_pause_secs = 10\nincremental_day_gib = 500\n",
+        lab.sb.root.join("wt").display()
+    );
+    let limits = |config: &str| {
+        lab.sb.config(config);
+        let out = lab
+            .sb
+            .command(common::FERRIC)
+            .args(["prune", "--incremental", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (
+            report["limits"].clone(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (held, warnings) = limits(&base);
+    assert_eq!(held["batch_bytes"], 20u64 << 30, "{held}");
+    assert_eq!(held["pause_secs"], 120, "{held}");
+    assert_eq!(held["day_bytes"], 100u64 << 30, "{held}");
+    assert_eq!(
+        warnings.matches("incremental_limits_allowance").count(),
+        3,
+        "{warnings}"
+    );
+    let (allowed, warnings) = limits(&format!("{base}incremental_limits_allowance = true\n"));
+    assert_eq!(allowed["batch_bytes"], 50u64 << 30, "{allowed}");
+    assert_eq!(allowed["pause_secs"], 10, "{allowed}");
+    assert_eq!(allowed["day_bytes"], 500u64 << 30, "{allowed}");
+    assert!(warnings.is_empty(), "{warnings}");
+}
+
+#[test]
+fn a_full_day_stops_the_cli_apply() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    write_sweep_config(&lab, 0);
+    let today = ferric::events::now_ms() / DAY_MS;
+    fs::write(
+        lab.sb.home().root().join("prune-sweep.day"),
+        format!(
+            "{{\"day\":{today},\"bytes\":{},\"last_batch_end_ms\":0}}",
+            100u64 << 30
+        ),
+    )
+    .unwrap();
+    let mut run = prune_cli(&lab, "idle", &["--incremental", "--apply"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let result = report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["target"] == t.to_str().unwrap())
+        .unwrap();
+    assert_eq!(result["outcome"]["result"], "skipped", "{result}");
+    assert!(
+        result["outcome"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("day's cap")),
+        "{result}"
+    );
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_manual_apply_stops_while_a_sweep_holds_the_lock() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    write_sweep_config(&lab, 0);
+    let held = ferric::sweep::lock(&lab.sb.home()).unwrap().unwrap();
+    let mut run = prune_cli(&lab, "idle", &["--incremental", "--apply"], &[]);
+    assert_ne!(run.wait(), Some(0));
+    assert!(
+        run.stderr().contains("another incremental sweep runs"),
+        "{}",
+        run.stderr()
+    );
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+    drop(held);
+}
+
+// Incremental sweep, review round 1: the fixes' tests.
+
+/// Writes the registry entry `id` through the `targets/` directory's
+/// descriptor (AGENTS.md: shared state goes through directory descriptors).
+fn write_entry(home: &ferric::home::Home, id: &str, bytes: &[u8]) {
+    ferric::fsat::Dir::open(&home.targets_dir())
+        .unwrap()
+        .write_atomic(std::ffi::OsStr::new(&format!("{id}.json")), bytes, false)
+        .unwrap();
+}
+
+/// Registers `W<i>/<rel>` as a custom target root of worktree `i` (as a
+/// build with `CARGO_TARGET_DIR` there would), with `fill`'s data, and
+/// returns it.
+fn register_custom(lab: &Lab, i: usize, root: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+    fs::create_dir_all(root.join("debug/deps")).unwrap();
+    let t = root.canonicalize().unwrap();
+    let id = ferric::target::target_id(&t);
+    let marker = ferric::target::Marker {
+        schema: 1,
+        target: t.clone(),
+        id: id.clone(),
+        created_ms: ferric::events::now_ms(),
+    };
+    fs::write(
+        t.join(ferric::target::MARKER),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+    let home = lab.sb.home();
+    let base = ferric::target::entry(&home, &lab.id(&lab.target(i))).unwrap();
+    let mut entry = serde_json::to_value(&base).unwrap();
+    let meta = fs::metadata(&t).unwrap();
+    entry["target"] = serde_json::json!(t);
+    entry["id"] = serde_json::json!(id);
+    entry["dev"] = serde_json::json!(meta.dev());
+    entry["ino"] = serde_json::json!(meta.ino());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    fill(&t);
+    t
+}
+
+#[test]
+fn an_incremental_pass_never_finishes_an_ordinary_prunes_leftover() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    // An ordinary trim's record of an aged entry, its aside still there.
+    let inc = t.join("debug/incremental");
+    let aside = inc.join(".w-old.ferric-trim-9-9");
+    fs::create_dir_all(&aside).unwrap();
+    fs::write(aside.join("keep"), b"keep").unwrap();
+    let ids = ferric::target::ids(&aside);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.pending = Some(ferric::target::Pending::Trimming {
+        items: vec![(inc.join("w-old"), aside.clone())],
+        ids: vec![ids],
+    });
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 30,
+        pause: Duration::from_secs(120),
+        day_bytes: 1 << 40,
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, ferric::events::now_ms, |_| {});
+    let done = prune::finish_leftovers_paced(
+        &home,
+        &sweep_cfg(&lab, 4, 20),
+        &Options::default(),
+        &idle,
+        &mut pacer,
+    );
+    assert!(
+        matches!(&done[..], [(_, Outcome::Skipped { reason })] if reason.contains("ordinary")),
+        "{done:?}"
+    );
+    assert!(
+        aside.join("keep").is_file(),
+        "the ordinary leftover was deleted"
+    );
+    // A paced record whose item isn't an incremental dir: left alone too.
+    entry.pending = Some(ferric::target::Pending::Sweeping {
+        items: vec![(t.join("debug/deps"), aside.clone())],
+        ids: vec![ids],
+    });
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let done = prune::finish_leftovers_paced(
+        &home,
+        &sweep_cfg(&lab, 4, 20),
+        &Options::default(),
+        &idle,
+        &mut pacer,
+    );
+    assert!(
+        matches!(&done[..], [(_, Outcome::Skipped { .. })]),
+        "{done:?}"
+    );
+    assert!(aside.join("keep").is_file());
+}
+
+#[test]
+fn a_plan_changed_after_the_planner_made_it_is_never_applied() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let home = lab.sb.home();
+    let loose = sweep_cfg(&lab, 0, 20);
+    let strict = sweep_cfg(&lab, 1000, 20);
+    let good = sweep_plan(&lab, &loose, &t);
+    assert_eq!(good.action, Action::Trim);
+    let mut vetoed = sweep_plan(&lab, &strict, &t);
+    assert!(matches!(vetoed.action, Action::Nothing { .. }));
+    // The items of the loose plan, put into the strict (vetoed) plan.
+    vetoed.items = good.items.clone();
+    vetoed.action = Action::Trim;
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 40,
+        pause: Duration::from_secs(120),
+        day_bytes: 1 << 40,
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || 1_000 * DAY_MS, |_| {});
+    let outcome = prune::apply_paced(&home, &strict, None, &vetoed, &idle, &mut pacer);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("changed after the planner")),
+        "{outcome:?}"
+    );
+    // Fewer items than the planner chose: refused too.
+    let mut fewer = good.clone();
+    fewer.items.clear();
+    let outcome = prune::apply_paced(&home, &loose, None, &fewer, &idle, &mut pacer);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("changed after the planner")),
+        "{outcome:?}"
+    );
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file(),
+        "a changed plan deleted data"
+    );
+    // Control: the planner's own plan runs.
+    let outcome = prune::apply_paced(&home, &loose, None, &good, &idle, &mut pacer);
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_changed_plan_is_skipped_first_at_every_entry_with_the_opt_in_off_and_on() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let home = lab.sb.home();
+    let on = sweep_cfg(&lab, 0, 20);
+    let mut off = on.clone();
+    off.prune.incremental_delete = false;
+    let mut changed = sweep_plan(&lab, &on, &t);
+    assert_eq!(changed.action, Action::Trim);
+    changed.items.clear();
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 40,
+        pause: Duration::from_secs(120),
+        day_bytes: 1 << 40,
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || 1_000 * DAY_MS, |_| {});
+    let skipped = |outcome: &Outcome| matches!(outcome, Outcome::Skipped { reason } if reason.contains("changed after the planner"));
+    for (name, cfg) in [("on", &on), ("off", &off)] {
+        let outcome = prune::apply(&home, cfg, None, &changed, &idle);
+        assert!(skipped(&outcome), "apply, opt-in {name}: {outcome:?}");
+        let outcome = prune::apply_paced(&home, cfg, None, &changed, &idle, &mut pacer);
+        assert!(skipped(&outcome), "apply_paced, opt-in {name}: {outcome:?}");
+    }
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+}
+
+#[test]
+fn the_opt_in_worker_logs_a_sweeping_record_it_skips_for_provenance() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    // A `sweeping` record of a lane layout: the last two path parts look
+    // right, the allowlist of this target does not take it.
+    let inc = t.join("check/debug/incremental");
+    let aside = inc.join(".w-old.ferric-trim-9-9");
+    fs::create_dir_all(&aside).unwrap();
+    fs::write(aside.join("keep"), b"keep").unwrap();
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.pending = Some(ferric::target::Pending::Sweeping {
+        items: vec![(inc.join("w-old"), aside.clone())],
+        ids: vec![ferric::target::ids(&aside)],
+    });
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    write_sweep_config(&lab, 0);
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1");
+    if cfg!(not(target_os = "macos")) {
+        cmd.env("FERRIC_TEST_FAULT", "prune-any-os");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = fs::read_to_string(home.events_path()).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("\"kind\":\"prune.incremental_leftover_skipped\""))
+        .unwrap_or_else(|| panic!("no skipped-record event: {text}"));
+    assert!(line.contains("check/debug/incremental/w-old"), "{line}");
+    assert!(line.contains("recovery never removes"), "{line}");
+    assert!(
+        aside.join("keep").is_file(),
+        "the record's data was deleted"
+    );
+}
+
+#[test]
+fn an_ordinary_trim_with_a_paced_delete_never_writes_a_sweep_record() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let cfg = lab.cfg();
+    let old = t.join("debug/incremental/w-old");
+    fs::create_dir_all(old.join("s-x")).unwrap();
+    for n in 0..6 {
+        fs::write(old.join(format!("s-x/q-{n}.bin")), vec![9u8; 64 << 10]).unwrap();
+    }
+    age(&old, 30);
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    assert_eq!(plan.action, Action::Trim);
+    let home = lab.sb.home();
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 30,
+        pause: Duration::from_secs(120),
+        day_bytes: two_files(),
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || 1_000 * DAY_MS + 1, |_| {});
+    let outcome = prune::apply_paced(&home, &cfg, Some(&hints), &plan, &idle, &mut pacer);
+    let pending = ferric::target::entry(&home, &lab.id(&t)).unwrap().pending;
+    assert!(
+        matches!(pending, Some(ferric::target::Pending::Trimming { .. })),
+        "{outcome:?} {pending:?}"
+    );
+}
+
+/// Writes a `sweeping` record of `items` (original, aside, recorded ids) for
+/// the lab's target 0.
+fn write_sweeping(lab: &Lab, items: Vec<(PathBuf, PathBuf)>, ids: Vec<Option<(u64, u64)>>) {
+    let home = lab.sb.home();
+    let id = lab.id(&lab.target(0));
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.pending = Some(ferric::target::Pending::Sweeping { items, ids });
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+}
+
+#[test]
+fn recovery_never_removes_a_sweeping_records_asides() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let home = lab.sb.home();
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 30,
+        pause: Duration::from_secs(120),
+        day_bytes: 1 << 40,
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, ferric::events::now_ms, |_| {});
+    let make = |dir: &Path, name: &str| {
+        let aside = dir.join(name);
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(aside.join("keep"), b"keep").unwrap();
+        aside
+    };
+    // A record that has every mark of the sweep's own: an allowlisted path
+    // in a real cargo profile, its renamed sibling aside, the recorded
+    // identity. And a record of a lane layout. Neither is removed.
+    let inc = t.join("debug/incremental");
+    let good = make(&inc, ".w-a.ferric-trim-1-1");
+    let lane = make(&t.join("check/debug/incremental"), ".w-l.ferric-trim-1-1");
+    for (original, aside) in [
+        (inc.join("w-a"), good.clone()),
+        (t.join("check/debug/incremental/w-l"), lane.clone()),
+    ] {
+        write_sweeping(
+            &lab,
+            vec![(original, aside.clone())],
+            vec![ferric::target::ids(&aside)],
+        );
+        // The opt-in pass, the opt-in-off pass and the unlimited pass.
+        let on = prune::finish_leftovers_paced(
+            &home,
+            &sweep_cfg(&lab, 4, 20),
+            &Options::default(),
+            &idle,
+            &mut pacer,
+        );
+        assert!(
+            matches!(&on[..], [(_, Outcome::Skipped { reason })] if reason.contains("is left as it is, with all its asides") && !reason.contains("unlimited")),
+            "{on:?}"
+        );
+        let mut off_cfg = sweep_cfg(&lab, 4, 20);
+        off_cfg.prune.incremental_delete = false;
+        let off =
+            prune::finish_leftovers_paced(&home, &off_cfg, &Options::default(), &idle, &mut pacer);
+        assert!(matches!(&off[..], [(_, Outcome::DeleteOff)]), "{off:?}");
+        let plain =
+            prune::finish_leftovers(&home, &sweep_cfg(&lab, 4, 20), &Options::default(), &idle);
+        // The unlimited pass has its own reason, not the paced pass's.
+        assert!(
+            matches!(&plain[..], [(_, Outcome::Skipped { reason })] if reason.contains("an unlimited pass leaves it as it is")),
+            "{plain:?}"
+        );
+        assert!(aside.join("keep").is_file(), "{aside:?} was removed");
+    }
+    // The record is still there.
+    let entry = ferric::target::entry(&home, &lab.id(&t)).unwrap();
+    assert!(matches!(
+        entry.pending,
+        Some(ferric::target::Pending::Sweeping { .. })
+    ));
+}
+
+#[test]
+fn the_removal_step_refuses_a_sweeping_record_when_it_is_reached() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let home = lab.sb.home();
+    let inc = t.join("debug/incremental");
+    let aside = inc.join(".w-a.ferric-trim-1-1");
+    fs::create_dir_all(&aside).unwrap();
+    fs::write(aside.join("keep"), b"keep").unwrap();
+    write_sweeping(
+        &lab,
+        vec![(inc.join("w-a"), aside.clone())],
+        vec![ferric::target::ids(&aside)],
+    );
+    let before = ferric::target::entry(&home, &lab.id(&t)).unwrap().pending;
+    write_sweep_config(&lab, 0);
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(
+            "FERRIC_TEST_FAULT",
+            if cfg!(target_os = "macos") {
+                "sweep-recovery-reach-finish-one".to_owned()
+            } else {
+                "sweep-recovery-reach-finish-one,prune-any-os".to_owned()
+            },
+        );
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The branch before it was skipped: the removal step itself refused.
+    let text = fs::read_to_string(home.events_path()).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("\"kind\":\"prune.incremental_leftover_skipped\""))
+        .unwrap_or_else(|| panic!("no skipped-record event: {text}"));
+    assert!(line.contains("reached the removal step"), "{line}");
+    // The aside and the record are unchanged.
+    assert!(aside.join("keep").is_file(), "the aside was touched");
+    let after = ferric::target::entry(&home, &lab.id(&t)).unwrap().pending;
+    assert_eq!(before, after);
+}
+
+#[test]
+fn the_skipped_record_event_names_the_asides_and_never_a_path_outside_the_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let home = lab.sb.home();
+    // A record with an item inside the target (no cargo profile) and an item
+    // outside it.
+    let inc = t.join("release/incremental");
+    let inside = inc.join(".w-b.ferric-trim-1-1");
+    fs::create_dir_all(&inside).unwrap();
+    let outside_dir = lab.sb.root.join("elsewhere-secret/incremental");
+    let outside = outside_dir.join(".w-o.ferric-trim-1-1");
+    fs::create_dir_all(&outside).unwrap();
+    // A path that starts with the target but leaves it by `..`, and one that
+    // leaves it through a link inside the target.
+    let escape_dir = lab.sb.root.join("escape-secret");
+    fs::create_dir_all(escape_dir.join("incremental/.w-e.ferric-trim-1-1")).unwrap();
+    let dotdot = t
+        .join("..")
+        .join("..")
+        .join("escape-secret/incremental/.w-e.ferric-trim-1-1");
+    std::os::unix::fs::symlink(&escape_dir, t.join("linkout")).unwrap();
+    let linked = t.join("linkout/incremental/.w-e.ferric-trim-1-1");
+    // A final link that points outside the target (the aside), under a valid
+    // parent: the leaf is a link.
+    let link_leaf = inc.join(".w-s.ferric-trim-1-1");
+    std::os::unix::fs::symlink(&escape_dir, &link_leaf).unwrap();
+    // A regular file as the parent.
+    fs::write(inc.join("afile"), b"x").unwrap();
+    let file_parent = inc.join("afile").join(".w-f.ferric-trim-1-1");
+    // A `.` component (`Path` skips it when it splits a path).
+    let dotted = t
+        .join(".")
+        .join("release/incremental")
+        .join(".w-d.ferric-trim-1-1");
+    write_sweeping(
+        &lab,
+        vec![
+            (inc.join("w-b"), inside.clone()),
+            (outside_dir.join("w-o"), outside.clone()),
+            (dotdot.with_file_name("w-e"), dotdot.clone()),
+            (linked.with_file_name("w-e"), linked.clone()),
+            (inc.join("w-s"), link_leaf.clone()),
+            (inc.join("afile").join("w-f"), file_parent.clone()),
+            (dotted.with_file_name("w-d"), dotted.clone()),
+        ],
+        vec![
+            ferric::target::ids(&inside),
+            ferric::target::ids(&outside),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+    );
+    write_sweep_config(&lab, 0);
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1");
+    if cfg!(not(target_os = "macos")) {
+        cmd.env("FERRIC_TEST_FAULT", "prune-any-os");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = fs::read_to_string(home.events_path()).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("\"kind\":\"prune.incremental_leftover_skipped\""))
+        .unwrap_or_else(|| panic!("no skipped-record event: {text}"));
+    let event: serde_json::Value = serde_json::from_str(line).unwrap();
+    let list = |key: &str| -> Vec<String> {
+        event[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("{key}: {event}"))
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect()
+    };
+    // Inside: the aside that exists, and the originals that are missing
+    // leaves under a valid parent (accepted).
+    assert_eq!(list("asides"), [inside.to_string_lossy().into_owned()]);
+    assert_eq!(
+        list("planned_dirs"),
+        [
+            inc.join("w-b").to_string_lossy().into_owned(),
+            inc.join("w-s").to_string_lossy().into_owned(),
+        ]
+    );
+    // Outside, counted and never written: two by the outside dir, two by
+    // `..`, two through a link, one final link, two under a plain file, two
+    // with a `.` component.
+    assert_eq!(event["paths_outside_the_target"], 11, "{event}");
+    for text in [
+        "elsewhere-secret",
+        "escape-secret",
+        "linkout",
+        "afile",
+        ".w-s.ferric",
+        "w-f",
+        "w-d",
+        "/./",
+        "..",
+    ] {
+        assert!(!line.contains(text), "{text}: {line}");
+    }
+    assert!(outside.is_dir() && inside.is_dir());
+}
+
+#[test]
+fn a_refused_file_stops_every_later_target_that_day() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let (t0, t1) = (lab.target(0), lab.target(1));
+    fill_six(&t0);
+    fill_six(&t1);
+    let home = lab.sb.home();
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let (p0, p1) = (sweep_plan(&lab, &cfg, &t0), sweep_plan(&lab, &cfg, &t1));
+    // Room for two files and part of a third: the third is refused, and
+    // the cap isn't filled exactly.
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 30,
+        pause: Duration::from_secs(120),
+        day_bytes: two_files() + 10_000,
+    };
+    let now = 1_000 * DAY_MS + 1;
+    {
+        let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || now, |_| {});
+        let first = prune::apply_paced(&home, &cfg, None, &p0, &idle, &mut pacer);
+        assert!(matches!(first, Outcome::Deferred { .. }), "{first:?}");
+        let second = prune::apply_paced(&home, &cfg, None, &p1, &idle, &mut pacer);
+        assert!(matches!(second, Outcome::Skipped { .. }), "{second:?}");
+    }
+    // The second target was never renamed aside.
+    assert!(t1.join("debug/incremental/w-1abc").is_dir());
+    assert_eq!(files_left(&t1), 6);
+    // A later pass on the same day starts no delete either.
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || now + 60_000, |_| {});
+    assert!(pacer.exhausted());
+    let p1 = sweep_plan(&lab, &cfg, &t1);
+    let again = prune::apply_paced(&home, &cfg, None, &p1, &idle, &mut pacer);
+    assert!(matches!(again, Outcome::Skipped { .. }), "{again:?}");
+    assert_eq!(files_left(&t1), 6);
+}
+
+#[test]
+fn a_batch_reserves_its_allowance_before_its_first_file() {
+    let lab = lab(1);
+    let home = lab.sb.home();
+    let ledger_path = home.root().join("prune-sweep.day");
+    let limits = ferric::pace::Limits {
+        batch_bytes: 100,
+        pause: Duration::from_secs(120),
+        day_bytes: 1_000,
+    };
+    let now = 1_000 * DAY_MS + 1;
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || now, |_| {});
+    pacer.step(30).unwrap();
+    // On disk before the file goes: the batch's whole allowance.
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+    assert_eq!(saved["reserved"], 100, "{saved}");
+    // The pass dies in the batch: no drop, no save.
+    std::mem::forget(pacer);
+    // The next pass counts the reservation as deleted, and pauses fully
+    // before its first file.
+    let mut pauses = Vec::new();
+    {
+        let mut pacer = ferric::pace::Pacer::with_clock(
+            &home,
+            limits,
+            || now + 1_000,
+            |pause: Duration| pauses.push(pause),
+        );
+        assert_eq!(pacer.today(), Some(100));
+        pacer.step(10).unwrap();
+    }
+    assert_eq!(pauses, [Duration::from_secs(120)]);
+    // A file larger than a batch is refused, and doesn't stop the pass.
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || now + 400_000, |_| {});
+    let refused = pacer.step(101).unwrap_err();
+    assert!(!ferric::pace::is_stop(&refused), "{refused}");
+    pacer.step(5).unwrap();
+}
+
+#[test]
+fn a_ledger_that_cant_be_saved_stops_the_deletes() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = lab(1);
+    let home = lab.sb.home();
+    let limits = ferric::pace::Limits {
+        batch_bytes: 100,
+        pause: Duration::from_secs(120),
+        day_bytes: 1_000,
+    };
+    let root = home.root().to_path_buf();
+    let mode = fs::metadata(&root).unwrap().permissions().mode();
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || 1_000 * DAY_MS, |_| {});
+    // FERRIC_HOME can't take a new file: the reservation can't be saved.
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
+    let refused = pacer.step(10);
+    let after = pacer.step(10);
+    let exhausted = pacer.exhausted();
+    fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+    let refused = refused.unwrap_err();
+    assert!(ferric::pace::is_stop(&refused), "{refused}");
+    assert!(after.is_err_and(|e| ferric::pace::is_stop(&e)));
+    assert!(exhausted);
+    assert_eq!(pacer.counted(), 0);
+}
+
+#[test]
+fn a_build_since_the_plan_keeps_the_incremental_data() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert_eq!(plan.action, Action::Trim);
+    // A build after the plan (it takes and frees the lease).
+    std::thread::sleep(Duration::from_millis(5));
+    lab.build(0);
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("since the plan")),
+        "{outcome:?}"
+    );
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+}
+
+#[test]
+fn the_sweep_never_takes_a_custom_root_and_takes_triple_layouts() {
+    let lab = lab(1);
+    lab.build(0);
+    let w = lab.worktrees[0].clone();
+    let cfg = sweep_cfg(&lab, 0, 0);
+    // A custom root at a source dir: `W/src`, with a module dir named
+    // `incremental`. Never selected (the plan deletes nothing).
+    let src = w.join("src");
+    fs::create_dir_all(src.join("query/incremental")).unwrap();
+    fs::write(src.join("query/incremental/mod.rs"), b"// source").unwrap();
+    let custom = register_custom(&lab, 0, &src);
+    let plan = sweep_plan(&lab, &cfg, &custom);
+    assert!(
+        matches!(&plan.action, Action::Nothing { reason } if reason.contains("nonstandard-target")),
+        "{:?}",
+        plan.action
+    );
+    assert!(plan.items.is_empty());
+    assert!(src.join("query/incremental/mod.rs").is_file());
+    // A custom root outside its worktree: never selected either.
+    let outside = register_custom(&lab, 0, &lab.sb.root.join("outside-target"));
+    let plan = sweep_plan(&lab, &cfg, &outside);
+    assert!(
+        matches!(plan.action, Action::Nothing { .. }),
+        "{:?}",
+        plan.action
+    );
+    assert!(
+        outside
+            .join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+    // A triple: `<triple>/debug/incremental/<crate>-<hash>` is swept; a
+    // lane and a triple (`check/<triple>/debug`) is not on the allowlist.
+    let t = lab.target(0);
+    let triple = t.join("aarch64-apple-darwin/debug");
+    let lane = t.join("check/aarch64-apple-darwin/debug");
+    for profile in [&triple, &lane] {
+        fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+        fs::create_dir_all(profile.join("build")).unwrap();
+        fs::create_dir_all(profile.join("incremental/w-1abc/s-x")).unwrap();
+        fs::write(
+            profile.join("incremental/w-1abc/s-x/f.bin"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+    }
+    let plan = sweep_plan(&lab, &cfg, &t);
+    let paths: Vec<_> = plan.items.iter().map(|i| i.path.clone()).collect();
+    assert!(
+        paths.contains(&triple.join("incremental/w-1abc")),
+        "{paths:?}"
+    );
+    assert!(!paths.iter().any(|p| p.starts_with(&lane)), "{paths:?}");
+    assert!(
+        plan.refused
+            .iter()
+            .any(|r| r.path == lane.join("incremental")),
+        "{:?}",
+        plan.refused
+    );
+    // A lane with a profile (`check/debug`) has the shape of a triple and a
+    // profile, but `check` is not a triple: refused, and listed.
+    let lane2 = t.join("check/debug");
+    fs::create_dir_all(lane2.join(".fingerprint")).unwrap();
+    fs::create_dir_all(lane2.join("build")).unwrap();
+    fs::create_dir_all(lane2.join("incremental/w-1abc/s-x")).unwrap();
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert!(
+        !plan.items.iter().any(|i| i.path.starts_with(&lane2)),
+        "{:?}",
+        plan.items
+    );
+    assert!(
+        plan.refused
+            .iter()
+            .any(|r| r.path == lane2.join("incremental")),
+        "{:?}",
+        plan.refused
+    );
+}
+
+// Incremental sweep, review round 2: the fixes' tests. The negative cases check the
+// plan, or skip before any rename: no source dir is ever deleted.
+
+#[test]
+fn a_target_with_another_target_inside_its_incremental_dir_is_left() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let home = lab.sb.home();
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert_eq!(plan.action, Action::Trim);
+    // A nested custom target, registered after the plan, inside
+    // `debug/incremental`.
+    let nested = register_custom(&lab, 0, &t.join("debug/incremental/w-1abc/s-nested"));
+    // A build holds the nested target's lease: the whole target is left.
+    let held = ferric::lease::shared(&home, &lab.id(&nested), || {}).unwrap();
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("overlapping target")),
+        "{outcome:?}"
+    );
+    drop(held);
+    // Its lease is free, but its marker is inside a dir to delete: left too.
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("marker")),
+        "{outcome:?}"
+    );
+    assert!(nested.join(ferric::target::MARKER).is_file());
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+    // And a plan made now leaves the target alone before anything is selected.
+    let again = sweep_plan(&lab, &cfg, &t);
+    assert!(again.items.is_empty(), "{:?}", again.items);
+    assert!(
+        matches!(&again.action, Action::Nothing { reason } if reason.contains("marker")),
+        "{:?}",
+        again.action
+    );
+}
+
+#[test]
+fn the_sweep_worker_reads_the_off_switch_again() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 0\nincremental_sweep = false\n",
+        lab.sb.root.join("wt").display()
+    ));
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1");
+    if cfg!(not(target_os = "macos")) {
+        cmd.env("FERRIC_TEST_FAULT", "prune-any-os");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(events(&lab, "prune.incremental"), 0);
+    assert!(!lab.sb.home().root().join("prune-sweep.last").exists());
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+}
+
+#[test]
+fn the_pacer_handles_empty_files_midnight_and_files_that_never_fit() {
+    let lab = lab(1);
+    let home = lab.sb.home();
+    let ledger_path = home.root().join("prune-sweep.day");
+    let read = || -> serde_json::Value {
+        serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap()
+    };
+    let limits = ferric::pace::Limits {
+        batch_bytes: 100,
+        pause: Duration::from_secs(120),
+        day_bytes: 1_000,
+    };
+    let clock = std::cell::Cell::new(1_001 * DAY_MS - 1);
+    let mut pauses = Vec::new();
+    {
+        let mut pacer = ferric::pace::Pacer::with_clock(
+            &home,
+            limits,
+            || clock.get(),
+            |pause: Duration| pauses.push(pause),
+        );
+        // An empty file: nothing reserved, nothing counted.
+        pacer.step(0).unwrap();
+        assert!(!ledger_path.exists());
+        assert_eq!(pacer.counted(), 0);
+        // A batch opens on day 1000, then UTC midnight passes: the next
+        // file ends it and is reserved against day 1001.
+        pacer.step(30).unwrap();
+        assert_eq!(read()["day"], 1_000);
+        clock.set(1_001 * DAY_MS + 5);
+        pacer.step(10).unwrap();
+        assert_eq!(read()["day"], 1_001, "{}", read());
+        assert_eq!(read()["reserved"], 100, "{}", read());
+        assert_eq!(pacer.today(), Some(10));
+    }
+    assert_eq!(pauses, [Duration::from_secs(120)]);
+    // A file over a day's cap (but under a batch) never fits: refused, and
+    // it doesn't stop the pass or mark the day full.
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1_000,
+        pause: Duration::from_secs(120),
+        day_bytes: 100,
+    };
+    clock.set(1_002 * DAY_MS + 1);
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || clock.get(), |_| {});
+    let refused = pacer.step(500).unwrap_err();
+    assert!(!ferric::pace::is_stop(&refused), "{refused}");
+    assert!(!pacer.exhausted());
+    pacer.step(50).unwrap();
+}
+
+// Incremental sweep, review round 3: the allowlist (a design rule) and the
+// other fixes. The negative cases check the plan, or skip before any
+// rename: nothing outside the allowlist is ever deleted.
+
+#[test]
+fn the_sweep_takes_only_allowlisted_crate_dirs_and_lists_the_rest() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let inc = t.join("debug/incremental");
+    fs::write(inc.join("notes.txt"), b"keep").unwrap();
+    fs::create_dir_all(inc.join("not_a_crate")).unwrap();
+    fs::create_dir_all(inc.join("Upper-HASH")).unwrap();
+    fs::create_dir_all(t.join("debug/incremental.kache-auto/w-2def")).unwrap();
+    // A profile without cargo's `build/`: refused as a whole.
+    fs::create_dir_all(t.join("release/.fingerprint")).unwrap();
+    fs::create_dir_all(t.join("release/incremental/w-3ghi/s-y")).unwrap();
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 20), &t);
+    let paths: Vec<_> = plan.items.iter().map(|i| i.path.clone()).collect();
+    assert_eq!(paths, [inc.join("w-1abc")]);
+    let refused: Vec<_> = plan.refused.iter().map(|r| r.path.clone()).collect();
+    for path in [
+        inc.join("notes.txt"),
+        inc.join("not_a_crate"),
+        inc.join("Upper-HASH"),
+        t.join("debug/incremental.kache-auto"),
+        t.join("release/incremental"),
+    ] {
+        assert!(refused.contains(&path), "{path:?} not in {refused:?}");
+    }
+}
+
+#[test]
+fn a_ferric_marker_inside_a_crate_dir_leaves_the_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert_eq!(plan.action, Action::Trim);
+    // A first build's marker, not registered yet, appears after the plan:
+    // apply leaves the target.
+    let first = t.join("debug/incremental/w-1abc/s-new");
+    fs::create_dir_all(&first).unwrap();
+    fs::write(first.join(ferric::target::MARKER), b"{}").unwrap();
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("marker")),
+        "{outcome:?}"
+    );
+    assert!(first.join(ferric::target::MARKER).is_file());
+    // A plan made now (a dry run too) leaves the target alone, with the
+    // reason: the marker is checked before anything is selected.
+    let again = sweep_plan(&lab, &cfg, &t);
+    assert!(again.items.is_empty(), "{:?}", again.items);
+    assert!(
+        matches!(&again.action, Action::Nothing { reason } if reason.starts_with("left alone: ") && reason.contains("marker")),
+        "{:?}",
+        again.action
+    );
+    assert!(
+        again.refused.iter().any(|r| r.reason.contains("marker")),
+        "{:?}",
+        again.refused
+    );
+}
+
+#[test]
+fn the_sweep_worker_refuses_to_run_without_the_shims_mark() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    write_sweep_config(&lab, 0);
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep").env("FERRIC_PRUNE_SWEEP", "1");
+    if cfg!(not(target_os = "macos")) {
+        cmd.env("FERRIC_TEST_FAULT", "prune-any-os");
+    }
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("prune --incremental --apply"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(events(&lab, "prune.incremental"), 0);
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_clock_set_back_never_grants_a_second_budget() {
+    let lab = lab(1);
+    let home = lab.sb.home();
+    let limits = ferric::pace::Limits {
+        batch_bytes: 100,
+        pause: Duration::from_secs(120),
+        day_bytes: 100,
+    };
+    // Day 1001: the whole budget, then a refusal marks the day full.
+    {
+        let mut pacer =
+            ferric::pace::Pacer::with_clock(&home, limits, || 1_001 * DAY_MS + 1, |_| {});
+        pacer.step(100).unwrap();
+        assert!(pacer.step(1).is_err());
+    }
+    // The clock goes back to day 1000: still day 1001's full budget.
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || 1_000 * DAY_MS + 1, |_| {});
+    assert!(pacer.exhausted());
+    assert!(pacer.step(1).is_err_and(|e| ferric::pace::is_stop(&e)));
+}
+
+// Incremental sweep, review round 4: deletion is off by default (the
+// scope for round 5), overlapping targets, and the pause's clock.
+
+#[test]
+fn with_deletion_off_no_entry_point_locks_or_deletes() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    // The default config: incremental_delete is unset.
+    let mut cfg = lab.cfg();
+    cfg.prune.incremental_idle_hours = 0;
+    assert!(!cfg.prune.incremental_delete);
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 0\n",
+        lab.sb.root.join("wt").display()
+    ));
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert_eq!(plan.action, Action::Trim);
+    // The test holds the target's lease: an entry point that tried to take
+    // it would report a busy lease, not `DeleteOff`.
+    let held = ferric::lease::try_exclusive(&home, &id).unwrap().unwrap();
+    // 1. apply_paced, and 2. prune::apply: the typed `DeleteOff`.
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 40,
+        pause: Duration::from_secs(120),
+        day_bytes: 1 << 40,
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, ferric::events::now_ms, |_| {});
+    let paced = prune::apply_paced(&home, &cfg, None, &plan, &idle, &mut pacer);
+    assert_eq!(paced, Outcome::DeleteOff);
+    drop(pacer);
+    assert_eq!(
+        prune::apply(&home, &cfg, None, &plan, &idle),
+        Outcome::DeleteOff
+    );
+    // 3. `prune --incremental --apply`: the typed error, nothing deleted.
+    let mut run = prune_cli(&lab, "idle", &["--incremental", "--apply"], &[]);
+    assert_ne!(run.wait(), Some(0));
+    assert!(
+        run.stderr().contains("incremental deletion is off"),
+        "{}",
+        run.stderr()
+    );
+    // 4. The background worker: it only plans and reports.
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1");
+    if cfg!(not(target_os = "macos")) {
+        cmd.env("FERRIC_TEST_FAULT", "prune-any-os");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(events(&lab, "prune.incremental_plan") >= 1);
+    assert_eq!(events(&lab, "prune.incremental"), 0);
+    assert_eq!(events(&lab, "prune.action"), 0);
+    assert!(!home.root().join("prune-sweep.day").exists());
+    drop(held);
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+}
+
+#[test]
+fn an_ancestor_target_with_a_held_lease_leaves_the_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let triple = t.join("aarch64-apple-darwin");
+    fs::create_dir_all(triple.join("debug/.fingerprint")).unwrap();
+    fs::create_dir_all(triple.join("debug/build")).unwrap();
+    fs::create_dir_all(triple.join("debug/incremental/w-1abc/s-x")).unwrap();
+    fs::write(
+        triple.join("debug/incremental/w-1abc/s-x/f.bin"),
+        vec![1u8; 4096],
+    )
+    .unwrap();
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let home = lab.sb.home();
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert!(
+        plan.items
+            .iter()
+            .any(|i| i.path == triple.join("debug/incremental/w-1abc")),
+        "{:?}",
+        plan.items
+    );
+    // A registered target whose root is an ancestor of the crate dir, made
+    // after the plan.
+    let ancestor = register_custom(&lab, 0, &triple);
+    let held = ferric::lease::shared(&home, &lab.id(&ancestor), || {}).unwrap();
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("overlapping target")),
+        "{outcome:?}"
+    );
+    drop(held);
+    // Its lease is free, but its marker is on the way down: left too.
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("marker")),
+        "{outcome:?}"
+    );
+    assert!(triple.join("debug/incremental/w-1abc/s-x/f.bin").is_file());
+    // A plan made now (a dry run too) leaves the target alone: the marker of
+    // an ancestor is checked before anything is selected.
+    let again = sweep_plan(&lab, &cfg, &t);
+    assert!(again.items.is_empty(), "{:?}", again.items);
+    assert!(
+        matches!(&again.action, Action::Nothing { reason } if reason.starts_with("left alone: ") && reason.contains("marker")),
+        "{:?}",
+        again.action
+    );
+}
+
+#[test]
+fn a_clock_set_forward_never_shortens_the_pause() {
+    let lab = lab(1);
+    let home = lab.sb.home();
+    let limits = ferric::pace::Limits {
+        batch_bytes: 100,
+        pause: Duration::from_secs(120),
+        day_bytes: 1_000,
+    };
+    let wall = std::cell::Cell::new(1_000 * DAY_MS);
+    let mono = std::cell::Cell::new(50_000u64);
+    {
+        let mut pacer =
+            ferric::pace::Pacer::with_clocks(&home, limits, || wall.get(), || mono.get(), |_| {});
+        pacer.step(10).unwrap();
+    }
+    // 5 s pass, but the wall clock is set an hour forward.
+    wall.set(wall.get() + 3_600_000);
+    mono.set(mono.get() + 5_000);
+    let mut pauses = Vec::new();
+    {
+        let mut pacer = ferric::pace::Pacer::with_clocks(
+            &home,
+            limits,
+            || wall.get(),
+            || mono.get(),
+            |pause: Duration| pauses.push(pause),
+        );
+        pacer.step(10).unwrap();
+    }
+    assert_eq!(pauses, [Duration::from_secs(115)]);
+    // A reboot (the monotonic clock is back near 0): the full pause.
+    mono.set(1_000);
+    let mut pauses = Vec::new();
+    {
+        let mut pacer = ferric::pace::Pacer::with_clocks(
+            &home,
+            limits,
+            || wall.get(),
+            || mono.get(),
+            |pause: Duration| pauses.push(pause),
+        );
+        pacer.step(10).unwrap();
+    }
+    assert_eq!(pauses, [Duration::from_secs(120)]);
+}
+
+// Incremental sweep, review round 5 (the last round): the fixes' tests. Synthetic dirs
+// in test temp dirs only; deletion stays off unless a test's own config
+// turns it on.
+
+/// A fake `fleet` on the sandbox's PATH that records each call (it exits at
+/// once, so ferric never has to stop it).
+fn fake_fleet(lab: &Lab) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let marker = lab.sb.root.join("fleet-called");
+    let fleet = lab.sb.root.join("real/fleet");
+    fs::write(
+        &fleet,
+        format!(
+            "#!/bin/sh\necho called >> \"{}\"\necho '{{}}'\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fleet, fs::Permissions::from_mode(0o755)).unwrap();
+    marker
+}
+
+#[test]
+fn the_incremental_sweep_never_calls_the_hints_provider() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let marker = fake_fleet(&lab);
+    // The default settings (deletion off), and no hints file.
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 0\n",
+        lab.sb.root.join("wt").display()
+    ));
+    let dry = lab
+        .sb
+        .command(common::FERRIC)
+        .args(["prune", "--incremental", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let mut worker = lab.sb.command(common::FERRIC);
+    worker
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1");
+    if cfg!(not(target_os = "macos")) {
+        worker.env("FERRIC_TEST_FAULT", "prune-any-os");
+    }
+    let out = worker.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(events(&lab, "prune.incremental_plan") >= 1);
+    assert!(
+        !marker.exists(),
+        "the incremental sweep called the hints provider"
+    );
+    // The control: an ordinary prune's dry run does call it.
+    let plain = lab
+        .sb
+        .command(common::FERRIC)
+        .args(["prune", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert!(marker.exists(), "the fake provider is not reachable");
+}
+
+#[test]
+fn a_name_spelled_otherwise_on_disk_is_refused() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // Only on a case-insensitive volume (macOS's default).
+    fs::create_dir_all(t.join("case-probe")).unwrap();
+    if !t.join("CASE-PROBE").exists() {
+        return;
+    }
+    fs::remove_dir_all(t.join("debug/incremental")).unwrap();
+    fs::create_dir_all(t.join("debug/.fingerprint")).unwrap();
+    fs::create_dir_all(t.join("debug/build")).unwrap();
+    fs::create_dir_all(t.join("debug/Incremental/w-1abc/s-x")).unwrap();
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 0), &t);
+    assert!(plan.items.is_empty(), "{:?}", plan.items);
+}
+
+#[test]
+fn a_name_that_is_not_utf8_never_fails_the_report() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // Only where the file system takes such a name (APFS refuses it).
+    let odd = t
+        .join("debug/incremental")
+        .join(std::ffi::OsStr::from_bytes(b"w-\xff"));
+    if fs::create_dir(&odd).is_err() {
+        return;
+    }
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 0\n",
+        lab.sb.root.join("wt").display()
+    ));
+    for args in [
+        &["prune", "--incremental", "--json"][..],
+        &["prune", "--incremental"][..],
+    ] {
+        let out = lab.sb.command(common::FERRIC).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(odd.is_dir());
+}
+
+#[test]
+fn an_empty_recovery_pass_keeps_the_pause() {
+    let lab = lab(1);
+    let home = lab.sb.home();
+    let limits = ferric::pace::Limits {
+        batch_bytes: 100,
+        pause: Duration::from_secs(120),
+        day_bytes: 1_000,
+    };
+    let wall = std::cell::Cell::new(1_000 * DAY_MS);
+    let mono = std::cell::Cell::new(1_000_000u64);
+    let advance = |ms: u64| {
+        wall.set(wall.get() + ms);
+        mono.set(mono.get() + ms);
+    };
+    // A batch ends, and five minutes later a pass dies in a batch.
+    {
+        let mut pacer =
+            ferric::pace::Pacer::with_clocks(&home, limits, || wall.get(), || mono.get(), |_| {});
+        pacer.step(10).unwrap();
+    }
+    advance(300_000);
+    let mut dying =
+        ferric::pace::Pacer::with_clocks(&home, limits, || wall.get(), || mono.get(), |_| {});
+    dying.step(10).unwrap();
+    std::mem::forget(dying);
+    // A recovery pass that deletes nothing.
+    advance(1_000);
+    drop(ferric::pace::Pacer::with_clocks(
+        &home,
+        limits,
+        || wall.get(),
+        || mono.get(),
+        |_| {},
+    ));
+    // 10 s later, with the wall clock set an hour forward: the next pass
+    // still waits the rest of the pause.
+    advance(10_000);
+    wall.set(wall.get() + 3_600_000);
+    let mut pauses = Vec::new();
+    {
+        let mut pacer = ferric::pace::Pacer::with_clocks(
+            &home,
+            limits,
+            || wall.get(),
+            || mono.get(),
+            |pause: Duration| pauses.push(pause),
+        );
+        pacer.step(10).unwrap();
+    }
+    assert_eq!(pauses, [Duration::from_secs(110)]);
+}
+
+#[test]
+fn a_stamp_in_the_future_starts_no_sweep() {
+    let lab = lab(2);
+    lab.build(1);
+    write_sweep_config(&lab, 0);
+    // The clock was set back: the last sweep's stamp is an hour ahead.
+    let stamp = lab.sb.home().root().join("prune-sweep.last");
+    fs::write(&stamp, b"0").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(SystemTime::now() + Duration::from_secs(3_600))
+        .unwrap();
+    let mut envs: Vec<(&str, &str)> = vec![("FERRIC_PRUNE_SWEEP", "1")];
+    if cfg!(not(target_os = "macos")) {
+        envs.push(("FERRIC_TEST_FAULT", "prune-any-os"));
+    }
+    let mut run = lab.build_in(&lab.worktrees[0], &envs);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(events(&lab, "prune.sweep_started"), 0);
+}
+
+#[test]
+fn the_off_error_comes_before_the_sweep_lock() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 0\n",
+        lab.sb.root.join("wt").display()
+    ));
+    let held = ferric::sweep::lock(&lab.sb.home()).unwrap().unwrap();
+    let mut run = prune_cli(&lab, "idle", &["--incremental", "--apply"], &[]);
+    assert_ne!(run.wait(), Some(0));
+    assert!(
+        run.stderr().contains("incremental deletion is off"),
+        "{}",
+        run.stderr()
+    );
+    drop(held);
+}
+
+#[test]
+fn kache_auto_dirs_at_lane_depths_are_listed_as_refused() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let deep = t.join("check/aarch64-apple-darwin/debug/incremental.kache-auto");
+    let shallow = t.join("check/debug/incremental.kache-auto");
+    fs::create_dir_all(&deep).unwrap();
+    fs::create_dir_all(&shallow).unwrap();
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 0), &t);
+    let refused: Vec<_> = plan.refused.iter().map(|r| r.path.clone()).collect();
+    assert!(refused.contains(&deep), "{refused:?}");
+    assert!(refused.contains(&shallow), "{refused:?}");
+}
+
+// The plan-only hardening of the sweep. Test-made temp
+// roots only; deletion stays off.
+
+#[test]
+fn a_target_dir_inside_an_incremental_dir_is_refused_at_admission() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // A build whose target dir (the fake cargo's `$PWD/target`) is inside
+    // `debug/incremental/<crate>-<hash>`.
+    let cwd = t.join("debug/incremental/w-1abc");
+    let mut run = lab.build_in(&cwd, &[]);
+    let code = run.wait();
+    let stderr = run.stderr();
+    assert_eq!(code, Some(87), "{stderr}");
+    assert!(stderr.contains("incremental dir"), "{stderr}");
+    assert!(!cwd.join("target").exists());
+}
+
+#[test]
+fn only_a_real_target_triple_is_on_the_allowlist() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let make = |profile: &Path| {
+        fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+        fs::create_dir_all(profile.join("build")).unwrap();
+        fs::create_dir_all(profile.join("incremental/w-1abc/s-x")).unwrap();
+        fs::write(
+            profile.join("incremental/w-1abc/s-x/f.bin"),
+            vec![1u8; 4096],
+        )
+        .unwrap();
+    };
+    let good = t.join("x86_64-unknown-linux-gnu/debug");
+    make(&good);
+    // Built-in triples whose first part is not a common arch.
+    let more: Vec<PathBuf> = [
+        "riscv64-linux-android",
+        "i386-apple-ios",
+        "xtensa-esp32-none-elf",
+        "armv7k-apple-watchos",
+        "m68k-unknown-linux-gnu",
+    ]
+    .iter()
+    .map(|name| t.join(name).join("debug"))
+    .collect();
+    for profile in &more {
+        make(profile);
+    }
+    // Not a built-in rustc target, even with a known arch first.
+    for name in [
+        "Rust-Analyzer",
+        "foo-bar",
+        "check-x",
+        "x86_64-not-a-target",
+        "aarch64-apple-custom",
+    ] {
+        make(&t.join(name).join("debug"));
+    }
+    // A linked PROFILE under a real triple: refused and listed.
+    let linked_profile = lab.sb.root.join("elsewhere-profile");
+    make(&linked_profile);
+    std::os::unix::fs::symlink(&linked_profile, good.parent().unwrap().join("release")).unwrap();
+    // A linked profile dir: listed as refused.
+    let elsewhere = lab.sb.root.join("elsewhere/debug");
+    make(&elsewhere);
+    std::os::unix::fs::symlink(
+        lab.sb.root.join("elsewhere"),
+        t.join("aarch64-apple-darwin"),
+    )
+    .unwrap();
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 0), &t);
+    let paths: Vec<_> = plan.items.iter().map(|i| i.path.clone()).collect();
+    assert!(
+        paths.contains(&good.join("incremental/w-1abc")),
+        "{paths:?}"
+    );
+    for profile in &more {
+        assert!(
+            paths.contains(&profile.join("incremental/w-1abc")),
+            "{profile:?}: {paths:?}"
+        );
+    }
+    for name in [
+        "Rust-Analyzer",
+        "foo-bar",
+        "check-x",
+        "x86_64-not-a-target",
+        "aarch64-apple-custom",
+        "aarch64-apple-darwin",
+    ] {
+        assert!(
+            !paths.iter().any(|p| p.starts_with(t.join(name))),
+            "{name}: {paths:?}"
+        );
+    }
+    assert!(
+        plan.refused
+            .iter()
+            .any(|r| r.path == t.join("aarch64-apple-darwin")),
+        "{:?}",
+        plan.refused
+    );
+    assert!(
+        plan.refused
+            .iter()
+            .any(|r| r.path == t.join("x86_64-unknown-linux-gnu/release")),
+        "{:?}",
+        plan.refused
+    );
+    assert!(!paths.iter().any(|p| p.starts_with(&linked_profile)));
+    assert!(elsewhere.join("incremental/w-1abc/s-x/f.bin").is_file());
+    assert!(
+        linked_profile
+            .join("incremental/w-1abc/s-x/f.bin")
+            .is_file()
+    );
+}
+
+/// Runs the background worker once (plan-only: no opt-in in this config),
+/// then removes this test's own hourly stamp, so the next pass runs.
+fn plan_only_worker(lab: &Lab) {
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1");
+    if cfg!(not(target_os = "macos")) {
+        cmd.env("FERRIC_TEST_FAULT", "prune-any-os");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_file(lab.sb.home().root().join("prune-sweep.last"));
+}
+
+/// The `prune.incremental_plan` events of target `w0`, in order.
+fn w0_plans(lab: &Lab) -> Vec<String> {
+    fs::read_to_string(lab.sb.home().events_path())
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("\"kind\":\"prune.incremental_plan\"") && l.contains("w0"))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_plan_only_worker_walks_every_pass_and_writes_no_plan_cache() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 0\n",
+        lab.sb.root.join("wt").display()
+    ));
+    plan_only_worker(&lab);
+    // Inside an existing session dir: no profile dir's metadata changes.
+    fs::write(
+        t.join("debug/incremental/w-1abc/s-x/query-cache.bin"),
+        vec![7u8; 64 << 10],
+    )
+    .unwrap();
+    plan_only_worker(&lab);
+    let plans = w0_plans(&lab);
+    assert_eq!(plans.len(), 2, "{plans:?}");
+    assert!(!plans[1].contains("unchanged"), "{}", plans[1]);
+    assert!(plans[1].contains("\"files\":2"), "{}", plans[1]);
+    // No plan cache: nothing is written for a skip.
+    assert!(!lab.sb.home().root().join("prune-sweep.plans.json").exists());
+}
+
+#[test]
+fn the_file_count_never_follows_a_link() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("count");
+    let outside = base.join("outside/dir");
+    fs::create_dir_all(&outside).unwrap();
+    for n in 0..5 {
+        fs::write(outside.join(format!("f{n}")), b"x").unwrap();
+    }
+    let cand = base.join("real/cand");
+    fs::create_dir_all(cand.join("s-x")).unwrap();
+    fs::write(cand.join("s-x/a.bin"), b"x").unwrap();
+    fs::write(cand.join("b.bin"), b"x").unwrap();
+    // A link to a dir outside, and a link to a file: one entry each.
+    std::os::unix::fs::symlink(base.join("outside"), cand.join("s-x/link")).unwrap();
+    std::os::unix::fs::symlink(cand.join("b.bin"), cand.join("flink")).unwrap();
+    assert_eq!(prune::file_count(&cand), 4);
+    // The candidate itself a link: not counted; through a linked ancestor:
+    // not counted.
+    std::os::unix::fs::symlink(&outside, base.join("real/cand-link")).unwrap();
+    assert_eq!(prune::file_count(&base.join("real/cand-link")), 0);
+    std::os::unix::fs::symlink(base.join("real"), base.join("real-link")).unwrap();
+    assert_eq!(prune::file_count(&base.join("real-link/cand")), 0);
+    assert_eq!(prune::file_count(&base.join("missing")), 0);
+    // The candidate must be a dir: a plain file is not measured.
+    assert_eq!(prune::file_count(&cand.join("b.bin")), 0);
+}
+
+#[test]
+fn the_file_count_is_zero_when_a_part_is_replaced_or_vanishes() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("changing");
+    let make = |name: &str| {
+        let cand = base.join(name);
+        fs::create_dir_all(cand.join("s-1/inner")).unwrap();
+        fs::create_dir_all(cand.join("s-2")).unwrap();
+        for f in ["s-1/a", "s-1/inner/b", "s-2/c", "d"] {
+            fs::write(cand.join(f), b"x").unwrap();
+        }
+        cand
+    };
+    // No change: counted.
+    let steady = make("steady");
+    assert_eq!(prune::file_count(&steady), 4);
+    // A listed dir is replaced by another real dir (the old one stays
+    // alive, so the inode differs).
+    let swapped = make("swapped");
+    let mut done = false;
+    let count = prune::file_count_with(&swapped, &mut |stage| {
+        if stage == "listed" && !done {
+            done = true;
+            fs::create_dir(swapped.join("s-new")).unwrap();
+            fs::rename(swapped.join("s-1"), base.join("aside")).unwrap();
+            fs::rename(swapped.join("s-new"), swapped.join("s-1")).unwrap();
+        }
+    });
+    assert_eq!(count, 0);
+    // A listed dir is replaced by a link to a dir outside.
+    let linked = make("linked");
+    let mut done = false;
+    let count = prune::file_count_with(&linked, &mut |stage| {
+        if stage == "listed" && !done {
+            done = true;
+            fs::rename(linked.join("s-2"), base.join("aside2")).unwrap();
+            std::os::unix::fs::symlink(&steady, linked.join("s-2")).unwrap();
+        }
+    });
+    assert_eq!(count, 0);
+    // A listed file vanishes.
+    let gone = make("gone");
+    let mut done = false;
+    let count = prune::file_count_with(&gone, &mut |stage| {
+        if stage == "listed" && !done {
+            done = true;
+            fs::remove_file(gone.join("d")).unwrap();
+        }
+    });
+    assert_eq!(count, 0);
+    // A listed dir vanishes.
+    let vanished = make("vanished");
+    let mut done = false;
+    let count = prune::file_count_with(&vanished, &mut |stage| {
+        if stage == "listed" && !done {
+            done = true;
+            fs::remove_dir_all(vanished.join("s-2")).unwrap();
+        }
+    });
+    assert_eq!(count, 0);
+    // A listed dir is replaced after its entry was checked, before it is
+    // opened, and put back once the opened dir is listed: the final check
+    // sees the checked dir again, but the opened dir was another one.
+    let late = make("late");
+    let mut phase = 0;
+    let count = prune::file_count_with(&late, &mut |stage| {
+        if stage == "checked:s-1" && phase == 0 {
+            phase = 1;
+            fs::create_dir(late.join("s-new")).unwrap();
+            fs::write(late.join("s-new/x"), b"x").unwrap();
+            fs::rename(late.join("s-1"), base.join("aside3")).unwrap();
+            fs::rename(late.join("s-new"), late.join("s-1")).unwrap();
+        } else if stage == "listed" && phase == 1 {
+            phase = 2;
+            fs::rename(late.join("s-1"), base.join("aside4")).unwrap();
+            fs::rename(base.join("aside3"), late.join("s-1")).unwrap();
+        }
+    });
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn the_file_count_stops_at_the_depth_limit() {
+    let lab = lab(1);
+    let base = lab.sb.root.join("depth");
+    let nest = |levels: usize| {
+        let mut path = base.join(format!("n{levels}"));
+        let root = path.clone();
+        for level in 0..levels {
+            path = path.join(format!("d{level}"));
+        }
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("leaf"), b"x").unwrap();
+        root
+    };
+    // Within the limit, and past it.
+    assert_eq!(prune::file_count(&nest(30)), 1);
+    assert_eq!(prune::file_count(&nest(40)), 0);
+}
+
+#[test]
+fn a_candidate_that_cannot_be_measured_leaves_the_whole_target_alone() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // A second, normal candidate beside the unmeasurable one.
+    fs::create_dir_all(t.join("debug/incremental/w-2def/s-y")).unwrap();
+    fs::write(t.join("debug/incremental/w-2def/s-y/f.bin"), b"x").unwrap();
+    let mut deep = t.join("debug/incremental/w-1abc");
+    for level in 0..40 {
+        deep = deep.join(format!("d{level}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 0), &t);
+    let cand = t.join("debug/incremental/w-1abc");
+    // Nothing is planned for the target, the normal candidate included
+    // (as main does when it sees an oversized file).
+    assert!(plan.items.is_empty(), "{:?}", plan.items);
+    assert!(
+        matches!(&plan.action, Action::Nothing { reason } if reason.contains("left alone")),
+        "{:?}",
+        plan.action
+    );
+    assert!(
+        plan.refused.iter().any(|r| r.path.starts_with(&cand)
+            && r.path != cand
+            && r.reason.contains("deeper than 32 levels")),
+        "the failing path and cause: {:?}",
+        plan.refused
+    );
+}
+
+#[test]
+fn a_dir_that_cannot_be_read_is_refused_with_its_reason_and_leaves_the_target_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let closed = t.join("doc");
+    fs::create_dir_all(&closed).unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 0), &t);
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(plan.items.is_empty(), "{:?}", plan.items);
+    assert!(
+        plan.refused
+            .iter()
+            .any(|r| r.reason.starts_with("walk ") && r.reason.contains("doc")),
+        "{:?}",
+        plan.refused
+    );
+    assert!(
+        matches!(&plan.action, Action::Nothing { reason }
+            if reason.starts_with("left alone: ") && reason.contains("doc")
+                && !reason.contains("unmanaged")),
+        "{:?}",
+        plan.action
+    );
+}
+
+#[test]
+fn the_sweep_walk_holds_only_the_dirs_that_hold_incremental_data() {
+    use std::os::unix::process::CommandExt as _;
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // Many dirs at the first and the second level that hold no `incremental`
+    // dir.
+    for n in 0..120 {
+        fs::create_dir_all(t.join(format!("doc/crate{n}"))).unwrap();
+        fs::create_dir_all(t.join(format!("other{n}/sub"))).unwrap();
+    }
+    write_sweep_config(&lab, 0);
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["prune", "--incremental", "--json"])
+        .stdout(std::process::Stdio::piped());
+    // SAFETY: only `setrlimit` runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let plan = report["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["target"] == t.to_str().unwrap())
+        .unwrap();
+    assert!(
+        plan["items"].as_array().is_some_and(|i| !i.is_empty()),
+        "{plan}"
+    );
+    assert!(
+        !plan["refused"].to_string().contains("could not be"),
+        "{plan}"
+    );
+}
+
+/// The JSON plan of the lab's target `t` from `ferric prune --incremental`
+/// with the fault `fault` injected (debug builds).
+fn plan_with_fault(lab: &Lab, t: &Path, fault: &str) -> serde_json::Value {
+    write_sweep_config(lab, 0);
+    plan_json(lab, t, fault)
+}
+
+/// As [`plan_with_fault`], with the `[prune]` settings in `prune_section`
+/// (the managed root is the lab's, deletion is on).
+fn plan_with_config(lab: &Lab, t: &Path, fault: &str, prune_section: &str) -> serde_json::Value {
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\n{prune_section}\nincremental_delete = true\n",
+        lab.sb.root.join("wt").display()
+    ));
+    plan_json(lab, t, fault)
+}
+
+fn plan_json(lab: &Lab, t: &Path, fault: &str) -> serde_json::Value {
+    let out = lab
+        .sb
+        .command(common::FERRIC)
+        .args(["prune", "--incremental", "--json"])
+        .env("FERRIC_TEST_FAULT", fault)
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    report["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["target"] == t.to_str().unwrap())
+        .unwrap_or_else(|| panic!("no plan: {report}"))
+        .clone()
+}
+
+/// A failure of the descriptor-anchored walk at `site` leaves the whole
+/// target alone (a sibling candidate too), and the refused path says why.
+fn walk_failure_leaves_the_target_alone(site: &str, reason: &str) {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    fs::create_dir_all(t.join("debug/incremental/w-2def/s-y")).unwrap();
+    fs::write(t.join("debug/incremental/w-2def/s-y/f.bin"), b"x").unwrap();
+    let plan = plan_with_fault(&lab, &t, site);
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    assert!(plan["action"].to_string().contains("left alone:"), "{plan}");
+    let refused = plan["refused"].as_array().unwrap();
+    assert!(
+        refused.iter().any(|r| {
+            let text = r["reason"].as_str().unwrap_or("");
+            text.contains(reason) && text.contains(site)
+        }),
+        "{plan}"
+    );
+    // The real failure is the reason of the plan, and no candidate that the
+    // walk never reached is reported as a generic "not found".
+    assert!(plan["action"].to_string().contains(site), "{plan}");
+    assert!(
+        !plan["refused"]
+            .to_string()
+            .contains("not found by the descriptor-anchored walk"),
+        "{plan}"
+    );
+    // Control: without the fault, both candidates are planned.
+    let plain = plan_with_fault(&lab, &t, "none");
+    assert_eq!(plain["items"].as_array().map(Vec::len), Some(2), "{plain}");
+}
+
+#[test]
+fn a_failed_target_open_leaves_the_target_alone_and_says_why() {
+    walk_failure_leaves_the_target_alone("sweep-walk-target", "could not be opened");
+}
+
+#[test]
+fn a_failed_listing_leaves_the_target_alone_and_says_why() {
+    walk_failure_leaves_the_target_alone("sweep-walk-list", "could not be listed");
+}
+
+#[test]
+fn a_failed_stat_leaves_the_target_alone_and_says_why() {
+    walk_failure_leaves_the_target_alone("sweep-walk-stat", "could not be read");
+}
+
+#[test]
+fn a_failed_probe_leaves_the_target_alone_and_says_why() {
+    walk_failure_leaves_the_target_alone("sweep-walk-probe", "could not be read");
+}
+
+#[test]
+fn a_failed_open_leaves_the_target_alone_and_says_why() {
+    walk_failure_leaves_the_target_alone("sweep-walk-open", "could not be opened");
+}
+
+#[test]
+fn a_vanished_entry_leaves_the_target_alone() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let plan = plan_with_fault(&lab, &t, "sweep-walk-gone");
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    assert!(
+        plan["refused"]
+            .to_string()
+            .contains("vanished while it was planned"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_walk_that_is_too_large_leaves_the_target_alone_with_the_real_reason() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let plan = plan_with_fault(&lab, &t, "walk-too-large");
+    let action = plan["action"].to_string();
+    assert!(
+        action.contains("left alone: ")
+            && action.contains(t.to_str().unwrap())
+            && action.contains(": walk-too-large"),
+        "{plan}"
+    );
+    assert!(
+        plan["refused"].to_string().contains("walk-too-large"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_target_that_main_vetoes_stays_vetoed() {
+    use std::io::Write as _;
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // Main takes any dashed name as a triple: a file over the batch cap under
+    // it vetoes the whole target. The descriptor walk does not take the
+    // layout, but the veto stays.
+    let big = t.join("x86_64-not-a-target/debug");
+    fs::create_dir_all(big.join(".fingerprint")).unwrap();
+    fs::create_dir_all(big.join("build")).unwrap();
+    fs::create_dir_all(big.join("incremental/big-abcd/s")).unwrap();
+    let mut file = fs::File::create(big.join("incremental/big-abcd/s/f.bin")).unwrap();
+    let chunk = vec![0xabu8; 4 << 20];
+    for _ in 0..257 {
+        file.write_all(&chunk).unwrap();
+    }
+    file.sync_all().unwrap();
+    drop(file);
+    let mut cfg = sweep_cfg(&lab, 0, 20);
+    cfg.prune.incremental_batch_gib = 1;
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert!(plan.items.is_empty(), "{:?}", plan.items);
+    assert!(
+        matches!(&plan.action, Action::Nothing { reason } if reason.contains("larger than a batch")),
+        "{:?}",
+        plan.action
+    );
+    // Control: without the big file, the normal candidate is planned.
+    fs::remove_dir_all(big.join("incremental/big-abcd")).unwrap();
+    let plan = sweep_plan(&lab, &cfg, &t);
+    assert_eq!(plan.action, Action::Trim, "{:?}", plan.action);
+}
+
+/// A failure at the nested level of a measure keeps its exact path and
+/// cause, and leaves the whole target alone.
+fn measure_failure_keeps_path_and_cause(site: &str, cause: &str, below: usize) {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    fs::create_dir_all(t.join("debug/incremental/w-2def/s-y")).unwrap();
+    fs::write(t.join("debug/incremental/w-2def/s-y/f.bin"), b"x").unwrap();
+    let plan = plan_with_fault(&lab, &t, site);
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    let cand = t.join("debug/incremental/w-1abc");
+    let cand2 = t.join("debug/incremental/w-2def");
+    let refused = plan["refused"].as_array().unwrap();
+    assert!(
+        refused.iter().any(|r| {
+            let path = r["path"].as_str().unwrap_or("");
+            let text = r["reason"].as_str().unwrap_or("");
+            let depth = |c: &Path| {
+                Path::new(path)
+                    .strip_prefix(c)
+                    .ok()
+                    .map(|rest| rest.components().count())
+            };
+            (depth(&cand).or_else(|| depth(&cand2))).is_some_and(|d| d >= below)
+                && text.contains(cause)
+                && text.contains(site)
+        }),
+        "{plan}"
+    );
+    assert!(
+        plan["action"].to_string().contains("left alone: "),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_nested_open_failure_keeps_its_path_and_cause() {
+    measure_failure_keeps_path_and_cause("sweep-measure-open", "could not be opened", 1);
+}
+
+#[test]
+fn a_nested_list_failure_keeps_its_path_and_cause() {
+    measure_failure_keeps_path_and_cause("sweep-measure-list", "could not be listed", 1);
+}
+
+#[test]
+fn a_nested_stat_failure_keeps_its_path_and_cause() {
+    measure_failure_keeps_path_and_cause("sweep-measure-stat", "could not be read", 2);
+}
+
+#[test]
+fn a_listed_inode_that_changed_leaves_the_whole_target_alone() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    fs::create_dir_all(t.join("debug/incremental/w-2def/s-y")).unwrap();
+    fs::write(t.join("debug/incremental/w-2def/s-y/f.bin"), b"x").unwrap();
+    let plan = plan_with_fault(&lab, &t, "sweep-walk-ino");
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    assert!(
+        plan["action"].to_string().contains("left alone: "),
+        "{plan}"
+    );
+    assert!(
+        plan["refused"]
+            .to_string()
+            .contains("replaced while it was planned"),
+        "{plan}"
+    );
+    assert!(
+        !plan["refused"]
+            .to_string()
+            .contains("not found by the descriptor-anchored walk"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn an_identity_that_differs_between_the_two_walks_leaves_the_whole_target_alone() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    fs::create_dir_all(t.join("debug/incremental/w-2def/s-y")).unwrap();
+    fs::write(t.join("debug/incremental/w-2def/s-y/f.bin"), b"x").unwrap();
+    // Only the first candidate that the walk measures gets another identity:
+    // its sibling must not stay selected.
+    let plan = plan_with_fault(&lab, &t, "sweep-walk-ids#1");
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    assert!(
+        plan["action"].to_string().contains("left alone: "),
+        "{plan}"
+    );
+    assert!(
+        plan["refused"]
+            .to_string()
+            .contains("changed between the two walks"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_marker_that_only_the_second_walk_sees_leaves_the_whole_target_alone() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    // A candidate under a built-in target name, and a normal sibling.
+    let triple = t.join("x86_64-unknown-linux-gnu/debug");
+    fs::create_dir_all(triple.join(".fingerprint")).unwrap();
+    fs::create_dir_all(triple.join("build")).unwrap();
+    fs::create_dir_all(triple.join("incremental/w-3ghi/s")).unwrap();
+    fs::write(triple.join("incremental/w-3ghi/s/f.bin"), b"x").unwrap();
+    // Control: both are planned.
+    let plain = plan_with_fault(&lab, &t, "none");
+    assert_eq!(plain["items"].as_array().map(Vec::len), Some(2), "{plain}");
+    // A target-root marker that appears after main's walk (here: injected in
+    // the second walk only) is a disagreement, not a plain exclusion.
+    let plan = plan_with_fault(&lab, &t, "sweep-walk-marker");
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    // The plan's reason names the candidate and the marker reason.
+    let action = plan["action"].to_string();
+    let cand = triple.join("incremental/w-3ghi");
+    assert!(action.contains("left alone: "), "{plan}");
+    assert!(action.contains(cand.to_str().unwrap()), "{plan}");
+    assert!(action.contains("a target root of its own"), "{plan}");
+    assert!(
+        plan["refused"].as_array().unwrap().iter().any(|r| {
+            r["path"] == cand.to_str().unwrap()
+                && r["reason"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("a target root of its own"))
+        }),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_failure_at_the_candidate_itself_keeps_its_path_and_cause() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let cand = t.join("debug/incremental/w-1abc");
+    let plan = plan_with_fault(&lab, &t, "sweep-candidate-open");
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    let refused = plan["refused"].as_array().unwrap();
+    assert!(
+        refused.iter().any(|r| r["path"] == cand.to_str().unwrap()
+            && r["reason"]
+                .as_str()
+                .is_some_and(|text| text.contains("could not be opened")
+                    && text.contains("sweep-candidate-open"))),
+        "{plan}"
+    );
+    assert!(
+        !plan["refused"]
+            .to_string()
+            .contains("not found by the descriptor-anchored walk"),
+        "{plan}"
+    );
+    assert!(
+        plan["action"]
+            .to_string()
+            .contains(&format!("left alone: {}", cand.display())),
+        "{plan}"
+    );
+}
+
+#[test]
+fn the_opt_in_worker_logs_the_failing_candidate_and_its_cause() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    write_sweep_config(&lab, 0);
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(
+            "FERRIC_TEST_FAULT",
+            if cfg!(target_os = "macos") {
+                "sweep-candidate-open".to_owned()
+            } else {
+                "sweep-candidate-open,prune-any-os".to_owned()
+            },
+        );
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = fs::read_to_string(lab.sb.home().events_path()).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("\"kind\":\"prune.incremental_left_alone\""))
+        .unwrap_or_else(|| panic!("no left-alone event: {text}"));
+    assert!(line.contains("debug/incremental/w-1abc"), "{line}");
+    assert!(line.contains("could not be opened"), "{line}");
+    assert!(
+        !line.contains("not found by the descriptor-anchored walk"),
+        "{line}"
+    );
+}
+
+#[test]
+fn a_candidate_that_only_main_found_leaves_the_whole_target_alone() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    fs::create_dir_all(t.join("debug/incremental/w-2def/s-y")).unwrap();
+    fs::write(t.join("debug/incremental/w-2def/s-y/f.bin"), b"x").unwrap();
+    // The walk does not report its first candidate: the two walks disagree,
+    // so the sibling must not stay selected.
+    let plan = plan_with_fault(&lab, &t, "sweep-walk-skip#1");
+    assert!(
+        plan["items"].as_array().is_some_and(Vec::is_empty),
+        "{plan}"
+    );
+    assert!(
+        plan["action"].to_string().contains("left alone: "),
+        "{plan}"
+    );
+    assert!(
+        plan["refused"]
+            .to_string()
+            .contains("not found by the descriptor-anchored walk"),
+        "{plan}"
+    );
+}
+
+#[test]
+fn a_left_alone_target_is_logged_by_the_opt_in_worker() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    write_sweep_config(&lab, 0);
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(
+            "FERRIC_TEST_FAULT",
+            if cfg!(target_os = "macos") {
+                "sweep-walk-list".to_owned()
+            } else {
+                "sweep-walk-list,prune-any-os".to_owned()
+            },
+        );
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = fs::read_to_string(lab.sb.home().events_path()).unwrap();
+    let line = text
+        .lines()
+        .find(|l| l.contains("\"kind\":\"prune.incremental_left_alone\""))
+        .unwrap_or_else(|| panic!("no left-alone event: {text}"));
+    assert!(line.contains("left alone: "), "{line}");
+    assert!(line.contains("could not be listed"), "{line}");
+}
+
+/// Runs the plan-only or the opt-in worker once with a trace file, and
+/// gives the trace's text (nothing is selected: the idle limit is huge).
+fn worker_trace(lab: &Lab, delete: bool) -> String {
+    let trace = lab.sb.root.join(format!("trace-{delete}.txt"));
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 100000\nincremental_delete = {delete}\n",
+        lab.sb.root.join("wt").display()
+    ));
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env("FERRIC_TEST_TRACE", &trace);
+    if cfg!(not(target_os = "macos")) {
+        cmd.env("FERRIC_TEST_FAULT", "prune-any-os");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_file(lab.sb.home().root().join("prune-sweep.last"));
+    fs::read_to_string(trace).unwrap_or_default()
+}
+
+#[test]
+fn only_a_plan_only_worker_throttles_its_disk_io() {
+    assert!(ferric::sweep::throttles_io(false));
+    assert!(!ferric::sweep::throttles_io(true));
+    // The call site: the worker itself.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    assert!(
+        worker_trace(&lab, false).contains("sweep.throttled"),
+        "the plan-only worker did not throttle"
+    );
+    assert!(
+        !worker_trace(&lab, true).contains("sweep.throttled"),
+        "the opt-in worker throttled"
+    );
+}
+
+#[test]
+fn the_text_report_escapes_control_characters_in_paths() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let profile = t.join("dbg\u{1b}[2Jx");
+    fs::create_dir_all(profile.join(".fingerprint")).unwrap();
+    fs::create_dir_all(profile.join("build")).unwrap();
+    fs::create_dir_all(profile.join("incremental/w-1abc/s-x")).unwrap();
+    fs::write(profile.join("incremental/w-1abc/s-x/f.bin"), b"x").unwrap();
+    fs::create_dir_all(profile.join("incremental/bad\u{1b}[31mname")).unwrap();
+    write_sweep_config(&lab, 0);
+    let out = lab
+        .sb
+        .command(common::FERRIC)
+        .args(["prune", "--incremental"])
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains('\u{1b}'), "{text:?}");
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains("dbg")).collect();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("candidate") && l.contains("\\u{1b}")),
+        "{text}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("refused") && l.contains("\\u{1b}")),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_plan_and_the_event_show_each_candidates_files() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fill(&t);
+    let plan = sweep_plan(&lab, &sweep_cfg(&lab, 0, 0), &t);
+    let item = plan
+        .items
+        .iter()
+        .find(|i| i.path == t.join("debug/incremental/w-1abc"))
+        .unwrap_or_else(|| panic!("{:?}", plan.items));
+    assert_eq!(item.files, Some(1));
+    // The background event.
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 0\n",
+        lab.sb.root.join("wt").display()
+    ));
+    plan_only_worker(&lab);
+    let plans = w0_plans(&lab);
+    assert!(plans[0].contains("\"files\":1"), "{plans:?}");
+}

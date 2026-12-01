@@ -1,0 +1,46 @@
+# Build targets and worktree hints
+
+## Targets and worktree paths
+
+ferric keeps each worktree's build output at one stable path, `<worktree>/target`.
+It does not move a target to a new build path. A moved target passes Cargo's freshness check. Its test binaries still run the `CARGO_BIN_EXE_*` programs at the old path.
+
+For every heavy command, ferric resolves the target as Cargo does. The sources in order of priority are:
+
+1. `--target-dir`
+2. `--config build.target-dir`
+3. `CARGO_TARGET_DIR`
+4. Config files, through `cargo metadata`
+
+ferric writes a marker, `.ferric-target.json`, in the target. It registers the target under `$FERRIC_HOME/targets/`.
+
+ferric refuses the build with exit 87 in these cases:
+- The marker names a different path. The target moved or came from a copy.
+- The target belongs to a different worktree or lies outside its worktree, such as a shared `CARGO_TARGET_DIR`.
+- The target is source, contains source, or is a symlink.
+- ferric cannot resolve the target reliably. For example, the command line specifies a config but `cargo metadata` fails.
+
+`cargo install <crate>` and commands for crates with no workspace or no git checkout pass through. They take a slot. ferric does not register a target for them.
+
+## Worktree hints
+
+ferric works without worktree lifecycle hints. It reads hints from [fleet](https://github.com/unstoppableweb/fleet-rs) (`fleet wt hints --json`) or from a file that any harness can write.
+Set the file with `FERRIC_HINTS_FILE` or `[hints] file` in `$FERRIC_HOME/config.toml`. Use this fleet format:
+
+```json
+{
+  "root": "/path/where/worktrees/live",
+  "complete": true,
+  "observed_at": 1794588212689,
+  "worktrees": [
+    { "id": "wt_1", "project": "myrepo", "path": "/path/where/worktrees/live/myrepo/a", "state": "live" },
+    { "id": "wt_2", "project": "myrepo", "path": "/path/where/worktrees/live/myrepo/b", "state": "recyclable", "recyclable_since": 1794588000000 }
+  ]
+}
+```
+
+- `observed_at` and `recyclable_since` are milliseconds since the epoch.
+- `state` is `live`, `recyclable`, `surplus`, `busy`, or `failed`. ferric reads other values as `unknown`. It treats `unknown` as `live`.
+- With `complete: true`, the harness lists each worktree it owns.
+- Hints older than 10 minutes are stale.
+- Hints are advisory. ferric checks them again before it acts on them (phase 05). See the [pruning rules](pruning.md#pruning).

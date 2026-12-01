@@ -1,0 +1,45 @@
+//! The append-only event log, `$FERRIC_HOME/events.jsonl`: one JSON object per
+//! line, `{schema: 1, ts_ms, pid, kind, ...fields}`. Writing it never fails a
+//! build: every error is ignored.
+
+use std::io::Write as _;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::home::Home;
+
+/// Milliseconds since the Unix epoch (0 before it).
+#[must_use]
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Appends one event. `fields` should be a JSON object; its keys are merged
+/// after the standard ones. Errors are ignored.
+pub fn emit(home: &Home, kind: &str, fields: serde_json::Value) {
+    let mut line = serde_json::json!({
+        "schema": 1,
+        "ts_ms": now_ms(),
+        "pid": std::process::id(),
+        "kind": kind,
+    });
+    if let (Some(map), serde_json::Value::Object(extra)) = (line.as_object_mut(), fields) {
+        for (k, v) in extra {
+            map.entry(k).or_insert(v);
+        }
+    }
+    let Ok(mut text) = serde_json::to_vec(&line) else {
+        return;
+    };
+    text.push(b'\n');
+    // No directory creation: the log lives in an existing, set-up home only.
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(home.events_path())
+    {
+        // One write, so concurrent appenders don't interleave within a line.
+        let _ = file.write_all(&text);
+    }
+}

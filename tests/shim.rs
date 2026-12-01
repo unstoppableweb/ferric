@@ -1,0 +1,1715 @@
+//! The shim binary's admission and lock lifetime, end to end: critical
+//! contracts (slot correctness, the holder, nesting). Every test runs the
+//! real `ferric` shim in its own process group under a supervisor with a
+//! hard deadline and a live process cap, and kills the whole group at the
+//! end, so a regression can never run away on the machine. Fake `cargo`
+//! scripts only; no real builds.
+
+mod common;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::time::Duration;
+
+use common::{FERRIC, MAX_PROCS, Sandbox, wait_until};
+use ferric::home::Pool;
+use ferric::slots;
+
+#[test]
+fn capacity_one_serializes_heavy_builds() {
+    let sb = Sandbox::new(
+        1,
+        r#"echo "start $$" >> "$LOG"; sleep 1; echo "end $$" >> "$LOG""#,
+    );
+    let mut a = sb.cargo(&["build"], &[]);
+    assert!(wait_until(Duration::from_secs(15), || sb.log_lines().len() == 1));
+    let mut b = sb.cargo(&["build"], &[]);
+    assert!(
+        wait_until(Duration::from_secs(15), || sb.waiting() == 1),
+        "second build not waiting"
+    );
+    assert_eq!(a.wait(), Some(0));
+    assert_eq!(b.wait(), Some(0));
+    let lines = sb.log_lines();
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert!(
+        lines[0].starts_with("start") && lines[1].starts_with("end"),
+        "overlap: {lines:?}"
+    );
+    assert!(a.max_live < MAX_PROCS && b.max_live < MAX_PROCS);
+}
+
+#[test]
+fn nested_heavy_cargo_at_capacity_one_completes() {
+    // The outer build runs `cargo build` again, as a build script or test
+    // would: it must run under the outer slot, not deadlock waiting for it.
+    let sb = Sandbox::new(
+        1,
+        r#"echo "pass $NESTED" >> "$LOG"
+if [ -z "$NESTED" ]; then NESTED=1 cargo build; exit $?; fi
+exit 0"#,
+    );
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(0));
+    assert_eq!(sb.log_lines(), vec!["pass ", "pass 1"]);
+}
+
+#[test]
+fn forged_or_stale_slot_held_takes_a_slot() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    for forged in ["1", "0", "999999:1", &format!("{}:1", std::process::id())] {
+        let held = sb.hold_build_slot();
+        let mut run = sb.cargo(&["build"], &[("FERRIC_SLOT_HELD", forged)]);
+        assert!(
+            wait_until(Duration::from_secs(15), || sb.waiting() == 1),
+            "FERRIC_SLOT_HELD={forged} skipped admission"
+        );
+        assert!(
+            sb.log_lines().is_empty(),
+            "built without a slot with {forged}"
+        );
+        drop(held);
+        assert_eq!(run.wait(), Some(0));
+        fs::remove_file(sb.log()).unwrap();
+    }
+}
+
+#[test]
+fn aliases_and_external_subcommands_take_a_slot() {
+    let sb = Sandbox::new(1, r#"echo "ran $1" >> "$LOG""#);
+    for sub in ["xtask", "hack"] {
+        let held = sb.hold_build_slot();
+        let mut run = sb.cargo(&[sub, "ci"], &[]);
+        assert!(
+            wait_until(Duration::from_secs(15), || sb.waiting() == 1),
+            "`cargo {sub}` took no slot"
+        );
+        drop(held);
+        assert_eq!(run.wait(), Some(0));
+    }
+    // Light commands don't wait.
+    let held = sb.hold_build_slot();
+    let mut run = sb.cargo(&["metadata"], &[]);
+    assert_eq!(run.wait(), Some(0));
+    drop(held);
+}
+
+#[test]
+fn missing_or_zero_capacity_fails_closed() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let capacity = sb.pool(Pool::Build).join("capacity");
+    fs::remove_file(&capacity).unwrap();
+    assert_eq!(sb.cargo(&["build"], &[]).wait(), Some(70));
+    fs::write(&capacity, "0").unwrap();
+    assert_eq!(sb.cargo(&["build"], &[]).wait(), Some(70));
+    assert!(sb.log_lines().is_empty(), "a build ran without its slot");
+}
+
+#[test]
+fn build_child_holds_no_lock_fd() {
+    // The build and a grandchild outlive both the shim and the holder: the
+    // slot must be free then, which proves cargo never got the lock fds.
+    let sb = Sandbox::new(
+        1,
+        r#"sleep 30 & echo "grandchild $!" >> "$LOG"; echo "child $$" >> "$LOG"; wait"#,
+    );
+    let run = sb.cargo(&["build"], &[]);
+    assert!(wait_until(Duration::from_secs(15), || sb.log_lines().len() == 2));
+    let shim = run.pgid;
+    let ferric_id = fs::metadata(FERRIC)
+        .map(|m| {
+            (
+                std::os::unix::fs::MetadataExt::dev(&m),
+                std::os::unix::fs::MetadataExt::ino(&m),
+            )
+        })
+        .unwrap();
+    // Each found by identity, read before and after its executable is
+    // checked (the same process throughout).
+    let holders: Vec<_> = ferric::procinfo::descendants(shim)
+        .into_iter()
+        .filter_map(|p| {
+            let before = common::found(p)?;
+            (ferric::procinfo::exe_id(p) == Some(ferric_id) && common::found(p) == Some(before))
+                .then_some(before)
+        })
+        .collect();
+    assert_eq!(holders.len(), 1, "expected one holder, got {holders:?}");
+    common::send(&holders[0], libc::SIGKILL);
+    run.signal(libc::SIGKILL);
+    let pool = sb.pool(Pool::Build);
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            slots::try_acquire(&pool, &slots::Entry::current("build", "probe"))
+                .unwrap()
+                .is_some()
+        }),
+        "the slot stayed held after the shim and holder died: the build inherited a lock fd"
+    );
+    drop(run);
+}
+
+#[test]
+fn env_stripping_heavy_loop_is_refused_not_deadlocked() {
+    // A hop that strips the environment loses any marker: nesting must come
+    // from the slot records, so the loop recurses under the outer slot and
+    // the ancestor count stops it, instead of deadlocking on that slot. The
+    // injected free space is kept: nested builds meet the refuse floor, and
+    // the host's own free space must not decide this test.
+    let sb = Sandbox::new(
+        1,
+        r#"exec env -i HOME="$HOME" PATH="$PATH" FERRIC_HOME="$FERRIC_HOME" LOG="$LOG" FERRIC_TEST_FREE_BYTES="$FERRIC_TEST_FREE_BYTES" cargo "$@""#,
+    );
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(
+        run.wait(),
+        Some(86),
+        "env-stripping heavy loop was not refused"
+    );
+    assert!(run.max_live < MAX_PROCS);
+}
+
+#[test]
+fn light_ancestor_does_not_lend_a_slot() {
+    // `cargo metadata` holds no slot, so a heavy cargo it starts must take
+    // one: with the only slot held by the test, it waits.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = metadata ]; then cargo build; exit $?; fi
+echo built >> "$LOG""#,
+    );
+    let held = sb.hold_build_slot();
+    let mut run = sb.cargo(&["metadata"], &[]);
+    assert!(
+        wait_until(Duration::from_secs(15), || sb.waiting() == 1),
+        "a build under a light ancestor skipped admission"
+    );
+    assert!(sb.log_lines().is_empty());
+    drop(held);
+    assert_eq!(run.wait(), Some(0));
+    assert_eq!(sb.log_lines(), vec!["built"]);
+}
+
+#[test]
+fn unwritable_slot_record_fails_closed() {
+    // A nested cargo is recognized by its parent's slot record, so a slot
+    // whose record can't be written must not admit a build.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let slot = sb.pool(Pool::Build).join("slot-0");
+    fs::set_permissions(&slot, fs::Permissions::from_mode(0o444)).unwrap();
+    assert_eq!(sb.cargo(&["build"], &[]).wait(), Some(70));
+    assert!(
+        sb.log_lines().is_empty(),
+        "a build ran without a recorded slot"
+    );
+    fs::set_permissions(&slot, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
+#[test]
+fn nested_cargo_of_an_orphaned_build_does_not_deadlock() {
+    // The shim dies mid-build; the holder keeps the slot for the build. A
+    // nested heavy cargo the build then runs must be recognized through the
+    // build child named in the slot record, not wait for its own slot.
+    let sb = Sandbox::new(
+        1,
+        r#"echo "ready ${NESTED:-outer}" >> "$LOG"
+while [ ! -f "$GO" ]; do sleep 0.05; done
+if [ -z "$NESTED" ]; then NESTED=1 cargo build; echo "nested rc=$?" >> "$LOG"; fi
+exit 0"#,
+    );
+    let go = sb.root.join("go");
+    let run = sb.cargo(&["build"], &[("GO", go.to_str().unwrap())]);
+    assert!(wait_until(Duration::from_secs(15), || sb.log_lines()
+        == ["ready outer"]));
+    run.signal(libc::SIGKILL);
+    // Reap it, as its real parent would at once: the orphaned case, not a
+    // lingering zombie.
+    let mut run = run;
+    assert!(wait_until(Duration::from_secs(5), || run
+        .exited()
+        .is_some()));
+    run.reap();
+    fs::write(&go, "").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(10), || sb
+            .log_lines()
+            .iter()
+            .any(|l| l == "nested rc=0")),
+        "the orphaned build's nested cargo blocked: {:?}",
+        sb.log_lines()
+    );
+    drop(run);
+}
+
+#[test]
+fn nested_build_keeps_the_slot_after_its_lender_exits() {
+    // The outer build starts a nested build in the background and exits as
+    // soon as it runs. The nested build claimed the outer slot before it
+    // ran, so an unrelated build must wait until the nested one ends.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ -n "$NESTED" ]; then echo "nested start" >> "$LOG"; sleep 1.5; echo "nested end" >> "$LOG"; exit 0; fi
+if [ -n "$OTHER" ]; then echo "other ran" >> "$LOG"; exit 0; fi
+NESTED=1 cargo build &
+while ! grep -q "nested start" "$LOG" 2>/dev/null; do sleep 0.05; done
+exit 0"#,
+    );
+    let mut outer = sb.cargo(&["build"], &[]);
+    assert_eq!(outer.wait(), Some(0));
+    assert!(sb.log_lines().contains(&"nested start".to_owned()));
+    let mut other = sb.cargo(&["build"], &[("OTHER", "1")]);
+    assert_eq!(other.wait(), Some(0));
+    let lines = sb.log_lines();
+    let end = lines.iter().position(|l| l == "nested end");
+    let ran = lines.iter().position(|l| l == "other ran");
+    assert!(
+        end.is_some() && ran.is_some() && end < ran,
+        "an unrelated build ran while the nested build still held the slot: {lines:?}"
+    );
+}
+
+#[test]
+fn nested_breadth_is_capped() {
+    // `max_nested = 2`: a build starting three nested builds at once gets
+    // two of them run under its slot and the third refused (exit 86). The
+    // nested builds hold their claims until the test releases them, so the
+    // third always arrives while two claims live.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ -n "$NESTED" ]; then touch "$LOG.n$NESTED"; n=0; while [ ! -f "$LOG.release" ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n+1)); done; exit 0; fi
+for i in 1 2 3; do (NESTED=$i cargo build; echo "rc $?" >> "$LOG") & done
+wait
+exit 0"#,
+    );
+    sb.config("[shim]\nmax_nested = 2\n");
+    let mut run = sb.cargo(&["build"], &[]);
+    let marker =
+        |suffix: &str| std::path::PathBuf::from(format!("{}.{suffix}", sb.log().display()));
+    let claimed = || {
+        (1..=3)
+            .filter(|i| marker(&format!("n{i}")).exists())
+            .count()
+    };
+    assert!(
+        wait_until(Duration::from_secs(15), || claimed() == 3
+            || sb.log_lines().iter().any(|l| l == "rc 86")),
+        "the nested builds never started"
+    );
+    fs::write(marker("release"), "").unwrap();
+    assert_eq!(run.wait(), Some(0));
+    let mut codes: Vec<String> = sb.log_lines();
+    codes.sort();
+    assert_eq!(
+        codes,
+        vec!["rc 0", "rc 0", "rc 86"],
+        "breadth cap not enforced"
+    );
+    assert!(run.max_live < MAX_PROCS);
+}
+
+#[test]
+fn incomplete_ancestor_count_is_refused() {
+    // The ancestor count is the backstop a hop can't reset: without it the
+    // shim refuses, even with a valid FERRIC_SHIM_DEPTH of 0.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let mut run = sb.cargo(
+        &["metadata"],
+        &[
+            ("FERRIC_TEST_FAULT", "ancestors-error"),
+            ("FERRIC_SHIM_DEPTH", "0"),
+        ],
+    );
+    assert_eq!(run.wait(), Some(86));
+    assert!(run.stderr().contains("can't be counted"));
+    // Ancestors whose executable can't be identified count as ferric: with
+    // max_depth 2, the test's own ancestors (at least two) reach it.
+    sb.config("[shim]\nmax_depth = 2\n");
+    let mut run = sb.cargo(&["metadata"], &[("FERRIC_TEST_FAULT", "ancestors-unknown")]);
+    assert_eq!(run.wait(), Some(86));
+    assert!(run.stderr().contains("count as ferric"));
+    assert!(sb.log_lines().is_empty(), "a refused cargo ran");
+    // Control: identified ancestors (none of them ferric) proceed.
+    assert_eq!(sb.cargo(&["metadata"], &[]).wait(), Some(0));
+}
+
+#[test]
+fn holder_keeps_the_slot_through_inspection_errors() {
+    // The shim dies mid-build; the holder must keep the slot until it has
+    // positive evidence the build is gone. While every inspection fails, the
+    // slot stays held even after the build exits; then it is released.
+    let sb = Sandbox::new(1, r#"echo started >> "$LOG"; sleep 1; echo done >> "$LOG""#);
+    let errors_until = common::now_ms() + 8000;
+    let fault = format!("inspect-error:{errors_until}");
+    let run = sb.cargo(&["build"], &[("FERRIC_TEST_FAULT", &fault)]);
+    assert!(wait_until(Duration::from_secs(15), || sb.log_lines().len() == 1));
+    run.signal(libc::SIGKILL);
+    let pool = sb.pool(Pool::Build);
+    let free = || {
+        slots::try_acquire(&pool, &slots::Entry::current("build", "probe"))
+            .unwrap()
+            .is_some()
+    };
+    // The build is over, but the holder can't prove it.
+    assert!(wait_until(Duration::from_secs(15), || sb.log_lines().len() == 2));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        common::now_ms() < errors_until,
+        "the test ran too slowly to check"
+    );
+    assert!(
+        !free(),
+        "the holder released the slot on an inspection error"
+    );
+    assert!(
+        wait_until(Duration::from_secs(12), free),
+        "the holder kept the slot after the build was provably gone"
+    );
+    drop(run);
+}
+
+#[test]
+fn inherited_sigchld_ignore_keeps_the_build_waitable() {
+    // With SIGCHLD ignored, the kernel would reap the build at exit: the
+    // shim must still see its real exit status.
+    let sb = Sandbox::new(1, "exit 3");
+    let mut cmd = sb.command("/usr/bin/perl");
+    cmd.args(["-e", "$SIG{CHLD} = 'IGNORE'; exec @ARGV or die"])
+        .arg(sb.root.join("home/bin/cargo"))
+        .arg("build");
+    let mut run = common::Supervised::spawn(cmd);
+    assert_eq!(run.wait(), Some(3), "{}", run.stderr());
+}
+
+#[test]
+fn a_child_abandoned_after_a_mask_failure_never_blocks_forwarding() {
+    // Restoring the signal mask after the fork fails (injected). The child
+    // is abandoned through the usual path, outside the lifecycle lock:
+    // paused there with the child still alive and blocked, a cancel sent to
+    // the shim is taken by the forwarder at once.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let trace = sb.root.join("trace");
+    let spec = format!("abandon.before-wait:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("FERRIC_TEST_FAULT", "mask-restore"),
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+        ],
+    );
+    let locked = |trace: &std::path::Path| {
+        fs::read_to_string(trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.ends_with(" forward.locked"))
+            .count()
+    };
+    at_pause(&pauses, "abandon.before-wait", || {
+        let before = locked(&trace);
+        run.signal(libc::SIGTERM);
+        assert!(
+            wait_until(Duration::from_secs(5), || locked(&trace) > before),
+            "the forwarder couldn't take the lifecycle lock while a child was being abandoned"
+        );
+    });
+    assert_eq!(run.wait(), Some(70));
+    let stderr = run.stderr();
+    assert!(stderr.contains("signal mask"), "{stderr}");
+    assert!(sb.log_lines().is_empty(), "an abandoned build ran");
+}
+
+#[test]
+fn launch_failures_are_reported() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    // A failed setup step in the forked child: 70 and the stage, not a bare
+    // 127, and the build never runs.
+    for (fault, needle) in [
+        ("child-setup", "before exec"),
+        ("mask-restore", "signal mask"),
+        ("signals-install", "signal forwarding"),
+    ] {
+        let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_FAULT", fault)]);
+        assert_eq!(run.wait(), Some(70), "{fault}");
+        let stderr = run.stderr();
+        assert!(stderr.contains(needle), "{fault}: {stderr}");
+    }
+    assert!(
+        sb.log_lines().is_empty(),
+        "a build ran after a failed launch"
+    );
+    // The forwarder failing mid-build says so; the build still finishes.
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_FAULT", "forwarder-error")]);
+    assert_eq!(run.wait(), Some(0));
+    assert!(run.stderr().contains("signal forwarding stopped"));
+}
+
+/// Holds `slot` of the build pool as the test, with a record that names
+/// this test process as the build child the slot is held for.
+fn hold_slot_for_this_test(sb: &Sandbox, slot: usize) -> fs::File {
+    hold_slot_for_this_test_with_holder(sb, slot, slots::HolderId::default())
+}
+
+/// As [`hold_slot_for_this_test`], with `holder` recorded as its holder.
+fn hold_slot_for_this_test_with_holder(
+    sb: &Sandbox,
+    slot: usize,
+    holder: slots::HolderId,
+) -> fs::File {
+    let me = i32::try_from(std::process::id()).unwrap();
+    let mut entry = slots::Entry::current("build", "test-holder");
+    entry.holder = holder;
+    entry.child_pid = std::process::id();
+    entry.child_start = ferric::procinfo::start_time(me).unwrap();
+    let path = sb.pool(Pool::Build).join(format!("slot-{slot}"));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+    file.try_lock().unwrap();
+    slots::write_record(&file, &entry).unwrap();
+    file
+}
+
+#[test]
+fn a_forged_slot_beyond_the_pool_lends_nothing() {
+    // A locked `slot-99` (the pool never had 100 slots) whose record names
+    // a real ancestor of the shim (this test) as the build child: nesting
+    // must ignore it, so the build waits for the real slot.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let real = sb.hold_build_slot();
+    let forged = hold_slot_for_this_test(&sb, 99);
+    // Non-canonical names of slot 0 are never read either.
+    let mut aliases = Vec::new();
+    for name in ["slot-00", "slot-+0"] {
+        let me = i32::try_from(std::process::id()).unwrap();
+        let mut entry = slots::Entry::current("build", "forger");
+        entry.child_pid = std::process::id();
+        entry.child_start = ferric::procinfo::start_time(me).unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(sb.pool(Pool::Build).join(name))
+            .unwrap();
+        file.try_lock().unwrap();
+        slots::write_record(&file, &entry).unwrap();
+        aliases.push(file);
+    }
+    let mut run = sb.cargo(&["build"], &[]);
+    assert!(
+        wait_until(Duration::from_secs(15), || sb.waiting() == 1),
+        "a forged out-of-range slot record lent its slot"
+    );
+    assert!(sb.log_lines().is_empty());
+    drop(real);
+    assert_eq!(run.wait(), Some(0));
+    drop(forged);
+}
+
+#[test]
+fn nesting_that_cannot_be_decided_fails_closed() {
+    // A held slot names an ancestor whose identity can't be read: the shim
+    // can't tell whether it nests, and waiting could deadlock on its own
+    // ancestor's slot. It exits 70 instead.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let held = hold_slot_for_this_test(&sb, 0);
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_FAULT", "inspect-error")]);
+    assert_eq!(run.wait(), Some(70));
+    let stderr = run.stderr();
+    assert!(stderr.contains("can't tell"), "{stderr}");
+    assert!(
+        sb.log_lines().is_empty(),
+        "a build ran without a decided slot"
+    );
+    drop(held);
+
+    // A live, recorded holder: the record names an ancestor, and its holder
+    // is a real process that passes verification (argv0 `ferric-holder` for
+    // macOS's check; on Linux its executable inode is recorded).
+    use std::os::unix::process::CommandExt as _;
+    let mut holder = std::process::Command::new("/bin/sleep")
+        .arg0(ferric::holder::HOLDER_ARGV0)
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let holder_pid = i32::try_from(holder.id()).unwrap();
+    let recorded = slots::HolderId::of(holder_pid).unwrap();
+    // Control: as recorded, the holder verifies, so the build nests under
+    // the slot and runs.
+    let held = hold_slot_for_this_test_with_holder(&sb, 0, recorded);
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(sb.log_lines(), vec!["ran"], "the control didn't nest");
+    drop(held);
+    fs::remove_file(sb.log()).unwrap();
+    // Inspecting it fails: "can't be inspected". Another process identity
+    // (same pid and start, another unique id or executable): it isn't the
+    // recorded holder. Each case fails closed, for its own reason.
+    let other = slots::HolderId {
+        uniq: recorded.uniq ^ 1,
+        exe: (recorded.exe.0, recorded.exe.1 ^ 1),
+        ..recorded
+    };
+    let not_it = if cfg!(target_os = "macos") {
+        "isn't the recorded holder"
+    } else {
+        "doesn't run the recorded holder"
+    };
+    for (fault, id, why) in [
+        ("inspect-error", recorded, "can't be inspected"),
+        ("", other, not_it),
+    ] {
+        let held = hold_slot_for_this_test_with_holder(&sb, 0, id);
+        let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_FAULT", fault)]);
+        assert_eq!(run.wait(), Some(70), "{why}");
+        let stderr = run.stderr();
+        assert!(stderr.contains("can't tell"), "{why}: {stderr}");
+        assert!(stderr.contains(why), "{why}: {stderr}");
+        assert!(sb.log_lines().is_empty(), "{why}: a build ran");
+        drop(held);
+    }
+    let _ = ferric::sig::kill_child(&mut holder);
+    let _ = holder.wait();
+}
+
+#[test]
+fn an_ancestor_whose_identity_cant_be_read_never_makes_a_nested_build_wait() {
+    // The outer build holds the only slot and starts a nested build. The
+    // nested shim walks its ancestor chain, but every ancestor's start time
+    // fails to read (injected). The outer slot's record then names an
+    // ancestor it can't confirm: unknown, not a non-match, so the nested
+    // build exits 70 instead of waiting forever on its own ancestor's slot.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ -n "$NESTED" ]; then echo "nested ran" >> "$LOG"; exit 0; fi
+FERRIC_TEST_FAULT=ancestry-start-error NESTED=1 cargo build
+echo "rc $?" >> "$LOG"
+exit 0"#,
+    );
+    let mut outer = sb.cargo(&["build"], &[]);
+    assert_eq!(outer.wait(), Some(0), "{}", outer.stderr());
+    assert_eq!(sb.log_lines(), vec!["rc 70"]);
+    let stderr = outer.stderr();
+    assert!(stderr.contains("identity can't be read"), "{stderr}");
+}
+
+#[test]
+fn a_transient_ancestry_fault_still_lets_a_nested_build_nest() {
+    // The outer build holds the only slot; its nested build's first three
+    // reads of an ancestor's start time fail (injected at the read), then
+    // work again. The retry outlasts them, so the nested build nests and
+    // runs instead of exiting 70.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ -n "$NESTED" ]; then echo "nested ran" >> "$LOG"; exit 0; fi
+FERRIC_TEST_FAULT="ancestry-start-error#3" NESTED=1 cargo build
+echo "rc $?" >> "$LOG"
+exit 0"#,
+    );
+    let mut outer = sb.cargo(&["build"], &[]);
+    assert_eq!(outer.wait(), Some(0), "{}", outer.stderr());
+    assert_eq!(
+        sb.log_lines(),
+        vec!["nested ran", "rc 0"],
+        "a nested build failed on a transient ancestry fault"
+    );
+}
+
+/// The trace markers of the process that wrote `marker`, in order.
+fn trace_of(path: &std::path::Path, marker: &str) -> Vec<String> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<(&str, &str)> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, ' ');
+            let _when = fields.next()?;
+            Some((fields.next()?, fields.next()?))
+        })
+        .collect();
+    let Some(&(pid, _)) = lines.iter().find(|(_, m)| *m == marker) else {
+        return Vec::new();
+    };
+    lines
+        .iter()
+        .filter(|(p, _)| *p == pid)
+        .map(|(_, m)| (*m).to_owned())
+        .collect()
+}
+
+#[test]
+fn a_failing_holder_verification_is_retried_outside_the_ledger() {
+    // The outer build holds the only slot; its nested build's first three
+    // reads of the outer holder's identity fail (injected at the read).
+    // The nesting decision is retried, each retry a fresh ledger section
+    // that verifies the holder again, with the backoff taken outside the
+    // ledger: the nested build nests and runs instead of exiting 70.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ -n "$NESTED" ]; then echo "nested ran" >> "$LOG"; exit 0; fi
+FERRIC_TEST_FAULT="holder-verify#3" FERRIC_TEST_TRACE="$TRACE" NESTED=1 cargo build
+echo "rc $?" >> "$LOG"
+exit 0"#,
+    );
+    let trace = sb.root.join("trace");
+    let mut outer = sb.cargo(&["build"], &[("TRACE", trace.to_str().unwrap())]);
+    assert_eq!(outer.wait(), Some(0), "{}", outer.stderr());
+    assert_eq!(
+        sb.log_lines(),
+        vec!["nested ran", "rc 0"],
+        "a nested build failed on a transient holder verification"
+    );
+    let markers = trace_of(&trace, "admit.unknown-retry");
+    let retries = markers
+        .iter()
+        .filter(|m| *m == "admit.unknown-retry")
+        .count();
+    assert_eq!(retries, 3, "{markers:?}");
+    let mut held = false;
+    for marker in &markers {
+        match marker.as_str() {
+            "ledger.acquired" => held = true,
+            "ledger.released" => held = false,
+            "admit.unknown-retry" => assert!(!held, "a retry waited under the ledger: {markers:?}"),
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_holder_that_never_verifies_still_fails_closed() {
+    // Every read of the outer holder's identity fails: once the retries
+    // are spent, the nested build refuses (exit 70) rather than wait on
+    // what may be its own ancestor's slot.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ -n "$NESTED" ]; then echo "nested ran" >> "$LOG"; exit 0; fi
+FERRIC_TEST_FAULT="holder-verify" NESTED=1 cargo build
+echo "rc $?" >> "$LOG"
+exit 0"#,
+    );
+    let mut outer = sb.cargo(&["build"], &[]);
+    assert_eq!(outer.wait(), Some(0), "{}", outer.stderr());
+    assert_eq!(sb.log_lines(), vec!["rc 70"]);
+}
+
+#[test]
+fn a_stopped_holder_at_registration_never_hangs_the_shim() {
+    // The holder is stopped (SIGSTOP) before the shim registers the build
+    // with it. Registration times out: the build, not yet started, is
+    // abandoned, the holder is killed (freeing the slot), and the shim
+    // exits 70 instead of hanging with the slot held.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("holder.before-register:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_HOLDER_REPLY_MS", "1000"),
+        ],
+    );
+    let shim = run.pgid;
+    at_pause(&pauses, "holder.before-register", || {
+        let holder = common::holder_of(shim).expect("the build's holder");
+        common::send(&holder, libc::SIGSTOP);
+    });
+    let started = std::time::Instant::now();
+    assert_eq!(run.wait(), Some(70), "{}", run.stderr());
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(
+        sb.log_lines().is_empty(),
+        "a build ran without a registered holder"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || slots::usage(
+            &sb.pool(Pool::Build)
+        )
+        .is_ok_and(|u| u.held.is_empty())),
+        "the stopped holder kept the slot"
+    );
+}
+
+#[test]
+fn a_stopped_holder_at_release_never_hangs_the_shim() {
+    // The holder is stopped while the build runs. When the build ends, the
+    // shim's release times out, kills the holder (freeing the slot) and ends
+    // with the build's status instead of hanging.
+    let sb = Sandbox::new(
+        1,
+        r#"echo started >> "$LOG"
+while [ ! -f "$LOG.go" ]; do sleep 0.05; done
+exit 3"#,
+    );
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_HOLDER_REPLY_MS", "1000")]);
+    assert!(wait_until(Duration::from_secs(15), || sb
+        .log_lines()
+        .contains(&"started".to_owned())));
+    let holder = common::holder_of(run.pgid).expect("the build's holder");
+    common::send(&holder, libc::SIGSTOP);
+    fs::write(format!("{}.go", sb.log().display()), "").unwrap();
+    let started = std::time::Instant::now();
+    let code = run.wait();
+    let stderr = run.stderr();
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    // Stopped is not dead: the shim must not take it for an early death.
+    assert!(
+        !stderr.contains("died"),
+        "a stopped holder was reported dead: {stderr}"
+    );
+    // The holder had to be killed: the shim says so.
+    assert!(
+        stderr.contains("wasn't released cleanly"),
+        "a holder that had to be killed went unreported: {stderr}"
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), || slots::usage(
+            &sb.pool(Pool::Build)
+        )
+        .is_ok_and(|u| u.held.is_empty())),
+        "the stopped holder kept the slot"
+    );
+}
+
+#[test]
+fn an_orphaned_slot_is_visible_and_released_only_once_its_build_is_gone() {
+    // The shim is SIGKILLed mid-build and left unreaped (a zombie, as when
+    // its parent doesn't wait for it): its holder keeps the slot for the
+    // build, and `ferric slots` still shows the record, the build and the
+    // holder. Releasing is refused while the build runs. Then the holder is
+    // stopped and the build ends, leaving an orphaned holder: the listing
+    // offers `--release`, which kills it (verified by identity), and the
+    // slot frees, its file intact.
+    let sb = Sandbox::new(
+        1,
+        r#"echo started >> "$LOG"
+while [ ! -f "$LOG.go" ]; do sleep 0.05; done
+exit 0"#,
+    );
+    let run = sb.cargo(&["build"], &[]);
+    assert!(wait_until(Duration::from_secs(15), || sb
+        .log_lines()
+        .contains(&"started".to_owned())));
+    let shim = run.pgid;
+    let holder = common::holder_of(shim).expect("the build's holder");
+    let shim_start = ferric::procinfo::start_time(shim).expect("the shim's start time");
+    run.signal(libc::SIGKILL);
+    // Never reaped until the test ends: the shim stays a zombie throughout.
+    assert!(wait_until(Duration::from_secs(5), || matches!(
+        ferric::procinfo::status(shim, shim_start),
+        ferric::procinfo::Status::Zombie
+    )));
+    let listing = || {
+        let out = sb
+            .command(FERRIC)
+            .arg("slots")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let report = || {
+        let out = sb
+            .command(FERRIC)
+            .args(["slots", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let all: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "{e}: {:?} {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["pool"] == "build")
+            .unwrap()["held"][0]
+            .clone()
+    };
+    assert!(wait_until(Duration::from_secs(5), || report()["shim"] == "ended"));
+    let held = report();
+    assert_eq!(held["build"], "running", "{held}");
+    assert_eq!(held["holder_verified"], true, "{held}");
+    assert!(
+        held["child_pid"].as_u64().unwrap_or(0) > 0,
+        "the record was hidden: {held}"
+    );
+    let release = || {
+        sb.command(FERRIC)
+            .args(["slots", "--release", "build", "0"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap()
+    };
+    let refused = release();
+    assert!(
+        !refused.status.success(),
+        "a running build's slot was released"
+    );
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("may still run"));
+    let text = listing();
+    assert!(
+        text.contains("end pid") && !text.contains("--release"),
+        "{text}"
+    );
+    // Orphan the holder: stop it, then let the build end.
+    common::send(&holder, libc::SIGSTOP);
+    fs::write(format!("{}.go", sb.log().display()), "").unwrap();
+    assert!(wait_until(Duration::from_secs(5), || report()["build"] == "ended"));
+    let text = listing();
+    assert!(text.contains("ferric slots --release build 0"), "{text}");
+    // A pool from a newer ferric is refused before its record is read.
+    let format = sb.pool(Pool::Build).join("format");
+    let ours = fs::read_to_string(&format).ok();
+    fs::write(&format, "999\n").unwrap();
+    let refused = release();
+    assert!(
+        !refused.status.success(),
+        "a newer pool's slot was released"
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("newer ferric"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    match ours {
+        Some(text) => fs::write(&format, text).unwrap(),
+        None => fs::remove_file(&format).unwrap(),
+    }
+    // The release takes no ledger: it works while another process holds it.
+    let ledger = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sb.pool(Pool::Build).join("ledger.lock"))
+        .unwrap();
+    ledger.lock().unwrap();
+    let released = release();
+    assert!(
+        released.status.success(),
+        "{}",
+        String::from_utf8_lossy(&released.stderr)
+    );
+    ledger.unlock().unwrap();
+    assert!(
+        slots::usage(&sb.pool(Pool::Build)).is_ok_and(|u| u.held.is_empty()),
+        "the slot is still held"
+    );
+    assert!(
+        sb.pool(Pool::Build).join("slot-0").exists(),
+        "the slot file was deleted"
+    );
+}
+
+/// Whether the process tracing to `trace` is blocked on a ledger: its latest
+/// ledger event is an exclusive `ledger.waiting`.
+fn ledger_blocked(trace: &std::path::Path) -> bool {
+    fs::read_to_string(trace)
+        .unwrap_or_default()
+        .lines()
+        .rfind(|l| l.contains(" ledger."))
+        .is_some_and(|l| l.ends_with(" ledger.waiting"))
+}
+
+/// Pause points: waits until `point` under `dir` is reached, runs
+/// `meanwhile`, then releases it.
+fn at_pause(dir: &std::path::Path, point: &str, meanwhile: impl FnOnce()) {
+    assert!(
+        wait_until(Duration::from_secs(20), || dir
+            .join(format!("{point}.reached"))
+            .exists()),
+        "pause point {point} was never reached"
+    );
+    meanwhile();
+    fs::write(dir.join(format!("{point}.go")), "").unwrap();
+}
+
+fn pid_in(path: &std::path::Path) -> Option<i32> {
+    fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+#[test]
+fn a_slot_handed_to_a_new_owner_lends_nothing_from_its_old_record() {
+    // The lender's shim and holder die while its build child C lives on, so
+    // the slot frees with C's record still in it. A new owner takes the slot
+    // and is paused mid-section, before it rewrites the record. A nested
+    // build under C decides meanwhile: it must wait for the ledger, then see
+    // the new owner's record (no match), and wait for the slot, never run
+    // alongside the new owner.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ -n "$OTHER" ]; then echo "other start" >> "$LOG"; sleep 1; echo "other end" >> "$LOG"; exit 0; fi
+if [ -n "$NESTED" ]; then echo "nested start" >> "$LOG"; exit 0; fi
+(NESTED=1 FERRIC_TEST_PAUSE="nest.before-decide:$PAUSES" FERRIC_TEST_TRACE="$NTRACE" cargo build; echo "nested rc $?" >> "$LOG") &
+n=0; while ! grep -q "nested rc" "$LOG" 2>/dev/null && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done
+exit 0"#,
+    );
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    // Only the nested shim writes this trace.
+    let ntrace = sb.root.join("nested-trace");
+    let lender = sb.cargo(
+        &["build"],
+        &[
+            ("PAUSES", pauses.to_str().unwrap()),
+            ("NTRACE", ntrace.to_str().unwrap()),
+        ],
+    );
+    at_pause(&pauses, "nest.before-decide", || {
+        // Kill the lender's holder, then its shim: the slot frees while its
+        // build child (the nested build's ancestor) lives on.
+        let shim = lender.pgid;
+        let holder = common::holder_of(shim).expect("the lender's holder");
+        common::send(&holder, libc::SIGKILL);
+        lender.signal(libc::SIGKILL);
+        assert!(wait_until(Duration::from_secs(5), || {
+            slots::usage(&sb.pool(Pool::Build)).is_ok_and(|u| u.held.is_empty())
+        }));
+        let owner_pauses = sb.root.join("owner-pauses");
+        fs::create_dir_all(&owner_pauses).unwrap();
+        let spec = format!("admit.after-slot-lock:{}", owner_pauses.display());
+        let other = sb.cargo(&["build"], &[("OTHER", "1"), ("FERRIC_TEST_PAUSE", &spec)]);
+        assert!(wait_until(Duration::from_secs(15), || owner_pauses
+            .join("admit.after-slot-lock.reached")
+            .exists()));
+        // Release the nested build into the held ledger, then, once it is
+        // seen blocked there (its latest ledger event a wait), the owner.
+        std::mem::forget(other);
+        fs::write(pauses.join("nest.before-decide.go"), "").unwrap();
+        assert!(
+            wait_until(Duration::from_secs(10), || ledger_blocked(&ntrace)),
+            "the nested build never waited on the ledger the new owner holds"
+        );
+        fs::write(owner_pauses.join("admit.after-slot-lock.go"), "").unwrap();
+    });
+    assert!(
+        wait_until(Duration::from_secs(20), || sb
+            .log_lines()
+            .iter()
+            .any(|l| l.starts_with("nested rc"))),
+        "the nested build never finished: {:?}",
+        sb.log_lines()
+    );
+    let lines = sb.log_lines();
+    let other_end = lines.iter().position(|l| l == "other end");
+    let nested_start = lines.iter().position(|l| l == "nested start");
+    assert!(
+        other_end.is_some() && nested_start.is_some() && other_end < nested_start,
+        "the nested build ran alongside the slot's new owner: {lines:?}"
+    );
+    drop(lender);
+}
+
+#[test]
+fn after_the_holder_dies_early_the_build_is_still_cancelled_and_ends_cleanly() {
+    // The holder is killed mid-build: the shim reaps it (its handle is never
+    // waited on again) and says so. A cancel afterwards still reaches the
+    // build, and the shim ends with the build's status, never hanging.
+    let sb = Sandbox::new(
+        1,
+        r#"trap 'echo term >> "$LOG"; exit 143' TERM
+echo started >> "$LOG"
+while :; do sleep 0.05; done"#,
+    );
+    let mut run = sb.cargo(&["build"], &[]);
+    assert!(wait_until(Duration::from_secs(15), || sb
+        .log_lines()
+        .contains(&"started".to_owned())));
+    let holder = common::holder_of(run.pgid).expect("the build's holder");
+    common::send(&holder, libc::SIGKILL);
+    // The shim reaps it.
+    assert!(
+        wait_until(Duration::from_secs(5), || !ferric::procinfo::alive(
+            holder.pid
+        )),
+        "the shim never reaped its dead holder"
+    );
+    run.signal(libc::SIGTERM);
+    assert_eq!(run.wait(), Some(143));
+    assert!(sb.log_lines().contains(&"term".to_owned()));
+    assert!(run.stderr().contains("holder died"));
+}
+
+#[test]
+fn a_claim_being_published_is_counted() {
+    // `max_nested = 1`. Claimer N1 is paused while publishing its claim
+    // (inside the ledger section); N2 decides meanwhile. N2 must wait for
+    // the ledger, then count N1's claim and be refused (86); it can never
+    // remove or miss N1's claim. N1's build runs until N2 has finished (a
+    // barrier, not a fixed lifetime), so its claim is live whenever N2
+    // decides.
+    let sb = Sandbox::new(
+        1,
+        r#"case "$NESTED" in
+1) echo "n1 ran" >> "$LOG"; n=0; while [ ! -f "$LOG.n2-done" ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done; exit 0 ;;
+2) echo "n2 ran" >> "$LOG"; exit 0 ;;
+esac
+(NESTED=1 FERRIC_TEST_PAUSE="claim.before-rename:$PAUSES" cargo build; echo "n1 rc $?" >> "$LOG") &
+n=0; while [ ! -f "$PAUSES/claim.before-rename.reached" ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n+1)); done
+(NESTED=2 FERRIC_TEST_TRACE="$N2TRACE" cargo build; echo "n2 rc $?" >> "$LOG"; : > "$LOG.n2-done") &
+wait
+exit 0"#,
+    );
+    sb.config("[shim]\nmax_nested = 1\n");
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    // Only N2's shim writes this trace.
+    let n2trace = sb.root.join("n2-trace");
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("PAUSES", pauses.to_str().unwrap()),
+            ("N2TRACE", n2trace.to_str().unwrap()),
+        ],
+    );
+    at_pause(&pauses, "claim.before-rename", || {
+        // N2 is blocked on the ledger N1 holds: its latest ledger event,
+        // written after N1 paused, is a wait.
+        assert!(
+            wait_until(Duration::from_secs(10), || ledger_blocked(&n2trace)),
+            "the second claimer never waited on the ledger the first holds"
+        );
+    });
+    assert_eq!(run.wait(), Some(0));
+    let mut lines = sb.log_lines();
+    lines.sort();
+    assert!(lines.contains(&"n1 rc 0".to_owned()), "{lines:?}");
+    assert!(
+        lines.contains(&"n2 rc 86".to_owned()),
+        "a claim being published was missed: {lines:?}"
+    );
+}
+
+#[test]
+fn depth_two_nesting_works_after_the_lender_exits() {
+    // Capacity 1. The outer build starts a nested build and exits; the
+    // nested build then runs another heavy cargo (depth 2). It nests under
+    // the nested build's live claim instead of waiting for the slot that
+    // claim keeps busy.
+    let sb = Sandbox::new(
+        1,
+        r#"case "$NESTED" in
+1) n=0; while [ ! -f "$LOG.outer-done" ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n+1)); done
+   NESTED=2 cargo build; echo "depth2 rc $?" >> "$LOG"; exit 0 ;;
+2) echo "depth2 ran" >> "$LOG"; exit 0 ;;
+esac
+NESTED=1 cargo build &
+sleep 0.5
+exit 0"#,
+    );
+    let mut outer = sb.cargo(&["build"], &[]);
+    assert_eq!(outer.wait(), Some(0));
+    fs::write(format!("{}.outer-done", sb.log().display()), "").unwrap();
+    assert!(
+        wait_until(Duration::from_secs(20), || sb
+            .log_lines()
+            .iter()
+            .any(|l| l.starts_with("depth2 rc"))),
+        "depth-2 nesting deadlocked: {:?}",
+        sb.log_lines()
+    );
+    assert!(
+        sb.log_lines().contains(&"depth2 rc 0".to_owned()),
+        "{:?}",
+        sb.log_lines()
+    );
+}
+
+/// Holds `slot` of the build pool as the test with a torn record.
+fn hold_slot_torn(sb: &Sandbox, slot: usize) -> fs::File {
+    let path = sb.pool(Pool::Build).join(format!("slot-{slot}"));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+    file.try_lock().unwrap();
+    std::io::Write::write_all(&mut &file, b"FERRICR2\xff\xff garbage").unwrap();
+    file
+}
+
+#[test]
+fn a_torn_record_never_makes_a_build_wait() {
+    // A held slot whose record can't be read could be this build's own
+    // ancestor's: with another slot free the build takes it; with none
+    // free it exits 70 rather than wait.
+    let sb = Sandbox::new(2, r#"echo ran >> "$LOG""#);
+    let torn = hold_slot_torn(&sb, 0);
+    assert_eq!(sb.cargo(&["build"], &[]).wait(), Some(0));
+    assert_eq!(sb.log_lines(), vec!["ran"]);
+    let other = sb.hold_build_slot();
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(70));
+    assert!(run.stderr().contains("can't tell"));
+    assert_eq!(sb.log_lines(), vec!["ran"]);
+    // A shim whose own record write tears exits 70 too.
+    drop(other);
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_FAULT", "record-write")]);
+    assert_eq!(run.wait(), Some(70));
+    drop(torn);
+}
+
+#[test]
+fn a_stopped_ledger_holder_is_named_and_waited_out() {
+    // A shim stopped inside a ledger section (SIGSTOP can't be blocked):
+    // another build names it and keeps waiting through every bounded
+    // ledger wait instead of exiting 70, then runs once it is resumed.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("ledger.acquired:{}", pauses.display());
+    let mut stuck = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(wait_until(Duration::from_secs(15), || pauses
+        .join("ledger.acquired.reached")
+        .exists()));
+    let holder = pid_in(&pauses.join("ledger.acquired.reached"))
+        .and_then(common::found)
+        .unwrap();
+    common::send(&holder, libc::SIGSTOP);
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_LEDGER_WAIT_MS", "300")]);
+    // Many bounded waits run out while the holder stays stopped: the build
+    // must still be waiting (the old behavior exited 70 after the first).
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        run.exited().is_none(),
+        "a build exited on a ledger timeout instead of waiting"
+    );
+    common::send(&holder, libc::SIGCONT);
+    fs::write(pauses.join("ledger.acquired.go"), "").unwrap();
+    assert_eq!(stuck.wait(), Some(0), "{}", stuck.stderr());
+    assert_eq!(run.wait(), Some(0));
+    let stderr = run.stderr();
+    assert!(
+        stderr.contains(&holder.pid.to_string()),
+        "the holder wasn't named: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("still waiting").count(),
+        1,
+        "the held ledger wasn't named exactly once: {stderr}"
+    );
+    assert_eq!(sb.log_lines(), vec!["ran", "ran"]);
+}
+
+#[test]
+fn a_held_ledger_while_queued_for_a_slot_is_waited_out() {
+    // The build is queued for the only slot, inside its acquisition loop
+    // past the nesting decision (the barrier is the pause point there).
+    // The test holds the pool's ledger at that point, past several bounded
+    // waits. The slot wait itself must keep waiting, not exit 70, and run
+    // once both are free.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let slot = sb.hold_build_slot();
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("acquire.queued:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("FERRIC_TEST_LEDGER_WAIT_MS", "300"),
+            ("FERRIC_TEST_PAUSE", &spec),
+        ],
+    );
+    let ledger = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sb.pool(Pool::Build).join("ledger.lock"))
+        .unwrap();
+    at_pause(&pauses, "acquire.queued", || {
+        assert_eq!(sb.waiting(), 1, "the build isn't queued for the slot");
+        ledger.lock().unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        run.exited().is_none(),
+        "a queued build exited on a ledger timeout instead of waiting"
+    );
+    ledger.unlock().unwrap();
+    drop(slot);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(sb.log_lines(), vec!["ran"]);
+}
+
+#[test]
+fn a_held_ledger_while_deciding_nesting_is_waited_out() {
+    // The outer build holds the only slot; its nested build reaches the
+    // nesting decision while the build pool's ledger is held (by this
+    // test, past several bounded waits). The nested build keeps waiting,
+    // then nests and runs, instead of exiting 70.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ -n "$NESTED" ]; then echo "nested ran" >> "$LOG"; exit 0; fi
+FERRIC_TEST_PAUSE="nest.before-decide:$PAUSES" FERRIC_TEST_LEDGER_WAIT_MS=300 NESTED=1 cargo build
+echo "rc $?" >> "$LOG"
+exit 0"#,
+    );
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let mut outer = sb.cargo(&["build"], &[("PAUSES", pauses.to_str().unwrap())]);
+    let ledger = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(sb.pool(Pool::Build).join("ledger.lock"))
+        .unwrap();
+    at_pause(&pauses, "nest.before-decide", || {
+        ledger.lock().unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(
+        sb.log_lines(),
+        Vec::<String>::new(),
+        "a nested build ended on a ledger timeout instead of waiting"
+    );
+    ledger.unlock().unwrap();
+    assert_eq!(outer.wait(), Some(0), "{}", outer.stderr());
+    assert_eq!(sb.log_lines(), vec!["nested ran", "rc 0"]);
+}
+
+#[test]
+fn shrinking_keeps_a_held_index_recognized_until_it_drains() {
+    // Resizing 2 → 1 while slot 1 is held: the high-water mark stays 2, so
+    // slot 1's record still counts; once it drains, a resize lowers it.
+    let sb = Sandbox::new(2, r#"echo ran >> "$LOG""#);
+    let pool = sb.pool(Pool::Build);
+    // Hold both slots, then free slot 0 only (which slot `try_acquire`
+    // tries first depends on this process's pid).
+    let a = slots::try_acquire(&pool, &slots::Entry::current("build", "t"))
+        .unwrap()
+        .unwrap();
+    let b = slots::try_acquire(&pool, &slots::Entry::current("build", "t"))
+        .unwrap()
+        .unwrap();
+    let (zero, second) = if a.0 == 0 { (a.1, b.1) } else { (b.1, a.1) };
+    drop(zero);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let mut resize = sb.command(FERRIC);
+    resize.args(["slots", "--resize", "build", "1"]).env(
+        "FERRIC_TEST_PAUSE",
+        format!("resize.between-highwater-and-capacity:{}", pauses.display()),
+    );
+    let mut resize = resize.spawn().unwrap();
+    let trace = sb.root.join("trace");
+    let mut build = None;
+    at_pause(&pauses, "resize.between-highwater-and-capacity", || {
+        // The ledger is held: an admission waits rather than read a pool
+        // whose files disagree.
+        build = Some(sb.cargo(
+            &["build"],
+            &[("FERRIC_TEST_TRACE", trace.to_str().unwrap())],
+        ));
+        assert!(
+            wait_until(Duration::from_secs(10), || ledger_blocked(&trace)),
+            "an admission didn't wait for the resize's ledger"
+        );
+        assert!(sb.log_lines().is_empty(), "a build ran mid-resize");
+    });
+    assert!(resize.wait().unwrap().success());
+    // Then it runs, in slot 0 (free, and below the new capacity).
+    let mut build = build.unwrap();
+    assert_eq!(build.wait(), Some(0), "{}", build.stderr());
+    assert_eq!(sb.log_lines(), vec!["ran"]);
+    assert_eq!(fs::read_to_string(pool.join("capacity")).unwrap(), "1");
+    assert_eq!(fs::read_to_string(pool.join("high_water")).unwrap(), "2");
+    let usage = slots::usage(&pool).unwrap();
+    assert!(usage.held.iter().any(|h| h.slot == 1 && h.draining));
+    drop(second);
+    let status = sb
+        .command(FERRIC)
+        .args(["slots", "--resize", "build", "1"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(fs::read_to_string(pool.join("high_water")).unwrap(), "1");
+}
+
+#[test]
+fn a_nested_build_after_an_upgrade_nests_or_fails_but_never_hangs() {
+    // The outer build runs one ferric binary; before its nested cargo runs,
+    // the binary is replaced (a new inode at the same path). The nested
+    // build verifies the outer's holder by the identity recorded when it
+    // was published, so it nests.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ -n "$NESTED" ]; then echo "nested ran" >> "$LOG"; exit 0; fi
+n=0; while [ ! -f "$LOG.upgraded" ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n+1)); done
+NESTED=1 cargo build; echo "nested rc $?" >> "$LOG"
+exit 0"#,
+    );
+    let bin = sb.root.join("upgradable");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(FERRIC, bin.join("ferric")).unwrap();
+    std::os::unix::fs::symlink(bin.join("ferric"), bin.join("cargo")).unwrap();
+    let mut cmd = sb.command(bin.join("cargo"));
+    cmd.arg("build").env(
+        "PATH",
+        format!(
+            "{}:{}:/usr/bin:/bin",
+            bin.display(),
+            sb.root.join("real").display()
+        ),
+    );
+    let mut run = common::Supervised::spawn(cmd);
+    // Ready once the outer build's child and holder are published in its
+    // slot record (the identity the nested build verifies).
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            slots::usage(&sb.pool(Pool::Build)).is_ok_and(|u| {
+                u.held
+                    .iter()
+                    .any(|h| h.entry.as_ref().is_some_and(|e| e.child_pid != 0))
+            })
+        }),
+        "the outer build was never published"
+    );
+    // The upgrade: a new file renamed over the old one.
+    fs::copy(FERRIC, bin.join("ferric.new")).unwrap();
+    fs::rename(bin.join("ferric.new"), bin.join("ferric")).unwrap();
+    fs::write(format!("{}.upgraded", sb.log().display()), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let lines = sb.log_lines();
+    assert!(
+        lines.contains(&"nested rc 0".to_owned()) && lines.contains(&"nested ran".to_owned()),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_build_waiting_through_an_upgrade_still_starts_its_holder() {
+    // A build waits for the only slot; meanwhile the ferric binary it runs
+    // is replaced (a new file renamed over it). When the slot frees, the
+    // build must still start its holder and run, not exit 70 because its
+    // own executable's path now names a deleted file.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let held = sb.hold_build_slot();
+    let bin = sb.root.join("upgradable");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(FERRIC, bin.join("ferric")).unwrap();
+    std::os::unix::fs::symlink(bin.join("ferric"), bin.join("cargo")).unwrap();
+    let mut cmd = sb.command(bin.join("cargo"));
+    cmd.arg("build").env(
+        "PATH",
+        format!(
+            "{}:{}:/usr/bin:/bin",
+            bin.display(),
+            sb.root.join("real").display()
+        ),
+    );
+    let mut run = common::Supervised::spawn(cmd);
+    assert!(wait_until(Duration::from_secs(15), || sb.waiting() == 1));
+    fs::copy(FERRIC, bin.join("ferric.new")).unwrap();
+    fs::rename(bin.join("ferric.new"), bin.join("ferric")).unwrap();
+    drop(held);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(sb.log_lines(), vec!["ran"]);
+}
+
+/// Holds slot 0 of the build pool with an older ferric's JSON record (no
+/// header, checksum or start time) naming `pid`.
+fn hold_slot_with_legacy_record(sb: &Sandbox, pid: u32) -> fs::File {
+    let path = sb.pool(Pool::Build).join("slot-0");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .unwrap();
+    file.try_lock().unwrap();
+    std::io::Write::write_all(
+        &mut &file,
+        format!(r#"{{"pid":{pid},"since":0,"cwd":"/","command":"build","pool":"build"}}"#)
+            .as_bytes(),
+    )
+    .unwrap();
+    file
+}
+
+#[test]
+fn an_older_ferrics_slot_makes_builds_wait_unless_it_names_their_ancestor() {
+    // During an upgrade from a ferric without the ledger, its build holds
+    // the only slot. A new build whose ancestors it doesn't name waits for
+    // it (it would exit 70 if the record read as unknown) and then runs.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let held = hold_slot_with_legacy_record(&sb, 0x7fff_fff0);
+    let mut run = sb.cargo(&["build"], &[]);
+    assert!(
+        wait_until(Duration::from_secs(15), || sb.waiting() == 1),
+        "a build didn't wait for an older ferric's slot"
+    );
+    drop(held);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(sb.log_lines(), vec!["ran"]);
+    // One that names an ancestor (the test process) can't be told from the
+    // build's own ancestor's slot: the build fails closed.
+    let held = hold_slot_with_legacy_record(&sb, std::process::id());
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(70));
+    assert!(run.stderr().contains("older ferric"));
+    drop(held);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_whose_executable_cant_be_read_fails_at_publication() {
+    // Linux verifies a holder by its executable inode. If that can't be read
+    // when the build is published, no nested build could ever verify it:
+    // fail then, saying why, instead of recording an identity that never
+    // matches.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_FAULT", "holder-exe")]);
+    assert_eq!(run.wait(), Some(70));
+    assert!(run.stderr().contains("executable can't be read"));
+    assert!(sb.log_lines().is_empty());
+}
+
+#[test]
+fn a_pool_from_a_newer_ferric_is_refused_not_misread() {
+    // A newer ferric set the pool up (format 3): this one must not admit
+    // into it, nor rewrite it on resize.
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let pool = sb.pool(Pool::Build);
+    fs::write(pool.join("format"), "3\n").unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(70));
+    assert!(run.stderr().contains("newer ferric"));
+    assert!(
+        sb.log_lines().is_empty(),
+        "a build ran in a newer ferric's pool"
+    );
+    let resize = sb
+        .command(FERRIC)
+        .args(["slots", "--resize", "build", "2"])
+        .output()
+        .unwrap();
+    assert!(!resize.status.success());
+    assert_eq!(fs::read_to_string(pool.join("format")).unwrap(), "3\n");
+}
+
+#[test]
+fn a_waiter_never_takes_a_slot_a_shrink_just_drained() {
+    // Both slots of a capacity-2 pool are held and a build waits. A resize
+    // takes the ledger; the waiter's next attempt queues behind it; slot 1
+    // is freed; the resize finishes. Then slot 1 only drains: the waiter
+    // must see the new capacity, not the one from before it queued.
+    for (target, expect_refusal) in [("1", false), ("0", true)] {
+        let sb = Sandbox::new(2, r#"echo ran >> "$LOG""#);
+        let pool = sb.pool(Pool::Build);
+        let a = slots::try_acquire(&pool, &slots::Entry::default())
+            .unwrap()
+            .unwrap();
+        let b = slots::try_acquire(&pool, &slots::Entry::default())
+            .unwrap()
+            .unwrap();
+        let (zero, one) = if a.0 == 0 { (a.1, b.1) } else { (b.1, a.1) };
+        let trace = sb.root.join("trace");
+        let mut waiter = sb.cargo(
+            &["build"],
+            &[("FERRIC_TEST_TRACE", trace.to_str().unwrap())],
+        );
+        assert!(wait_until(Duration::from_secs(15), || sb.waiting() == 1));
+        let pauses = sb.root.join("pauses");
+        fs::create_dir_all(&pauses).unwrap();
+        let mut resize = sb.command(FERRIC);
+        resize.args(["slots", "--resize", "build", target]).env(
+            "FERRIC_TEST_PAUSE",
+            format!("resize.between-highwater-and-capacity:{}", pauses.display()),
+        );
+        let mut resize = resize.spawn().unwrap();
+        // The waiter is queued behind the resize when its latest ledger
+        // event is an exclusive `ledger.waiting` (the resize holds the
+        // ledger, so it can't have been acquired since). Counting new
+        // `waiting` lines from when the pause was seen would miss an attempt
+        // that queued between the resize taking the ledger and that moment.
+        let queued = |trace: &std::path::Path| {
+            fs::read_to_string(trace)
+                .unwrap_or_default()
+                .lines()
+                .rfind(|l| l.contains(" ledger."))
+                .is_some_and(|l| l.ends_with(" ledger.waiting"))
+        };
+        at_pause(&pauses, "resize.between-highwater-and-capacity", || {
+            // The waiter's next attempt queues behind the resize.
+            assert!(wait_until(Duration::from_secs(5), || queued(&trace)));
+            drop(one);
+        });
+        assert!(resize.wait().unwrap().success());
+        if expect_refusal {
+            assert_eq!(
+                waiter.wait(),
+                Some(70),
+                "a waiter admitted into a pool resized to 0"
+            );
+        } else {
+            std::thread::sleep(Duration::from_millis(800));
+            assert!(
+                sb.log_lines().is_empty(),
+                "a waiter took a slot the shrink had just drained"
+            );
+            drop(zero);
+            assert_eq!(waiter.wait(), Some(0));
+            continue;
+        }
+        drop(zero);
+    }
+}
+
+#[test]
+fn pool_reports_read_capacity_inside_their_snapshot() {
+    // Both slots of a capacity-2 pool are held. A shrink to 1 pauses holding
+    // the ledger, between its high-water and capacity writes; a report
+    // started meanwhile waits for the ledger, then must classify slot 1 as
+    // draining against the new capacity, never against the one from before
+    // it waited.
+    let sb = Sandbox::new(2, r#"echo ran >> "$LOG""#);
+    let pool = sb.pool(Pool::Build);
+    let _a = slots::try_acquire(&pool, &slots::Entry::default())
+        .unwrap()
+        .unwrap();
+    let _b = slots::try_acquire(&pool, &slots::Entry::default())
+        .unwrap()
+        .unwrap();
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let mut resize = sb.command(FERRIC);
+    resize.args(["slots", "--resize", "build", "1"]).env(
+        "FERRIC_TEST_PAUSE",
+        format!("resize.between-highwater-and-capacity:{}", pauses.display()),
+    );
+    let resize = resize.spawn().unwrap();
+    let trace = sb.root.join("report-trace");
+    let mut report = None;
+    at_pause(&pauses, "resize.between-highwater-and-capacity", || {
+        let mut cmd = sb.command(FERRIC);
+        cmd.args(["slots", "--json"])
+            .env("FERRIC_TEST_TRACE", &trace)
+            .stdout(std::process::Stdio::piped());
+        report = Some(cmd.spawn().unwrap());
+        // The report is blocked on the build pool's ledger, which the resize
+        // holds. It reads the pools in order (cold, seed, build), and trace
+        // lines don't name the pool: so both earlier pools' shared ledgers
+        // were taken, and its latest ledger event is a shared wait.
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                let text = fs::read_to_string(&trace).unwrap_or_default();
+                let earlier = text
+                    .lines()
+                    .filter(|l| l.ends_with(" ledger.acquired-shared"))
+                    .count();
+                earlier >= 2
+                    && text
+                        .lines()
+                        .rfind(|l| l.contains(" ledger."))
+                        .is_some_and(|l| l.ends_with(" ledger.waiting-shared"))
+            }),
+            "the report never waited for the resize's ledger"
+        );
+    });
+    let resized = resize.wait_with_output().unwrap();
+    assert!(
+        resized.status.success(),
+        "the resize failed: {:?} {}",
+        resized.status,
+        String::from_utf8_lossy(&resized.stderr)
+    );
+    let output = report.unwrap().wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "the report failed: {:?} {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let usages: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let build = usages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["pool"] == "build")
+        .unwrap();
+    assert_eq!(
+        build["capacity"], 1,
+        "a report used the capacity from before the resize"
+    );
+    assert!(
+        build["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["slot"] == 1 && h["draining"] == true),
+        "{build}"
+    );
+}
+
+#[test]
+fn an_oversized_subcommand_neither_wedges_the_ledger_nor_blocks_others() {
+    // A 5,000-character subcommand: its record is clamped to fit, the
+    // ledger is released, and the next build runs.
+    let sb = Sandbox::new(1, r#"echo "ran ${#1}" >> "$LOG""#);
+    let long = "x".repeat(5000);
+    let mut run = sb.cargo(&[long.as_str()], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let mut next = sb.cargo(&["build"], &[("FERRIC_TEST_LEDGER_WAIT_MS", "2000")]);
+    assert_eq!(next.wait(), Some(0), "{}", next.stderr());
+    assert_eq!(sb.log_lines(), vec!["ran 5000", "ran 5"]);
+}
+
+#[test]
+fn the_metadata_probe_is_a_counted_hop() {
+    // In a git checkout, the shim probes `cargo metadata` before admission.
+    // A real cargo that re-enters ferric must be refused at the first probe
+    // (the probe runs at the maximum depth), not fan out into probe chains,
+    // and the probe must get the build's scrubbed environment.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = metadata ]; then echo "probe depth=$FERRIC_SHIM_DEPTH kache=${KACHE_FOO:-none}" >> "$LOG"; exec "$SHIM" "$@"; fi
+echo built >> "$LOG""#,
+    );
+    fs::create_dir_all(sb.root.join("ws/.git")).unwrap();
+    let shim = sb.root.join("home/bin/cargo");
+    let mut run = sb.cargo(
+        &["build"],
+        &[("SHIM", shim.to_str().unwrap()), ("KACHE_FOO", "inherited")],
+    );
+    let code = run.wait();
+    let lines = sb.log_lines();
+    let probes: Vec<&String> = lines.iter().filter(|l| l.starts_with("probe")).collect();
+    assert!(
+        probes.len() <= 2,
+        "the metadata probe fanned out: {lines:?} (exit {code:?})"
+    );
+    assert!(
+        probes
+            .iter()
+            .all(|p| p.contains("depth=8") && p.contains("kache=none")),
+        "the probe didn't run as a counted, scrubbed hop: {probes:?}"
+    );
+    assert!(run.max_live < MAX_PROCS);
+}

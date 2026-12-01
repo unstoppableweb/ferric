@@ -1,0 +1,123 @@
+# Installation and operations reference
+
+## Status
+
+- ferric is [experimental](../README.md). The project has no releases and does not publish the crate (`publish = false`).
+- The main platform is macOS on Apple silicon. CI builds ferric and runs tests on Linux.
+- `ferric prune --apply`, the [scan monitor](watchdogs.md#the-scan-monitor), and the [dyld watchdog](watchdogs.md#the-dyld-watchdog) run only on macOS.
+- `ferric prune` runs in preview mode unless you specify `--apply`. The [incremental sweep](pruning.md#the-incremental-sweep) deletes nothing unless you set `[prune] incremental_delete = true`.
+
+## Build and install
+
+You need Rust 1.89 or later (`rust-version` in `Cargo.toml`) on macOS or Linux.
+
+```sh
+git clone https://github.com/unstoppableweb/ferric.git
+cd ferric
+export CARGO_BUILD_JOBS=8   # the project's build limit
+cargo build --release
+cargo test
+```
+
+## Opt-in only
+
+Do not add ferric to a login `PATH`, a Cargo config file, or a shell startup file.
+Enable ferric separately in each shell, CI job, or agent harness.
+
+```sh
+CARGO_BUILD_JOBS=8 cargo install --path . --root ~/.ferric-install
+~/.ferric-install/bin/ferric setup
+eval "$(~/.ferric-install/bin/ferric env)"
+ferric doctor
+```
+
+You can use a different installation directory. `ferric setup` creates `~/.ferric` unless you set `$FERRIC_HOME`.
+It links `bin/ferric` next to the Cargo shim. `eval` sets `PATH`, `FERRIC_HOME`, and `CARGO_BUILD_JOBS` for this shell only.
+
+## Optional Kache setup
+
+Kache is a cache that shares build output between worktrees. Without Kache, ferric still provides slots, free-space floors, target leases, and the recursion guard.
+ferric does not install Kache. ferric uses environment variables to enable Kache. It never runs `kache init`.
+
+1. Build Kache v2.0.0 from commit `e465eff`. Use the Rust version that Kache requires.
+2. Install `kache` and `kache-engine` in the same directory.
+3. Run `ferric setup --kache-bin /path/to/kache`. This writes the config that the qualification run for `e465eff` recommended.
+4. Run `eval "$(ferric env --kache)"`.
+5. Run `ferric doctor` again. It checks the Kache version only when you enable Kache. It checks the version string, not the commit.
+6. If `ferric doctor` reports no failures, run `ferric kache daemon start` once.
+
+## Upgrading and switching
+
+### Upgrade ferric
+
+A release can change the pool format or the holder protocol. Use an idle machine for the upgrade.
+
+1. Stop all builds. Stop shells, harnesses, and agents that can start builds. Keep them stopped until step 5.
+   Check that `ferric slots --json` shows no `held`, `claims`, or `waiting` entries in any pool.
+   Wait for the background prune sweep to end. `pgrep -fl 'ferric prune-sweep'` must show nothing.
+   The sweep starts in its own session after a heavy build. It uses the config it started with. Empty pools do not show whether the sweep ended.
+2. Use `readlink "$FERRIC_HOME/bin/cargo"` to identify the installed binary. `ferric setup` links `bin/cargo` and `bin/ferric` to it.
+   Copy the new binary to a new file, such as `ferric.new`, in the installed binary's directory.
+   Rename the new file over the installed binary (`mv -f ferric.new ferric`).
+   Do not rename over the links in `$FERRIC_HOME/bin`. If you replace a link, the `cargo` shim keeps using the old binary.
+   Check that `readlink "$FERRIC_HOME/bin/cargo"` still names the installed file.
+   Do the same with `readlink "$FERRIC_HOME/bin/ferric"`, unless `bin/ferric` is itself the installed binary.
+   Do not copy over the installed binary. On arm64 macOS, an in-place change to a signed binary can kill processes that use it.
+   Do not remove the installed binary before you copy the new one. A shim that starts during that gap exits 70.
+3. Add new keys to `config.toml` only after you replace the binary.
+   An older binary rejects unknown keys. That rejection causes each shim to exit 70.
+4. Run `ferric doctor`. Check that it reports no failures.
+5. Start builds again.
+
+### Downgrade limits
+
+ferric does not support downgrades. An older binary refuses a pool with a newer format and does not rewrite it.
+It can reject new config keys. It cannot read newer registry records, such as a prune's `sweeping` record.
+If you rebuild the pools, their sizes return to the defaults. Open an issue before you try a downgrade.
+
+### Switch from another build-slot guard
+
+ferric does not use another guard's slot pools. If both guards admit builds, both limits apply independently on the same machine.
+
+1. Stop all builds. Stop everything that can start a build.
+2. Change `PATH` in each shell and harness. Remove the other guard's directory. Do not move it after ferric's directory.
+   ferric runs the first `cargo` on `PATH` outside its own shim directories. If that is another guard, the other guard then runs the build.
+3. Remove any export of `CARGO` from each shell and harness. A direct `cargo-clippy` command runs `$CARGO` when it is set. That bypasses ferric.
+4. Run `ferric doctor`. Check that the real Cargo path names Cargo itself, such as `~/.cargo/bin/cargo`.
+5. In each shell and harness, check that `command -v cargo` shows `$FERRIC_HOME/bin/cargo`.
+   Check that `echo "${CARGO-unset}"` shows `unset`.
+6. Start builds again.
+
+## Reporting issues
+
+- Report bugs and feature requests in [GitHub issues](https://github.com/unstoppableweb/ferric/issues). Include your OS, `ferric --version`, the command you ran, and the output of `ferric doctor --json`.
+- Read the command and output before you post them. Remove tokens, passwords, and other secrets. Check environment variables and command-line URLs for secrets. Remove any paths, names, and other values you want to keep private.
+- Do not report security problems in public. See the [security policy](../SECURITY.md).
+- To contribute, see [Contributing](../CONTRIBUTING.md).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `ferric setup [--slots N] [--kache-bin P]` | Creates `$FERRIC_HOME` (default `~/.ferric`). It creates `bin/cargo`, the slot pools, and Kache's config, store, and shim there. `bin/cargo` is a symlink. It writes nothing outside `$FERRIC_HOME`. |
+| `ferric env [--shell sh\|fish] [--kache]` | Prints the opt-in environment. |
+| `ferric doctor [--json]` | Checks the layout, the real Cargo, Kache's version and config safety, traces of `kache init`, and login files. It does not write. |
+| `ferric slots [--json] [--resize POOL N]` | Shows holders and waiters in `build`, `cold`, and `seed`. It shows the build and holder process for each slot holder, and whether both still run. |
+| `ferric space [--json] [--path P]` | Shows free space on a volume. It lists the floors and the level for warm and cold builds. |
+| `ferric slots --release POOL SLOT` | Frees an [orphaned slot](shim.md#orphaned-slots). The slot has a live holder but no shim or build. |
+| `ferric scanmon run\|start\|stop [--wait S]\|status [--json]` | Controls the optional macOS [scan monitor](watchdogs.md#the-scan-monitor). |
+| `ferric targets [--json]` | Lists targets that ferric served with their worktree, repo, last use, and hint state. It shows the flags missing, marker-mismatch, main-checkout, and nonstandard. |
+| `ferric targets forget <T>` | Removes a target's registration to clear a `shared` refusal. |
+| `ferric seeds [--json]` | Shows recent seeding outcomes, newest last. Examples are `seeded`, `lost`, and `no_eligible_donor`. |
+| `ferric flakes [--json] [--since AGE]` | Lists [reruns](shim.md#flaky-tests) for each known flaky test (phase 08). |
+| `ferric prewarm [--worktree DIR] [--force] [-- <cargo args>]` | [Warms Kache's store](shim.md#pre-warm) in one worktree before builds start in many worktrees. |
+| `ferric prewarm --status [--json]` | Shows the pre-warm records. |
+| `ferric prewarm --wait [--repo DIR] [--timeout S]` | Exits 0 when the repo is ready to build in many worktrees now. It exits 1 on timeout. |
+| `ferric prune [--json] [--apply] [--target T [--delete]]` | Shows the [plan](pruning.md#pruning) for each registered target: delete, trim, or no action, with byte counts. Use `--apply` to execute the plan. |
+| `ferric report [--json] [--refresh]` | Shows Kache store and volume figures. For each target, it shows managed status, hint state, planned bytes, and Kache's reclaimable bytes. `--refresh` starts a new `kache clean --dry-run` in the background. |
+| `ferric hints [--json]` | Shows worktree lifecycle hints and their source. If there are no hints, it shows why. |
+| `ferric kache stats\|gc\|daemon start\|stop\|status\|explain\|--version` | Runs the configured Kache binary with ferric's environment. ferric refuses other commands, such as `init` and `clean`. |
+
+## Development
+
+See [Contributing](../CONTRIBUTING.md) and [the repo rules](../AGENTS.md). The repo includes tests only for critical contracts: `tests/slots.rs`, `tests/holder.rs`, `tests/guard.rs`, `tests/shim.rs`, `tests/cancel.rs`, `tests/seed.rs`, and `tests/prune.rs`. These tests use the harness in `tests/common/`.
