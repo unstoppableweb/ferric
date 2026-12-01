@@ -1881,10 +1881,19 @@ fn a_trim_rename_that_isnt_durable_keeps_its_record() {
     let faults = "procscan-skip-uninspectable,fsat-sync-error";
     let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_FAULT", faults)]);
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
-    let aside = find_aside(&t.join("debug/incremental"), "ferric-trim");
+    // The copy is not deleted: a rename that is not durable fails the verify,
+    // the copy is put back (its parent can't be synced either, here), and the
+    // record stays, listing it, for a person.
+    let back = t.join("debug/incremental/w-a");
+    let aside = fs::read_dir(t.join("debug/incremental"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.to_string_lossy().contains("ferric-trim"));
     assert!(
-        aside.is_dir(),
-        "an aside whose rename wasn't durable was deleted"
+        back.is_dir() || aside.is_some_and(|a| a.is_dir()),
+        "an item whose rename wasn't durable was deleted: {}",
+        prune_out(&lab)
     );
     let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
     assert!(
@@ -4726,6 +4735,894 @@ fn an_undo_that_is_replaced_but_not_durable_is_reported_as_not_durable() {
     assert!(entry.pending.is_none(), "{:?}", entry.pending);
 }
 
+/// The names of the renamed copies in `dir` (a trim's asides).
+fn trim_asides(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".ferric-trim-"))
+        .map(|e| e.path())
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_marker_written_between_the_record_and_the_rename_rolls_the_sweep_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    // After the record, before the renames: a marker appears inside a
+    // candidate. The rename carries it into the copy, where the verify finds it.
+    let first = all[0].clone();
+    let report = sweep_with_pause(&lab, "prune.trim-renaming", &|| {
+        fs::write(first.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+    });
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("put back"), "{report}");
+    assert!(report.contains("marker"), "{report}");
+}
+
+#[test]
+fn a_marker_written_into_a_renamed_copy_is_found_and_the_sweep_goes_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let incremental = t.join("debug/incremental");
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        for aside in trim_asides(&incremental) {
+            fs::write(aside.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+        }
+    });
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("put back"), "{report}");
+}
+
+#[test]
+fn a_foreign_entry_moved_by_a_swap_is_put_back_and_never_deleted() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    // Between the identity check and the rename call: the planned entry is
+    // put aside by the test and a foreign dir takes its name; the rename then
+    // moves the foreign dir. The verify sees another entry in the copy.
+    let first = all[0].clone();
+    let planned = first.with_file_name("w-0abc-planned");
+    let report = sweep_with_pause(&lab, "prune.trim-renaming-item", &|| {
+        fs::rename(&first, &planned).unwrap();
+        fs::create_dir_all(first.join("s")).unwrap();
+        fs::write(first.join("s/f"), b"foreign").unwrap();
+    });
+    assert_eq!(fs::read(first.join("s/f")).unwrap(), b"foreign", "{report}");
+    assert!(planned.join("s/f").is_file(), "{report}");
+    assert!(all[1].join("s/f").is_file(), "{report}");
+    assert!(
+        trim_asides(&t.join("debug/incremental")).is_empty(),
+        "{report}"
+    );
+    assert!(report.contains("put back"), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn a_foreign_file_moved_by_a_swap_in_an_ordinary_trim_is_put_back_and_never_deleted() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // An aged `.dsym.tar` file: it has no marker walk, so only the identity
+    // check of the renamed copy can tell that a foreign file was moved.
+    let tar = t.join("debug/deps/old.dsym.tar");
+    fs::write(&tar, vec![1u8; 4096]).unwrap();
+    age(&tar, 40);
+    let planned = tar.with_file_name("planned.dsym.tar-aside");
+    let pauses = lab.sb.root.join("pauses-foreign-file");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renaming-item:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, "prune.trim-renaming-item"));
+    // Between the identity check and the rename call: the planned file is put
+    // aside and a foreign file takes its name.
+    fs::rename(&tar, &planned).unwrap();
+    fs::write(&tar, b"foreign").unwrap();
+    go(&pauses, "prune.trim-renaming-item");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(
+        fs::read(&tar).unwrap(),
+        b"foreign",
+        "the foreign file was deleted: {report}"
+    );
+    assert!(planned.is_file(), "{report}");
+    assert!(report.contains("put back"), "{report}");
+}
+
+#[test]
+fn a_held_record_that_cannot_be_written_never_lets_recovery_delete_the_copy() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // An ordinary trim (an aged entry): its record is `trimming`, which a
+    // later recovery trusts. A marker in the renamed copy fails the verify,
+    // the old name is taken so the copy can't go back, and the held record
+    // can't be written.
+    let old = t.join("debug/incremental/w-old");
+    fs::create_dir_all(old.join("s")).unwrap();
+    fs::write(old.join("s/f"), b"data").unwrap();
+    age(&old, 30);
+    let pauses = lab.sb.root.join("pauses-held-write");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renamed:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            (
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,record-w3-before",
+            ),
+        ],
+    );
+    assert!(reached(&pauses, "prune.trim-renamed"));
+    let incremental = t.join("debug/incremental");
+    for aside in trim_asides(&incremental) {
+        fs::write(aside.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+    }
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("new"), b"x").unwrap();
+    go(&pauses, "prune.trim-renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(
+        report.contains("no held record could be written"),
+        "{report}"
+    );
+    assert!(
+        report.contains("recovery never removes a sweeping record"),
+        "{report}"
+    );
+    // The record on disk is the one written before the renames (a `sweeping`
+    // record that recovery never removes): a later pass (recovery runs first)
+    // must leave the copy where it is.
+    let mut again = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(again.wait(), Some(0), "{}", again.stderr());
+    let asides = trim_asides(&incremental);
+    assert_eq!(asides.len(), 1, "{asides:?} {report}");
+    assert!(
+        asides[0].join("s/f").is_file(),
+        "the copy was deleted: {report}"
+    );
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(
+        matches!(
+            entry.pending,
+            Some(ferric::target::Pending::Sweeping { .. })
+        ),
+        "{:?}",
+        entry.pending
+    );
+}
+
+/// An ordinary trim of one aged entry where the finishable record is promoted
+/// after the verify: that write fails at its directory sync AFTER the record
+/// rename (`record-w2-after`), and the old name of the copy is taken, so
+/// the copy cannot go back. Returns the report.
+fn promotion_sync_failure(lab: &Lab, held_fault: &str) -> (PathBuf, String) {
+    let t = lab.target(0);
+    let old = t.join("debug/incremental/w-old");
+    fs::create_dir_all(old.join("s")).unwrap();
+    fs::write(old.join("s/f"), b"data").unwrap();
+    age(&old, 30);
+    let pauses = lab.sb.root.join("pauses-promotion-sync");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renamed:{}", pauses.display());
+    let faults = format!("procscan-skip-uninspectable,record-w2-after,{held_fault}");
+    let mut pruner = prune_cli(
+        lab,
+        "live",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec), ("FERRIC_TEST_FAULT", &faults)],
+    );
+    assert!(reached(&pauses, "prune.trim-renamed"));
+    // The old name is taken: the copy can't go back.
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("new"), b"x").unwrap();
+    go(&pauses, "prune.trim-renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    (t.join("debug/incremental"), prune_out(lab))
+}
+
+#[test]
+fn a_promotion_that_fails_after_its_rename_still_ends_with_a_durable_hold() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // The first write of the held record fails, the second works: the hold is
+    // durable before the copy is reported as held.
+    let (incremental, report) = promotion_sync_failure(&lab, "record-w3-before#1");
+    assert!(report.contains("listed in a held record"), "{report}");
+    assert!(!report.contains("NO durable hold"), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(
+        matches!(
+            &entry.pending,
+            Some(ferric::target::Pending::Sweeping { held: Some(_), .. })
+        ),
+        "{:?}",
+        entry.pending
+    );
+    // A later pass (recovery runs first) leaves the copy where it is.
+    let mut again = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(again.wait(), Some(0), "{}", again.stderr());
+    let asides = trim_asides(&incremental);
+    assert_eq!(asides.len(), 1, "{asides:?} {report}");
+    assert!(
+        asides[0].join("s/f").is_file(),
+        "the copy was deleted: {report}"
+    );
+}
+
+#[test]
+fn a_promotion_that_fails_after_its_rename_and_no_hold_can_be_written_says_so() {
+    let lab = lab(1);
+    lab.build(0);
+    let (_incremental, report) = promotion_sync_failure(&lab, "record-w3-before");
+    // The true state is reported: no durable hold is claimed.
+    assert!(report.contains("NO durable hold"), "{report}");
+    assert!(
+        !report.contains("stay aside under a held record"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_failed_identity_read_right_after_a_rename_rolls_the_sweep_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    let report = sweep_cli(&lab, &[("FERRIC_TEST_FAULT", "seen-identity-read-error")]);
+    // The copies could not be proven to be what was planned: the pass fails
+    // closed, and (not having a seen identity) the copies stay held.
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(
+        report.contains("could not be read right after the rename"),
+        "{report}"
+    );
+    assert!(entry.pending.is_some(), "{report}");
+    for dir in &all {
+        // Either back at its name or aside: never deleted.
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let at_name = dir.join("s/f").is_file();
+        let aside = trim_asides(&t.join("debug/incremental")).iter().any(|a| {
+            a.file_name().unwrap().to_string_lossy().contains(&name) && a.join("s/f").is_file()
+        });
+        assert!(at_name || aside, "{} was deleted: {report}", dir.display());
+    }
+}
+
+#[test]
+fn the_finishable_record_names_only_the_copies_that_were_moved() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // Two aged items. After the record and before the renames, the entry of
+    // `w-a` is swapped, so the pass skips that item (it is never renamed).
+    // The finishable record, written after the verify, must name only `w-b`.
+    let (a, b) = (
+        t.join("debug/incremental/w-a"),
+        t.join("debug/incremental/w-b"),
+    );
+    for dir in [&a, &b] {
+        fs::create_dir_all(dir.join("s")).unwrap();
+        fs::write(dir.join("s/f"), b"data").unwrap();
+        age(dir, 30);
+    }
+    let pauses = lab.sb.root.join("pauses-promoted-names");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!(
+        "prune.trim-renaming:{p},prune.trim-promoted:{p}",
+        p = pauses.display()
+    );
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, "prune.trim-renaming"));
+    fs::rename(&a, a.with_file_name("w-a-planned")).unwrap();
+    fs::create_dir_all(a.join("s")).unwrap();
+    fs::write(a.join("s/f"), b"foreign").unwrap();
+    go(&pauses, "prune.trim-renaming");
+    assert!(reached(&pauses, "prune.trim-promoted"));
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    match &entry.pending {
+        Some(ferric::target::Pending::Trimming { items, .. }) => {
+            assert_eq!(items.len(), 1, "{items:?}");
+            assert_eq!(items[0].0, b, "the record names a copy that was not moved");
+        }
+        other => panic!("no finishable record after the verify: {other:?}"),
+    }
+    go(&pauses, "prune.trim-promoted");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_eq!(fs::read(a.join("s/f")).unwrap(), b"foreign");
+}
+
+/// The pending record of the target's registry entry.
+fn pending_of(lab: &Lab, t: &Path) -> Option<ferric::target::Pending> {
+    ferric::target::entry(&lab.sb.home(), &lab.id(t))
+        .unwrap()
+        .pending
+}
+
+/// An ordinary trim of one aged entry (`w-old`) with `faults` (record write
+/// faults of the model, `record-w<n>-before` and `-after`). With a `pause`
+/// point, `hook(incremental, old)` runs there. Returns the incremental dir,
+/// the item's path and the report.
+fn trim_with_faults(
+    lab: &Lab,
+    faults: &str,
+    pause: Option<&str>,
+    hook: &dyn Fn(&Path, &Path),
+) -> (PathBuf, PathBuf, String) {
+    let t = lab.target(0);
+    let old = t.join("debug/incremental/w-old");
+    fs::create_dir_all(old.join("s")).unwrap();
+    fs::write(old.join("s/f"), b"data").unwrap();
+    age(&old, 30);
+    let incremental = t.join("debug/incremental");
+    let faults = format!("procscan-skip-uninspectable,{faults}");
+    let mut envs: Vec<(&str, String)> = vec![("FERRIC_TEST_FAULT", faults)];
+    let pauses = lab.sb.root.join("pauses-trim-faults");
+    if let Some(point) = pause {
+        fs::create_dir_all(&pauses).unwrap();
+        envs.push(("FERRIC_TEST_PAUSE", format!("{point}:{}", pauses.display())));
+    }
+    let refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut pruner = prune_cli(lab, "live", &["--apply"], &refs);
+    if let Some(point) = pause {
+        assert!(reached(&pauses, point));
+        hook(&incremental, &old);
+        go(&pauses, point);
+    }
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    (incremental, old, prune_out(lab))
+}
+
+/// A marker in every renamed copy: the verify fails.
+fn marker_in_copies(incremental: &Path, _old: &Path) {
+    for aside in trim_asides(incremental) {
+        fs::write(aside.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+    }
+}
+
+#[test]
+fn a_failed_record_write_is_read_back_as_absent_unreadable_old_or_new() {
+    use ferric::target::Observed;
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let home = lab.sb.home();
+    let old = ferric::target::entry(&home, &id).unwrap();
+    let mut new = old.clone();
+    new.state = "trimming".to_owned();
+    let mut other = old.clone();
+    other.state = "deleting".to_owned();
+    let path = home.targets_dir().join(format!("{id}.json"));
+    let bytes = |e: &ferric::target::Entry| serde_json::to_vec(e).unwrap();
+    // Old: the registry still holds the old entry (the write did not land).
+    assert_eq!(
+        ferric::target::observe_for_tests(&path, &old, &new),
+        Observed::Old
+    );
+    // New: the new entry is on disk (the write landed, only its sync failed).
+    write_entry(&home, &id, &bytes(&new));
+    assert_eq!(
+        ferric::target::observe_for_tests(&path, &old, &new),
+        Observed::New
+    );
+    // Neither: an entry that is not the old one and not the new one.
+    write_entry(&home, &id, &bytes(&other));
+    assert!(matches!(
+        ferric::target::observe_for_tests(&path, &old, &new),
+        Observed::Unreadable(why) if why.contains("neither")
+    ));
+    // Unreadable: a damaged file.
+    write_entry(&home, &id, b"{ not json");
+    assert!(matches!(
+        ferric::target::observe_for_tests(&path, &old, &new),
+        Observed::Unreadable(why) if why.contains("decoded")
+    ));
+    // Absent: no entry file.
+    assert!(ferric::target::forget(&home, &t).unwrap());
+    assert_eq!(
+        ferric::target::observe_for_tests(&path, &old, &new),
+        Observed::Absent
+    );
+}
+
+#[test]
+fn w1_fails_before_the_registry_rename_and_the_old_record_stays() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (_inc, old, report) = trim_with_faults(&lab, "record-w1-before", None, &|_, _| {});
+    assert!(report.contains("nothing was moved"), "{report}");
+    assert!(report.contains("old record is intact"), "{report}");
+    assert!(old.join("s/f").is_file(), "{report}");
+    assert!(pending_of(&lab, &t).is_none());
+}
+
+#[test]
+fn w1_fails_after_the_registry_rename_and_the_active_record_is_restored() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (_inc, old, report) = trim_with_faults(&lab, "record-w1-after", None, &|_, _| {});
+    assert!(report.contains("had landed"), "{report}");
+    assert!(report.contains("cleared again"), "{report}");
+    assert!(!report.contains("may remain"), "{report}");
+    assert!(old.join("s/f").is_file(), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+    assert_eq!(entry.state, "active", "{report}");
+}
+
+#[test]
+fn w1_fails_after_the_registry_rename_and_the_restore_fails_too_so_the_outcome_says_how_to_clear_it()
+ {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (_inc, old, report) =
+        trim_with_faults(&lab, "record-w1-after,record-w4-before", None, &|_, _| {});
+    assert!(report.contains("sweeping record may remain"), "{report}");
+    assert!(report.contains("ferric targets forget"), "{report}");
+    assert!(report.contains("nothing was moved"), "{report}");
+    assert!(old.join("s/f").is_file(), "{report}");
+    // The sweeping record is what the registry holds (read back).
+    assert!(
+        matches!(
+            pending_of(&lab, &t),
+            Some(ferric::target::Pending::Sweeping { held: Some(_), .. })
+        ),
+        "{report}"
+    );
+}
+
+#[test]
+fn w2_fails_before_the_registry_rename_and_every_copy_goes_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (incremental, old, report) = trim_with_faults(&lab, "record-w2-before", None, &|_, _| {});
+    assert!(report.contains("can't be written"), "{report}");
+    assert!(report.contains("put back"), "{report}");
+    assert!(old.join("s/f").is_file(), "{report}");
+    assert!(trim_asides(&incremental).is_empty(), "{report}");
+    assert!(pending_of(&lab, &t).is_none(), "{report}");
+}
+
+#[test]
+fn w3_fails_after_the_registry_rename_and_the_outcome_names_the_record_that_was_read_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // A marker in the copy fails the verify; the old name is taken, so the copy
+    // can't go back; the held record lands but its directory sync fails.
+    let (incremental, old, report) = trim_with_faults(
+        &lab,
+        "record-w3-after",
+        Some("prune.trim-renamed"),
+        &|inc, old| {
+            marker_in_copies(inc, old);
+            fs::create_dir_all(old).unwrap();
+            fs::write(old.join("new"), b"x").unwrap();
+        },
+    );
+    assert!(
+        report.contains("held record that is on disk, but its directory sync failed"),
+        "{report}"
+    );
+    assert!(!report.contains("NO durable hold"), "{report}");
+    // The registry holds the held record (read back), with the per-copy cause.
+    match pending_of(&lab, &t) {
+        Some(ferric::target::Pending::Sweeping {
+            held: Some(why),
+            items,
+            ..
+        }) => {
+            assert_eq!(items.len(), 1);
+            assert!(why.contains("per copy"), "{why}");
+            assert!(why.contains("its old name is taken"), "{why}");
+        }
+        other => panic!("no held record: {other:?} {report}"),
+    }
+    assert_eq!(trim_asides(&incremental).len(), 1, "{report}");
+    assert!(old.join("new").is_file());
+}
+
+#[test]
+fn w4_fails_before_the_registry_rename_and_the_record_stays_with_a_way_to_clear_it() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // The verify fails (a marker), every copy goes back, and clearing the
+    // record fails before its rename.
+    let (_inc, old, report) = trim_with_faults(
+        &lab,
+        "record-w4-before",
+        Some("prune.trim-renamed"),
+        &marker_in_copies,
+    );
+    assert!(report.contains("could not be cleared"), "{report}");
+    assert!(report.contains("names asides that are gone"), "{report}");
+    assert!(report.contains("ferric targets forget"), "{report}");
+    assert!(old.join("s/f").is_file(), "{report}");
+    assert!(
+        matches!(
+            pending_of(&lab, &t),
+            Some(ferric::target::Pending::Sweeping { .. })
+        ),
+        "{report}"
+    );
+}
+
+#[test]
+fn w4_fails_after_the_registry_rename_and_the_clear_is_visible_but_not_durable() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (_inc, old, report) = trim_with_faults(
+        &lab,
+        "record-w4-after",
+        Some("prune.trim-renamed"),
+        &marker_in_copies,
+    );
+    assert!(
+        report.contains("was cleared, but its directory sync failed"),
+        "{report}"
+    );
+    assert!(report.contains("may come back"), "{report}");
+    assert!(old.join("s/f").is_file(), "{report}");
+    assert!(pending_of(&lab, &t).is_none(), "{report}");
+}
+
+#[test]
+fn the_held_reason_names_the_cause_of_each_copy() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (a, b) = (
+        t.join("debug/incremental/w-a"),
+        t.join("debug/incremental/w-b"),
+    );
+    for dir in [&a, &b] {
+        fs::create_dir_all(dir.join("s")).unwrap();
+        fs::write(dir.join("s/f"), b"data").unwrap();
+        age(dir, 30);
+    }
+    let incremental = t.join("debug/incremental");
+    let pauses = lab.sb.root.join("pauses-two-causes");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renamed:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, "prune.trim-renamed"));
+    // One marker fails the verify. Copy A: its old name is taken. Copy B: its
+    // aside is swapped for another entry.
+    let asides = trim_asides(&incremental);
+    assert_eq!(asides.len(), 2, "{asides:?}");
+    for aside in &asides {
+        let name = aside.file_name().unwrap().to_string_lossy().into_owned();
+        if name.contains("w-a") {
+            fs::write(aside.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+            fs::create_dir_all(&a).unwrap();
+        } else {
+            fs::rename(aside, incremental.join("w-b-planned-copy")).unwrap();
+            fs::create_dir_all(aside.join("s")).unwrap();
+            fs::write(aside.join("s/f"), b"foreign").unwrap();
+        }
+    }
+    go(&pauses, "prune.trim-renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    match pending_of(&lab, &t) {
+        Some(ferric::target::Pending::Sweeping {
+            held: Some(why),
+            items,
+            ..
+        }) => {
+            assert_eq!(items.len(), 2, "{items:?}");
+            assert!(why.contains("its old name is taken"), "{why}");
+            assert!(
+                why.contains("no longer the entry that was seen right after its rename"),
+                "{why}"
+            );
+        }
+        other => panic!("no held record: {other:?} {}", prune_out(&lab)),
+    }
+}
+
+#[test]
+fn a_parent_sync_failure_lists_only_the_copy_whose_parent_failed() {
+    // Two copies, two parents (debug and release): the first restored parent's
+    // sync fails (one time), the second must still be synced and not listed.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug", "release"], 1);
+    write_sweep_config(&lab, 0);
+    let out = lab.sb.root.join("parent-sync.json");
+    let pauses = lab.sb.root.join("pauses-parent-sync");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renamed:{}", pauses.display());
+    let trace = lab.sb.root.join("trace-parent-sync");
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["prune", "--incremental", "--apply", "--json"])
+        .env("FERRIC_TEST_PAUSE", &spec)
+        .env("FERRIC_TEST_TRACE", &trace)
+        .env(
+            "FERRIC_TEST_FAULT",
+            if cfg!(target_os = "macos") {
+                "procscan-skip-uninspectable,rollback-sync-error#1".to_owned()
+            } else {
+                "procscan-skip-uninspectable,prune-any-os,rollback-sync-error#1".to_owned()
+            },
+        )
+        .stdout(fs::File::create(&out).unwrap());
+    let mut pruner = Supervised::spawn(cmd);
+    assert!(reached(&pauses, "prune.trim-renamed"));
+    for dir in ["debug", "release"] {
+        for aside in trim_asides(&t.join(dir).join("incremental")) {
+            fs::write(aside.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+        }
+    }
+    go(&pauses, "prune.trim-renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = fs::read_to_string(out).unwrap_or_default();
+    // EVERY restored parent was tried, also after the first one failed.
+    let steps = fs::read_to_string(&trace).expect("the trace file");
+    assert_eq!(steps.matches("prune.rollback-sync:").count(), 2, "{steps}");
+    let first_parent = steps
+        .lines()
+        .find_map(|l| l.split("prune.rollback-sync:").nth(1))
+        .map(|p| p.trim().to_owned())
+        .expect("a first sync attempt");
+    // The text counts the listed copy, whether it stayed aside or went back
+    // without a durable sync.
+    assert!(
+        report.contains("1 renamed copies are listed in a held record"),
+        "{report}"
+    );
+    // Both copies are back at their names.
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    match entry.pending {
+        Some(ferric::target::Pending::Sweeping { items, held, .. }) => {
+            assert_eq!(
+                items.len(),
+                1,
+                "only the copy whose parent failed: {items:?}"
+            );
+            // It is the copy in the parent whose sync failed (the first one
+            // that was tried).
+            let parent = items[0].0.parent().unwrap().display().to_string();
+            assert_eq!(parent, first_parent, "{items:?} {steps}");
+            assert!(held.is_some());
+        }
+        other => panic!("no held record: {other:?}"),
+    }
+}
+
+#[test]
+fn an_ordinary_trims_record_cannot_be_finished_by_recovery_until_the_verify_passed() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let old = t.join("debug/incremental/w-old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("x"), "x").unwrap();
+    age(&old, 30);
+    let pauses = lab.sb.root.join("pauses-record-kind");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renamed:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, "prune.trim-renamed"));
+    // The copy is renamed and not verified yet (a crash here would leave this
+    // record): it is one that recovery never removes.
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    match &entry.pending {
+        Some(ferric::target::Pending::Sweeping { held, .. }) => {
+            assert!(held.is_some(), "no held reason before the verify");
+        }
+        other => panic!("a record that recovery would finish: {other:?}"),
+    }
+    go(&pauses, "prune.trim-renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    // Verified and deleted: the record is gone.
+    assert!(!old.exists(), "{}", prune_out(&lab));
+    let after = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert!(after.pending.is_none(), "{:?}", after.pending);
+}
+
+#[test]
+fn a_copy_whose_old_name_is_taken_stays_held_and_the_others_go_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let incremental = t.join("debug/incremental");
+    let (first, second) = (all[0].clone(), all[1].clone());
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        let asides = trim_asides(&incremental);
+        // A marker in the copy of the first candidate fails the verify, and a
+        // new dir takes the first candidate's old name: that copy can't go back.
+        let held = asides
+            .iter()
+            .find(|a| a.file_name().unwrap().to_string_lossy().contains("w-0abc"))
+            .unwrap();
+        fs::write(held.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+        fs::create_dir_all(&first).unwrap();
+        fs::write(first.join("new"), b"x").unwrap();
+    });
+    // The second copy went back; the first stays aside under a held record.
+    assert!(second.join("s/f").is_file(), "{report}");
+    assert!(first.join("new").is_file(), "{report}");
+    let asides = trim_asides(&incremental);
+    assert_eq!(asides.len(), 1, "{asides:?} {report}");
+    assert!(asides[0].join("s/f").is_file(), "{report}");
+    assert!(report.contains("held record"), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    match entry.pending {
+        Some(ferric::target::Pending::Sweeping { items, held, .. }) => {
+            assert_eq!(items.len(), 1, "{items:?}");
+            assert!(held.is_some(), "no held reason");
+        }
+        other => panic!("no held sweeping record: {other:?}"),
+    }
+}
+
+#[test]
+fn a_rename_whose_sync_failed_is_put_back_with_the_others() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let incremental = t.join("debug/incremental");
+    // The first rename's sync fails (the copy counts as moved), and a marker
+    // in the copies fails the verify: both copies go back.
+    let out = lab.sb.root.join("sync-fail.json");
+    let pauses = lab.sb.root.join("pauses-sync-fail");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renamed:{}", pauses.display());
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["prune", "--incremental", "--apply", "--json"])
+        .env("FERRIC_TEST_PAUSE", &spec)
+        .env(
+            "FERRIC_TEST_FAULT",
+            if cfg!(target_os = "macos") {
+                "procscan-skip-uninspectable,trim-rename-sync-error#1".to_owned()
+            } else {
+                "procscan-skip-uninspectable,prune-any-os,trim-rename-sync-error#1".to_owned()
+            },
+        )
+        .stdout(fs::File::create(&out).unwrap());
+    let mut pruner = Supervised::spawn(cmd);
+    assert!(reached(&pauses, "prune.trim-renamed"));
+    let _ = &incremental;
+    go(&pauses, "prune.trim-renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = fs::read_to_string(out).unwrap_or_default();
+    // A rename that is not durable: nothing is deleted, all copies go back.
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("durable"), "{report}");
+}
+
+#[test]
+fn a_verify_that_runs_out_of_budget_rolls_the_sweep_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    // The smallest work limit at which the pass gets as far as the renames
+    // is too small for the verify of the copies after them: it must roll back.
+    let trace = lab.sb.root.join("trace-budget");
+    let mut found = None;
+    for limit in 4..=120u64 {
+        let _ = fs::remove_file(&trace);
+        let report = sweep_cli(
+            &lab,
+            &[
+                ("FERRIC_TEST_WORK_LIMIT", &limit.to_string()),
+                ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+            ],
+        );
+        let steps = fs::read_to_string(&trace).unwrap_or_default();
+        if steps.contains("prune.trim-renamed") {
+            found = Some((limit, report, steps));
+            break;
+        }
+    }
+    let (limit, report, steps) = found.expect("a limit at which the renames start");
+    assert!(
+        !steps.contains("prune.trim-verified"),
+        "limit {limit}: {steps}"
+    );
+    // The marker walks of the renamed copies are what ran out (they run
+    // before the ancestor re-list): they did not finish.
+    assert!(
+        !steps.contains("prune.verify-walked"),
+        "the walk of the copies was not charged to the budget: limit {limit}: {steps}"
+    );
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("put back"), "limit {limit}: {report}");
+}
+
+#[test]
+fn a_held_record_decodes_as_sweeping_in_an_older_ferric_and_stays_through_a_build() {
+    #[derive(Debug, serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    #[allow(
+        dead_code,
+        reason = "a copy of the record kinds that an older ferric knows"
+    )]
+    enum OldPending {
+        Deleting { aside: PathBuf },
+        Trimming { items: Vec<(PathBuf, PathBuf)> },
+        Sweeping { items: Vec<(PathBuf, PathBuf)> },
+        Conflict { aside: PathBuf },
+    }
+    let held = ferric::target::Pending::Sweeping {
+        items: vec![(PathBuf::from("/t/a"), PathBuf::from("/t/.a.ferric-trim-1"))],
+        ids: vec![Some((1, 2))],
+        held: Some("a marker is inside the renamed copy".to_owned()),
+        causes: vec!["name_taken".to_owned()],
+    };
+    let json = serde_json::to_string(&held).unwrap();
+    assert!(json.contains("\"held\""), "{json}");
+    // The older ferric reads it as an ordinary `sweeping` record: the unknown
+    // field is ignored, the items are the same.
+    match serde_json::from_str::<OldPending>(&json).unwrap() {
+        OldPending::Sweeping { items } => {
+            assert_eq!(
+                items,
+                vec![(PathBuf::from("/t/a"), PathBuf::from("/t/.a.ferric-trim-1"))]
+            );
+        }
+        other => panic!("an older ferric reads {other:?}"),
+    }
+    // A record without the field (written by an older ferric) still decodes.
+    let plain = r#"{"kind":"sweeping","items":[["/t/a","/t/.a.ferric-trim-1"]],"ids":[null]}"#;
+    assert!(matches!(
+        serde_json::from_str::<ferric::target::Pending>(plain).unwrap(),
+        ferric::target::Pending::Sweeping { held: None, .. }
+    ));
+    // `record()` after a build carries the pending record over.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let mut entry = ferric::target::entry(&lab.sb.home(), &id).unwrap();
+    entry.pending = Some(held.clone());
+    // Through the registry directory's descriptor, as the shared-state rule says.
+    write_entry(&lab.sb.home(), &id, &serde_json::to_vec(&entry).unwrap());
+    lab.build(0);
+    let after = ferric::target::entry(&lab.sb.home(), &id).unwrap();
+    assert_eq!(
+        after.pending,
+        Some(held),
+        "the build dropped the held record"
+    );
+}
+
 #[test]
 fn a_marker_added_to_an_ancestor_after_its_listing_stops_the_sweep_at_the_end() {
     let lab = lab(1);
@@ -5724,6 +6621,8 @@ fn an_incremental_pass_never_finishes_an_ordinary_prunes_leftover() {
     entry.pending = Some(ferric::target::Pending::Sweeping {
         items: vec![(t.join("debug/deps"), aside.clone())],
         ids: vec![ids],
+        held: None,
+        causes: Vec::new(),
     });
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
     let done = prune::finish_leftovers_paced(
@@ -5834,6 +6733,8 @@ fn the_opt_in_worker_logs_a_sweeping_record_it_skips_for_provenance() {
     entry.pending = Some(ferric::target::Pending::Sweeping {
         items: vec![(inc.join("w-old"), aside.clone())],
         ids: vec![ferric::target::ids(&aside)],
+        held: None,
+        causes: Vec::new(),
     });
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
     write_sweep_config(&lab, 0);
@@ -5899,7 +6800,12 @@ fn write_sweeping(lab: &Lab, items: Vec<(PathBuf, PathBuf)>, ids: Vec<Option<(u6
     let home = lab.sb.home();
     let id = lab.id(&lab.target(0));
     let mut entry = ferric::target::entry(&home, &id).unwrap();
-    entry.pending = Some(ferric::target::Pending::Sweeping { items, ids });
+    entry.pending = Some(ferric::target::Pending::Sweeping {
+        items,
+        ids,
+        held: None,
+        causes: Vec::new(),
+    });
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
 }
 
@@ -7991,4 +8897,545 @@ fn the_plan_and_the_event_show_each_candidates_files() {
     plan_only_worker(&lab);
     let plans = w0_plans(&lab);
     assert!(plans[0].contains("\"files\":1"), "{plans:?}");
+}
+
+// The orch's gate round on the trim record: each row below was red first.
+
+/// A sweep (`prune --incremental --apply`) with extra record faults.
+fn sweep_with_faults(lab: &Lab, faults: &str) -> String {
+    let out = lab.sb.root.join("sweep-faults-out.json");
+    let mut base = "procscan-skip-uninspectable".to_owned();
+    if cfg!(not(target_os = "macos")) {
+        base.push_str(",prune-any-os");
+    }
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["prune", "--incremental", "--apply", "--json"])
+        .env("FERRIC_TEST_FAULT", format!("{base},{faults}"))
+        .stdout(fs::File::create(&out).unwrap());
+    let mut pruner = Supervised::spawn(cmd);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    fs::read_to_string(out).unwrap_or_default()
+}
+
+#[test]
+fn w2_promotes_only_when_the_plan_and_both_observations_agree() {
+    // Disagreement: the first observation after the rename names another entry
+    // than the plan and the later observation. Nothing is promoted or deleted.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (incremental, _old, report) =
+        trim_with_faults(&lab, "seen-identity-mismatch", None, &|_, _| {});
+    assert!(
+        !matches!(
+            pending_of(&lab, &t),
+            Some(ferric::target::Pending::Trimming { .. })
+        ),
+        "the finishable record was written: {report}"
+    );
+    let asides = trim_asides(&incremental);
+    assert_eq!(asides.len(), 1, "{asides:?} {report}");
+    assert!(
+        asides[0].join("s/f").is_file(),
+        "the copy was deleted: {report}"
+    );
+    // Agreement: the same trim without the fault is promoted and finished.
+    let lab = lab_again();
+    lab.build(0);
+    let t = lab.target(0);
+    let (incremental, old, report) =
+        trim_with_faults(&lab, "procscan-skip-uninspectable", None, &|_, _| {});
+    assert!(!old.exists(), "{report}");
+    assert!(trim_asides(&incremental).is_empty(), "{report}");
+    assert!(pending_of(&lab, &t).is_none(), "{report}");
+}
+
+/// A second lab for a row that runs two labs one after the other.
+fn lab_again() -> Lab {
+    lab(1)
+}
+
+#[test]
+fn a_w2_that_cannot_be_read_back_never_promises_that_a_later_pass_finishes_the_record() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // W2 fails and its read-back is unreadable; all copies go back; then W4
+    // fails with an unreadable read-back too. The outcome did not see the
+    // finishable record: it never says that a later pass finishes it. (The
+    // read-back is simulated: no registry path is written by the test hook.)
+    let (_inc, old, report) = trim_with_faults(
+        &lab,
+        "record-w2-unreadable,record-w4-unreadable",
+        None,
+        &|_, _| {},
+    );
+    assert!(old.join("s/f").is_file(), "{report}");
+    assert!(report.contains("can't be read back"), "{report}");
+    assert!(!report.contains("a later pass finishes"), "{report}");
+    assert!(report.contains("ferric targets forget"), "{report}");
+    let _ = t;
+}
+
+#[test]
+fn when_w1_comes_back_after_a_failed_w4_the_outcome_says_how_to_clear_it() {
+    let lab = lab(1);
+    lab.build(0);
+    // W2 fails before the rename (the W1 record stands); the copies go back;
+    // W4 fails before the rename too: W1 is what the registry holds.
+    let (_inc, old, report) =
+        trim_with_faults(&lab, "record-w2-before,record-w4-before", None, &|_, _| {});
+    assert!(old.join("s/f").is_file(), "{report}");
+    assert!(!report.contains("a later pass finishes"), "{report}");
+    assert!(report.contains("ferric targets forget"), "{report}");
+}
+
+#[test]
+fn the_clear_after_a_finished_trim_is_read_back_and_a_failure_is_reported() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (_inc, old, report) = trim_with_faults(&lab, "record-w4-before", None, &|_, _| {});
+    assert!(!old.exists(), "the copy was not deleted: {report}");
+    assert!(report.contains("could not be cleared"), "{report}");
+    assert!(report.contains("a later pass finishes"), "{report}");
+    assert!(
+        matches!(
+            pending_of(&lab, &t),
+            Some(ferric::target::Pending::Trimming { .. })
+        ),
+        "{report}"
+    );
+}
+
+#[test]
+fn the_clear_after_a_finished_sweep_says_that_a_hold_may_remain_and_how_to_clear_it() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_faults(&lab, "record-w4-before");
+    assert!(all.iter().all(|dir| !dir.exists()), "{report}");
+    assert!(report.contains("could not be cleared"), "{report}");
+    assert!(report.contains("may remain"), "{report}");
+    assert!(report.contains("ferric targets forget"), "{report}");
+    assert!(matches!(
+        pending_of(&lab, &t),
+        Some(ferric::target::Pending::Sweeping { .. })
+    ));
+}
+
+/// The original name of a trim's aside (`.<name>.ferric-trim-<suffix>`).
+fn original_of(aside: &Path) -> PathBuf {
+    let name = aside.file_name().unwrap().to_string_lossy().into_owned();
+    let name = name.strip_prefix('.').unwrap();
+    let name = name.split(".ferric-trim-").next().unwrap();
+    aside.with_file_name(name)
+}
+
+#[test]
+fn the_held_record_keeps_a_cause_for_every_listed_copy() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let incremental = t.join("debug/incremental");
+    for n in 0..10 {
+        let dir = incremental.join(format!("w-{n:02}"));
+        fs::create_dir_all(dir.join("s")).unwrap();
+        fs::write(dir.join("s/f"), b"data").unwrap();
+        age(&dir, 30);
+    }
+    let pauses = lab.sb.root.join("pauses-ten-causes");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renamed:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, "prune.trim-renamed"));
+    // One marker fails the verify; every old name is taken.
+    let asides = trim_asides(&incremental);
+    assert_eq!(asides.len(), 10, "{asides:?}");
+    fs::write(asides[0].join("s").join(ferric::target::MARKER), b"{}").unwrap();
+    for aside in &asides {
+        fs::create_dir_all(original_of(aside)).unwrap();
+    }
+    go(&pauses, "prune.trim-renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    match pending_of(&lab, &t) {
+        Some(ferric::target::Pending::Sweeping {
+            held: Some(why),
+            items,
+            ..
+        }) => {
+            assert_eq!(items.len(), 10, "{items:?}");
+            assert_eq!(why.matches("its old name is taken").count(), 10, "{why}");
+        }
+        other => panic!("no held record: {other:?} {}", prune_out(&lab)),
+    }
+    // The outcome bounds what it shows, not what the record keeps.
+    assert!(
+        prune_out(&lab).contains("its old name is taken (10)"),
+        "{}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
+fn an_old_name_that_cannot_be_checked_is_not_called_taken() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (_inc, _old, report) = trim_with_faults(
+        &lab,
+        "old-name-lookup-error",
+        Some("prune.trim-renamed"),
+        &marker_in_copies,
+    );
+    match pending_of(&lab, &t) {
+        Some(ferric::target::Pending::Sweeping {
+            held: Some(why), ..
+        }) => {
+            assert!(why.contains("its old name can't be checked"), "{why}");
+            assert!(!why.contains("taken"), "{why}");
+        }
+        other => panic!("no held record: {other:?} {report}"),
+    }
+}
+
+#[test]
+fn a_skipped_target_names_the_held_reason_and_the_clear_steps() {
+    let lab = lab(1);
+    lab.build(0);
+    // A held record: the verify fails (a marker) and the old name is taken.
+    let (_inc, _old, _report) = trim_with_faults(
+        &lab,
+        "procscan-skip-uninspectable",
+        Some("prune.trim-renamed"),
+        &|incremental, old| {
+            marker_in_copies(incremental, old);
+            fs::create_dir_all(old.join("s")).unwrap();
+        },
+    );
+    let mut again = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(again.wait(), Some(0), "{}", again.stderr());
+    let report = prune_out(&lab);
+    assert!(report.contains("its old name is taken"), "{report}");
+    assert!(report.contains("ferric targets forget"), "{report}");
+}
+
+#[test]
+fn forget_refuses_a_registration_that_records_another_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    let mut other = ferric::target::entry(&home, &id).unwrap();
+    other.target = PathBuf::from("/elsewhere/target");
+    write_entry(&home, &id, &serde_json::to_vec(&other).unwrap());
+    let result = ferric::target::forget(&home, &t);
+    assert!(result.is_err(), "{result:?}");
+    let kept = ferric::target::entry(&home, &id).expect("the registration was removed");
+    assert_eq!(kept.target, PathBuf::from("/elsewhere/target"));
+}
+
+#[test]
+fn forget_removes_nothing_when_the_registration_is_replaced_while_it_runs() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    let pauses = lab.sb.root.join("pauses-forget");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("targets.forget-checked:{}", pauses.display());
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["targets", "forget"])
+        .arg(&t)
+        .env("FERRIC_TEST_PAUSE", &spec);
+    let mut forget = Supervised::spawn(cmd);
+    assert!(reached(&pauses, "targets.forget-checked"));
+    // Another writer replaces the registration (a new file) after the check.
+    let mut newer = ferric::target::entry(&home, &id).unwrap();
+    newer.last_command = "a newer registration".to_owned();
+    write_entry(&home, &id, &serde_json::to_vec(&newer).unwrap());
+    go(&pauses, "targets.forget-checked");
+    assert_ne!(forget.wait(), Some(0), "{}", forget.stderr());
+    let kept = ferric::target::entry(&home, &id).expect("the newer registration was removed");
+    assert_eq!(kept.last_command, "a newer registration");
+}
+
+#[test]
+fn a_parent_changed_after_the_renames_puts_every_copy_back_and_deletes_nothing() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let moved = t.join("debug/incremental-moved");
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        fs::rename(t.join("debug/incremental"), &moved).unwrap();
+        fs::create_dir_all(t.join("debug/incremental")).unwrap();
+    });
+    for dir in &all {
+        let name = dir.file_name().unwrap();
+        assert!(moved.join(name).join("s/f").is_file(), "{report}");
+    }
+    assert!(trim_asides(&moved).is_empty(), "{report}");
+    assert!(report.contains("put back"), "{report}");
+}
+
+#[test]
+fn an_ancestor_changed_after_the_renames_puts_every_copy_back_and_deletes_nothing() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let moved = t.join("debug-moved");
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        fs::rename(t.join("debug"), &moved).unwrap();
+        fs::create_dir_all(t.join("debug/incremental")).unwrap();
+    });
+    for dir in &all {
+        let name = dir.file_name().unwrap();
+        assert!(
+            moved.join("incremental").join(name).join("s/f").is_file(),
+            "{report}"
+        );
+    }
+    assert!(
+        trim_asides(&moved.join("incremental")).is_empty(),
+        "{report}"
+    );
+    assert!(report.contains("put back"), "{report}");
+}
+
+#[test]
+fn an_intermediate_ancestor_replaced_while_the_parent_stays_reachable_puts_every_copy_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let aside = t.join("debug-aside");
+    // After the renames: `debug` (between the target and the kept parent) is
+    // replaced by a new dir, and the kept parent `incremental` (the same dir,
+    // same identity) is moved into it: it is reachable at the same path.
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        fs::rename(t.join("debug"), &aside).unwrap();
+        fs::create_dir_all(t.join("debug")).unwrap();
+        fs::rename(aside.join("incremental"), t.join("debug/incremental")).unwrap();
+    });
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    assert!(
+        trim_asides(&t.join("debug/incremental")).is_empty(),
+        "{report}"
+    );
+    assert!(report.contains("put back"), "{report}");
+}
+
+#[test]
+fn forget_refuses_while_a_build_holds_the_lease_of_the_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    let _lease = ferric::lease::try_exclusive(&home, &id).unwrap().unwrap();
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args(["targets", "forget"]).arg(&t);
+    let mut forget = Supervised::spawn(cmd);
+    assert_ne!(forget.wait(), Some(0), "{}", forget.stderr());
+    assert!(
+        ferric::target::entry(&home, &id).is_some(),
+        "the registration was removed while a lease was held"
+    );
+}
+
+#[test]
+fn forget_checks_the_recorded_target_even_when_the_record_cannot_be_decoded() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    // A record of another shape (a newer ferric's): it has a target and no
+    // other field that this build knows.
+    write_entry(
+        &home,
+        &id,
+        br#"{"target":"/elsewhere/target","kind":"from a newer ferric"}"#,
+    );
+    let result = ferric::target::forget(&home, &t);
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        home.targets_dir().join(format!("{id}.json")).exists(),
+        "the registration was removed"
+    );
+}
+
+#[test]
+fn a_clear_after_a_finished_trim_that_cannot_be_read_back_promises_nothing() {
+    let lab = lab(1);
+    lab.build(0);
+    let (_inc, old, report) = trim_with_faults(&lab, "record-w4-unreadable", None, &|_, _| {});
+    assert!(!old.exists(), "the copy was not deleted: {report}");
+    assert!(report.contains("could not be cleared"), "{report}");
+    assert!(report.contains("can't be read back"), "{report}");
+    assert!(!report.contains("a later pass finishes"), "{report}");
+    assert!(report.contains("ferric targets forget"), "{report}");
+}
+
+#[test]
+fn the_event_of_a_skipped_held_record_keeps_only_fixed_causes() {
+    let lab = lab(1);
+    lab.build(0);
+    // A held record: the verify fails (a marker) and the old name is taken.
+    let (_inc, _old, _report) = trim_with_faults(
+        &lab,
+        "procscan-skip-uninspectable",
+        Some("prune.trim-renamed"),
+        &|incremental, old| {
+            marker_in_copies(incremental, old);
+            fs::create_dir_all(old.join("s")).unwrap();
+        },
+    );
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_faults(&lab, "procscan-skip-uninspectable");
+    let events = fs::read_to_string(lab.sb.home().events_path()).unwrap_or_default();
+    let line = events
+        .lines()
+        .find(|l| l.contains("prune.incremental_leftover_skipped"))
+        .unwrap_or_else(|| panic!("no leftover event: {events} {report}"));
+    assert!(line.contains("held_causes"), "{line}");
+    assert!(line.contains("its old name is taken"), "{line}");
+    // The free text of the held reason (a path of a renamed copy) is not in it.
+    assert!(!line.contains("renamed copy"), "{line}");
+    assert!(!line.contains("per copy"), "{line}");
+}
+
+/// The events of `kind` that the run wrote.
+fn event_lines(lab: &Lab, kind: &str) -> Vec<String> {
+    fs::read_to_string(lab.sb.home().events_path())
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains(&format!("\"kind\":\"{kind}\"")))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_event_that_creates_a_hold_carries_only_fixed_causes() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let incremental = t.join("debug/incremental");
+    // The verify fails (a marker), and every old name is taken: both copies
+    // stay aside under a held record.
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        let asides = trim_asides(&incremental);
+        fs::write(asides[0].join("s").join(ferric::target::MARKER), b"{}").unwrap();
+        for aside in &asides {
+            fs::create_dir_all(original_of(aside)).unwrap();
+        }
+    });
+    // The operator's stdout keeps the detail.
+    assert!(report.contains("renamed copy"), "{report}");
+    assert!(all.len() == 2);
+    let lines = event_lines(&lab, "prune.incremental");
+    let line = lines
+        .iter()
+        .find(|l| l.contains("held record"))
+        .unwrap_or_else(|| panic!("no hold event: {lines:?} {report}"));
+    assert!(
+        line.contains("\"causes\":{\"its old name is taken\":2}"),
+        "{line}"
+    );
+    assert!(!line.contains("renamed copy"), "{line}");
+    assert!(!line.contains("per copy"), "{line}");
+    assert!(!line.contains("ferric targets forget"), "{line}");
+}
+
+#[test]
+fn an_ordinary_held_trim_writes_no_free_text_of_the_hold_to_the_events() {
+    let lab = lab(1);
+    lab.build(0);
+    let (_inc, _old, report) = trim_with_faults(
+        &lab,
+        "procscan-skip-uninspectable",
+        Some("prune.trim-renamed"),
+        &|incremental, old| {
+            marker_in_copies(incremental, old);
+            fs::create_dir_all(old.join("s")).unwrap();
+        },
+    );
+    // The operator's stdout keeps the detail; the events do not.
+    assert!(report.contains("renamed copy"), "{report}");
+    let events = fs::read_to_string(lab.sb.home().events_path()).unwrap_or_default();
+    assert!(!events.contains("renamed copy"), "{events}");
+    assert!(!events.contains("per copy"), "{events}");
+    assert!(!events.contains("ferric targets forget"), "{events}");
+}
+
+#[test]
+fn held_cause_counts_come_from_the_structured_causes_not_from_the_text() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let incremental = t.join("debug/incremental");
+    // The dir's own name holds the words of another cause.
+    let dir = incremental.join("w-its old name is taken");
+    fs::create_dir_all(dir.join("s")).unwrap();
+    fs::write(dir.join("s/f"), b"data").unwrap();
+    age(&dir, 30);
+    let pauses = lab.sb.root.join("pauses-text-cause");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.trim-renamed:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, "prune.trim-renamed"));
+    // The aside is swapped for another entry: the cause is "changed".
+    let asides = trim_asides(&incremental);
+    assert_eq!(asides.len(), 1, "{asides:?}");
+    fs::rename(&asides[0], incremental.join("moved-planned-copy")).unwrap();
+    fs::create_dir_all(asides[0].join("s")).unwrap();
+    fs::write(asides[0].join("s/f"), b"foreign").unwrap();
+    go(&pauses, "prune.trim-renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    match pending_of(&lab, &t) {
+        Some(ferric::target::Pending::Sweeping { causes, .. }) => {
+            assert_eq!(causes, vec!["changed".to_owned()]);
+        }
+        other => panic!("no held record: {other:?} {}", prune_out(&lab)),
+    }
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_faults(&lab, "procscan-skip-uninspectable");
+    let lines = event_lines(&lab, "prune.incremental_leftover_skipped");
+    let line = lines
+        .last()
+        .unwrap_or_else(|| panic!("no leftover event: {report}"));
+    assert!(
+        line.contains(
+            "\"held_causes\":{\"it is no longer the entry that was seen right after its rename\":1}"
+        ),
+        "{line}"
+    );
+    assert!(!line.contains("\"its old name is taken\":"), "{line}");
+    // An older record has no structured causes: no counts.
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    if let Some(ferric::target::Pending::Sweeping { causes, .. }) = entry.pending.as_mut() {
+        causes.clear();
+    }
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let report = sweep_with_faults(&lab, "procscan-skip-uninspectable");
+    let lines = event_lines(&lab, "prune.incremental_leftover_skipped");
+    let line = lines
+        .last()
+        .unwrap_or_else(|| panic!("no leftover event: {report}"));
+    assert!(line.contains("\"held_causes\":null"), "{line}");
 }

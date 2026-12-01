@@ -52,11 +52,12 @@ ferric does not install Kache. ferric uses environment variables to enable Kache
 
 A release can change the pool format or the holder protocol. Use an idle machine for the upgrade.
 
-1. Stop all builds. Stop shells, harnesses, and agents that can start builds. Keep them stopped until step 5.
+1. Stop all builds. Stop shells, harnesses, and agents that can start builds. Keep them stopped until step 6.
    Check that `ferric slots --json` shows no `held`, `claims`, or `waiting` entries in any pool.
    Wait for the background prune sweep to end. `pgrep -fl 'ferric prune-sweep'` must show nothing.
    The sweep starts in its own session after a heavy build. It uses the config it started with. Empty pools do not show whether the sweep ended.
-2. Use `readlink "$FERRIC_HOME/bin/cargo"` to identify the installed binary. `ferric setup` links `bin/cargo` and `bin/ferric` to it.
+2. **Check the prune records (the cutover gate).** Do this only when every registry writer is stopped: no build, no background sweep, and no foreground `ferric prune --apply` (wait until `pgrep -fl 'ferric prune'` shows nothing). Copy the new binary next to the installed file (for example `ferric.new`, as in step 3), but do not rename it yet. Read each registry file, `$FERRIC_HOME/targets/<id>.json`, by the kind of its pending record, `pending.kind`, never by the top-level `state` (a build sets `state` back to `active` and keeps `pending`). Run: `[ -d "$FERRIC_HOME/targets" ] || echo "BLOCKS: no registry directory"; n=0; for f in "$FERRIC_HOME"/targets/*.json; do [ -e "$f" ] || continue; n=$((n+1)); jq -e '.pending == null' "$f" >/dev/null || echo "BLOCKS: $f"; done; echo "files: $n"; echo "decoded: $(<path of ferric.new> targets --json | jq length)"`. It must print no `BLOCKS` line, and `files` and `decoded` must be equal (the new binary lists only a file that it can decode as a registration, so a file that is JSON but not a registration shows as a difference; a `files` of 0 on a machine that has built anything means a wrong `$FERRIC_HOME`). A file with a pending record (`trimming`, `sweeping`, `deleting`, or any other kind), a file that `jq` cannot read, and a file that is not decoded BLOCK the upgrade until a person has reconciled each one by hand. Reconcile only what you can identify: put back or delete an aside that the record names only when you can tell what it holds; a record that cannot establish what an aside is stays untouched, and the upgrade stays blocked. For a file that cannot be read or decoded, look in the build target dirs of your worktrees for asides named `.<name>.ferric-trim-<suffix>`, then move the file out of `targets/` by hand (`ferric targets forget <T>` needs the target path, and fails on a file that is not UTF-8). After any manual reconciliation, run the whole check again from the start. Never hand such a record to automatic recovery: from this check until step 3 is done, run no `ferric prune --apply`. A `trimming` record from a build before the record model below can't be told from a verified one, and recovery would finish it.
+3. Use `readlink "$FERRIC_HOME/bin/cargo"` to identify the installed binary. `ferric setup` links `bin/cargo` and `bin/ferric` to it.
    Copy the new binary to a new file, such as `ferric.new`, in the installed binary's directory.
    Rename the new file over the installed binary (`mv -f ferric.new ferric`).
    Do not rename over the links in `$FERRIC_HOME/bin`. If you replace a link, the `cargo` shim keeps using the old binary.
@@ -64,16 +65,20 @@ A release can change the pool format or the holder protocol. Use an idle machine
    Do the same with `readlink "$FERRIC_HOME/bin/ferric"`, unless `bin/ferric` is itself the installed binary.
    Do not copy over the installed binary. On arm64 macOS, an in-place change to a signed binary can kill processes that use it.
    Do not remove the installed binary before you copy the new one. A shim that starts during that gap exits 70.
-3. Add new keys to `config.toml` only after you replace the binary.
+4. Add new keys to `config.toml` only after you replace the binary.
    An older binary rejects unknown keys. That rejection causes each shim to exit 70.
-4. Run `ferric doctor`. Check that it reports no failures.
-5. Start builds again.
+5. Run `ferric doctor`. Check that it reports no failures.
+6. Start builds again.
 
 ### Downgrade limits
 
 ferric does not support downgrades. An older binary refuses a pool with a newer format and does not rewrite it.
 It can reject new config keys. It cannot read newer registry records, such as a prune's `sweeping` record.
-If you rebuild the pools, their sizes return to the defaults. Open an issue before you try a downgrade.
+If you rebuild the pools, their sizes return to the defaults. Open an issue before you try a downgrade. The same check comes first: no registration may hold a pending record or be unreadable, because an older build can't keep a `sweeping` record (it drops one that it does not know, and an older build that rewrites it drops its `held` field).
+
+### Cutover contract for the record model
+
+(1) On an upgrade to a build with this change, the check in step 2 of "Upgrade ferric" above must pass: read `pending.kind` in every registration file (not the top-level `state`, which a build resets to `active`). A `trimming` record from an older build can't be told from a verified W2 record, and recovery would finish it. Any pending record, and any registration that can't be read, blocks the cutover until a person has reconciled it by hand. It is never handed to automatic recovery. (2) The same inventory comes before an incompatible downgrade, and before a reader that can't keep `sweeping` records runs: no pending record and no unreadable registration may exist; an older binary also runs with `incremental_delete = false` while any `sweeping` record exists. (3) The change that keeps a registration that a build can't decode (it never overwrites one) merges before any cutover step, and before `incremental_delete` is turned on. `incremental_delete` stays `false`; an ordinary `ferric prune --apply` deletes aged data today, and this contract does not change that.
 
 ### Switch from another build-slot guard
 

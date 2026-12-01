@@ -49,5 +49,7 @@ or a shell startup file.
 - [Pruning](docs/pruning.md): deletion rules, incremental sweeps, and recovery.
 - [macOS monitors](docs/watchdogs.md): scan monitoring and the dyld watchdog.
 
+Before you upgrade across a change to the prune record, run the cutover check in [Upgrade ferric](docs/operations.md#upgrade-ferric).
+
 See [Contributing](CONTRIBUTING.md) and the [security policy](SECURITY.md).
 ferric uses the [MIT license](LICENSE).

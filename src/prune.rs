@@ -389,6 +389,16 @@ pub enum Outcome {
         /// What.
         error: String,
     },
+    /// A trim was undone, and some copies stay aside (a held record, or no
+    /// record that could be written), for a person. It reads as `failed`; an
+    /// event carries only the fixed causes ([`Outcome::for_event`]).
+    #[serde(rename = "failed")]
+    Held {
+        /// What, for the operator (stdout, the private report).
+        error: String,
+        /// How many copies have each fixed cause.
+        causes: std::collections::BTreeMap<String, u64>,
+    },
     /// Some items were deleted, and some failed (a trim, or its recovery).
     Partial {
         /// The bytes freed (an upper bound).
@@ -411,6 +421,22 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    /// The outcome as an event records it. An operator's detail (paths, system
+    /// errors, clear steps) goes to stdout and the private report only: a held
+    /// outcome keeps its fixed causes and a fixed text.
+    #[must_use]
+    pub fn for_event(&self) -> Outcome {
+        match self {
+            Outcome::Held { causes, .. } => Outcome::Held {
+                error: "a trim was undone and some copies stay aside under a held record, for a \
+                        person; recovery never removes them"
+                    .to_owned(),
+                causes: causes.clone(),
+            },
+            other => other.clone(),
+        }
+    }
+
     /// The bytes this outcome freed (an upper bound).
     #[must_use]
     pub fn freed(&self) -> u64 {
@@ -3077,7 +3103,7 @@ fn emit_action(home: &Home, plan: &Plan, action: &str, path: &Path, bytes: u64, 
             "action": action,
             "path": path.display().to_string(),
             "bytes": bytes,
-            "result": result,
+            "result": result.for_event(),
         }),
     );
 }
@@ -3106,6 +3132,9 @@ fn parent_cap() -> usize {
 struct HeldParent {
     rel: PathBuf,
     ids: (u64, u64),
+    /// The identity of EVERY dir on the way down from the root to the parent
+    /// (one per component of `rel`, the parent last), as the pass saw them.
+    chain: Vec<(u64, u64)>,
     dir: std::rc::Rc<crate::fsat::Dir>,
 }
 
@@ -3176,6 +3205,7 @@ impl<'w> Pass<'w> {
         }
         let mut owned: Option<crate::fsat::Dir> = None;
         let mut at = self.target.clone();
+        let mut chain: Vec<(u64, u64)> = Vec::new();
         for name in names {
             at.push(name);
             let base = owned.as_ref().unwrap_or(&self.root);
@@ -3187,6 +3217,12 @@ impl<'w> Pass<'w> {
                 &mut self.clean,
                 &mut *self.work,
             )?;
+            chain.push(
+                child
+                    .self_stat()
+                    .map_err(|e| format!("{} can't be read: {e}", at.display()))?
+                    .ids,
+            );
             owned = Some(child);
         }
         let dir = match owned {
@@ -3212,6 +3248,7 @@ impl<'w> Pass<'w> {
         self.parents.push(HeldParent {
             rel: rel.to_path_buf(),
             ids,
+            chain,
             dir: dir.clone(),
         });
         Ok(dir)
@@ -3381,13 +3418,25 @@ impl<'w> Pass<'w> {
             if dir.self_stat().map(|s| s.ids).ok() != Some(root_ids) {
                 return Err("the target is not the dir that the pass opened".to_owned());
             }
-            for part in held.rel.components() {
+            // Every dir on the way is compared with the identity that was saved
+            // for it, not only the last one: an ancestor that was replaced
+            // while the parent stays reachable at the same path is found.
+            let mut at = PathBuf::new();
+            for (index, part) in held.rel.components().enumerate() {
                 let std::path::Component::Normal(name) = part else {
                     return Err("not below the target".to_owned());
                 };
+                at.push(name);
                 dir = dir
                     .child(name)
                     .map_err(|e| format!("{} can't be opened again: {e}", held.rel.display()))?;
+                let here = dir
+                    .self_stat()
+                    .map_err(|e| format!("{} can't be read again: {e}", at.display()))?
+                    .ids;
+                if held.chain.get(index) != Some(&here) {
+                    return Err(format!("{} is not the dir that was checked", at.display()));
+                }
             }
             let again = dir
                 .self_stat()
@@ -4072,17 +4121,24 @@ fn conflict_after_unlock(home: &Home, plan: &Plan, aside: &Path, why: &str) -> O
 /// Clears the entry's pending record if `matches` it, under the lease
 /// (taken with a brief bounded retry: if a build holds it longer, the
 /// record stays and the next pass clears it, since its aside copy is gone).
+/// Recovery's clears do not report; see [`clear_record`].
 fn clear_pending(home: &Home, id: &str, matches: impl Fn(&Pending) -> bool) {
+    let _ = clear_record(home, id, matches);
+}
+
+/// [`clear_pending`] through the record write that reads the registry back
+/// (W4). A clear that failed returns what a person needs to know: the
+/// registry's state, what remains, and how to clear it by hand.
+fn clear_record(home: &Home, id: &str, matches: impl Fn(&Pending) -> bool) -> Option<String> {
     // A brief, bounded retry: a hold of a few milliseconds (a child that a
     // fork gave a copy of the lease, until it execs) shouldn't leave the
     // record behind. A build that holds the lease longer wins: the record
     // stays, and the next pass clears it.
     let Ok(Some(_lease)) = crate::lease::try_exclusive_briefly(home, id) else {
-        return;
+        return None;
     };
-    let Some(mut entry) = target::entry(home, id) else {
-        return;
-    };
+    let before = target::entry(home, id)?;
+    let mut entry = before.clone();
     if entry.pending.as_ref().is_some_and(&matches) {
         match (entry.state.as_str(), entry.pending.take()) {
             ("trimming", _) => entry.state = "active".to_owned(),
@@ -4098,8 +4154,47 @@ fn clear_pending(home: &Home, id: &str, matches: impl Fn(&Pending) -> bool) {
             }
             _ => {}
         }
-        let _ = target::write_atomic_json(&home.targets_dir().join(format!("{id}.json")), &entry);
+        let registry = home.targets_dir().join(format!("{id}.json"));
+        let hint = clear_hint(&before.target);
+        // What may remain depends on what the read-back saw, not on the
+        // record that was read before the write.
+        let of_record = |record: &Entry| match &record.pending {
+            Some(Pending::Trimming { .. }) => {
+                "a later pass finishes it (its asides are gone)".to_owned()
+            }
+            Some(Pending::Sweeping { .. }) => format!(
+                "the sweeping record may remain, and recovery leaves it; to clear it, {hint}"
+            ),
+            _ => format!("to clear it, {hint}"),
+        };
+        return match write_tries(&registry, "W4", &before, &entry) {
+            Landed::Durable => None,
+            Landed::NotDurable(error) => Some(format!(
+                "the record was cleared, but its directory sync failed ({error}): after a crash \
+                 it may come back; {}",
+                of_record(&before)
+            )),
+            Landed::Missed(observed, error) => {
+                let after = match &observed {
+                    // The read-back is the old record: its kind decides.
+                    target::Observed::Old => of_record(&before),
+                    target::Observed::Absent => {
+                        "the next build registers the target again".to_owned()
+                    }
+                    // Not read back: nothing is promised.
+                    _ => format!(
+                        "the registry could not be read back, so a record may remain; a person \
+                         must clear it: {hint}"
+                    ),
+                };
+                Some(format!(
+                    "the record could not be cleared ({error}; {}); {after}",
+                    describe_observed(&observed, &before)
+                ))
+            }
+        };
     }
+    None
 }
 
 /// Deletes the aside `name` in `dir` (the entry `ids`), each file counted
@@ -4114,6 +4209,525 @@ fn paced_remove(
         dir.remove_expected_paced(name, ids, Some(&mut |bytes: u64| pacer.step(bytes)))
     } else {
         dir.remove_expected(name, ids)
+    }
+}
+
+/// The cause of a held copy: a fixed vocabulary, with no path and no system
+/// error text. The record stores one code per held copy; counts come only
+/// from those codes, never from the text of the held reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    Changed,
+    NameTaken,
+    NameUnchecked,
+    RenameBackFailed,
+    ParentNotSynced,
+}
+
+impl Cause {
+    fn code(self) -> &'static str {
+        match self {
+            Cause::Changed => "changed",
+            Cause::NameTaken => "name_taken",
+            Cause::NameUnchecked => "name_unchecked",
+            Cause::RenameBackFailed => "rename_back_failed",
+            Cause::ParentNotSynced => "parent_not_synced",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Cause> {
+        [
+            Cause::Changed,
+            Cause::NameTaken,
+            Cause::NameUnchecked,
+            Cause::RenameBackFailed,
+            Cause::ParentNotSynced,
+        ]
+        .into_iter()
+        .find(|cause| cause.code() == code)
+    }
+
+    /// The fixed text that a message or an event shows.
+    fn phrase(self) -> &'static str {
+        match self {
+            Cause::Changed => "it is no longer the entry that was seen right after its rename",
+            Cause::NameTaken => "its old name is taken",
+            Cause::NameUnchecked => "its old name can't be checked",
+            Cause::RenameBackFailed => "the rename back failed",
+            Cause::ParentNotSynced => "it went back, but its parent directory could not be synced",
+        }
+    }
+}
+
+/// How many copies have each cause, keyed by the fixed text of the cause.
+fn cause_counts(causes: impl Iterator<Item = Cause>) -> std::collections::BTreeMap<String, u64> {
+    let mut counts = std::collections::BTreeMap::new();
+    for cause in causes {
+        *counts.entry(cause.phrase().to_owned()).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// A copy that stays aside: its original path, its aside path, its seen
+/// identity, and why it is listed.
+type HeldCopy = (PathBuf, PathBuf, Option<(u64, u64)>, Cause, String);
+
+/// An item that a trim renames aside: its open parent, the aside name, and
+/// the identity and kind of the copy right after the rename.
+struct TrimMove<'a> {
+    item: &'a Item,
+    dir: std::rc::Rc<crate::fsat::Dir>,
+    aside: std::ffi::OsString,
+    seen: Option<((u64, u64), bool)>,
+}
+
+/// How many times a record write that holds or restores is tried.
+const RECORD_TRIES: usize = 3;
+
+/// What a record write that was tried up to [`RECORD_TRIES`] times left.
+enum Landed {
+    /// The new record is on disk, and durable.
+    Durable,
+    /// The new record is on disk (read back), but its directory sync failed.
+    NotDurable(io::Error),
+    /// The new record is not on disk: what the registry holds, and why.
+    Missed(target::Observed, io::Error),
+}
+
+/// Writes `to` over `from` (the record write named `label` in the trim's
+/// record model), trying again up to [`RECORD_TRIES`] times, and says what the
+/// registry holds after the last failure. It never assumes what an error means.
+fn write_tries(registry: &Path, label: &str, from: &Entry, to: &Entry) -> Landed {
+    let mut last = None;
+    for _ in 0..RECORD_TRIES {
+        match target::write_observed(registry, label, from, to) {
+            Ok(()) => return Landed::Durable,
+            Err(failed) => last = Some(failed),
+        }
+    }
+    match last {
+        Some(failed) if failed.observed == target::Observed::New => {
+            Landed::NotDurable(failed.error)
+        }
+        Some(failed) => Landed::Missed(failed.observed, failed.error),
+        None => Landed::Durable,
+    }
+}
+
+/// The record that `entry` holds, for a message.
+fn describe_record(entry: &Entry) -> String {
+    match &entry.pending {
+        Some(Pending::Trimming { .. }) => "the finishable trimming record".to_owned(),
+        Some(Pending::Sweeping {
+            held: Some(why), ..
+        }) => {
+            let why: String = why.chars().take(80).collect();
+            format!("a sweeping record with a held reason ({why})")
+        }
+        Some(Pending::Sweeping { held: None, .. }) => "the sweeping record".to_owned(),
+        Some(_) => "a pending record".to_owned(),
+        None => "an active entry with no record".to_owned(),
+    }
+}
+
+/// What a trim knows about the registry while it rolls back. The last DURABLE
+/// record (W1) and what the read-back said about the finishable one (W2) are
+/// kept apart: a W2 that could not be read back is neither the one nor the
+/// other, and the outcome never promises what was not seen.
+struct Known {
+    /// The record that is durable: the W1 entry.
+    durable: Entry,
+    /// W2 was tried: the entry it wrote, and what was read back after it.
+    w2: Option<(Entry, target::Observed)>,
+}
+
+impl Known {
+    fn first(w1: &Entry) -> Self {
+        Known {
+            durable: w1.clone(),
+            w2: None,
+        }
+    }
+
+    /// The entry that the next write's read-back compares with the old state:
+    /// the finishable record only if it was read back as the new one.
+    fn expected(&self) -> &Entry {
+        match &self.w2 {
+            Some((entry, target::Observed::New)) => entry,
+            _ => &self.durable,
+        }
+    }
+
+    /// The finishable record may be on disk (it was read back, or the
+    /// read-back could not tell).
+    fn finishable_may_be_on_disk(&self) -> bool {
+        matches!(
+            &self.w2,
+            Some((_, target::Observed::New | target::Observed::Unreadable(_)))
+        )
+    }
+
+    /// What may come back after a crash, for a message.
+    fn may_return(&self) -> String {
+        if self.finishable_may_be_on_disk() {
+            "the held record or the finishable trimming record".to_owned()
+        } else {
+            describe_record(&self.durable)
+        }
+    }
+}
+
+/// `text` cut to `max` characters, for a message (the record keeps it all).
+fn bounded(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_owned()
+    } else {
+        let head: String = text.chars().take(max).collect();
+        format!("{head}... (the record has the rest)")
+    }
+}
+
+/// What the registry holds after a record write that did not land.
+fn describe_observed(observed: &target::Observed, disk: &Entry) -> String {
+    match observed {
+        target::Observed::Old => format!("the record on disk is {}", describe_record(disk)),
+        target::Observed::Absent => "the registration file is gone".to_owned(),
+        target::Observed::Unreadable(why) => {
+            format!("the registry entry can't be read back ({why})")
+        }
+        target::Observed::New => "the new record is on disk".to_owned(),
+    }
+}
+
+/// What a person does about a sweeping record that no copy needs.
+fn clear_hint(target: &Path) -> String {
+    format!(
+        "run `ferric targets forget {}` (it drops the registration; the next build registers \
+         the target again; first make sure that no renamed copy is left aside for it)",
+        target.display()
+    )
+}
+
+/// The first record write (W1) of a trim failed, before any copy was moved:
+/// what the registry holds decides what happens. The old record is intact
+/// (nothing to undo); a record that landed is cleared again (W4, tried up to
+/// [`RECORD_TRIES`] times); if that can't be done, the outcome says that the
+/// `sweeping` record may remain, and how a person clears it.
+fn first_record_failed(
+    plan: &Plan,
+    registry: &Path,
+    before: &Entry,
+    w1: &Entry,
+    failed: target::WriteFailed,
+) -> Outcome {
+    let error = failed.error;
+    match failed.observed {
+        target::Observed::Old => Outcome::Failed {
+            error: format!(
+                "record the trim: {error}; nothing was moved, and the old record is intact"
+            ),
+        },
+        target::Observed::Absent => Outcome::Failed {
+            error: format!(
+                "record the trim: {error}; nothing was moved, but the registration file is \
+                 gone: the next build registers the target again"
+            ),
+        },
+        target::Observed::Unreadable(why) => Outcome::Failed {
+            error: format!(
+                "record the trim: {error}; nothing was moved, but the registry entry can't be \
+                 read back ({why}): a sweeping record may remain, and recovery leaves it: to \
+                 clear it, {}",
+                clear_hint(&plan.target)
+            ),
+        },
+        target::Observed::New => {
+            // The first record landed and only its directory sync failed.
+            match write_tries(registry, "W4", w1, before) {
+                Landed::Durable => Outcome::Failed {
+                    error: format!(
+                        "record the trim: {error}; the first record had landed, and it was \
+                         cleared again; nothing was moved"
+                    ),
+                },
+                Landed::NotDurable(clear_error) => Outcome::Failed {
+                    error: format!(
+                        "record the trim: {error}; the first record had landed and was cleared \
+                         again, but that clear is not durable ({clear_error}): after a crash a \
+                         sweeping record may be back, and recovery leaves it; nothing was \
+                         moved; to clear it, {}",
+                        clear_hint(&plan.target)
+                    ),
+                },
+                Landed::Missed(observed, clear_error) => Outcome::Failed {
+                    error: format!(
+                        "record the trim: {error}; the first record had landed and could not be \
+                         cleared again ({clear_error}; {}): the sweeping record may remain, and \
+                         recovery leaves it, so the target can't be pruned until a person clears \
+                         it; nothing was moved; to clear it, {}",
+                        describe_observed(&observed, w1),
+                        clear_hint(&plan.target)
+                    ),
+                },
+            }
+        }
+    }
+}
+
+/// Puts every copy that a pass renamed aside back at its name, after a verify
+/// of the copies failed (the locks are still held). A copy goes back only if
+/// it is still the entry that was seen right after the rename and its old name
+/// is free; any other copy stays aside, under a `sweeping` record with `held`
+/// set (a per-copy cause), for a person, and recovery never removes it. The
+/// parents are synced before the record changes. `disk` is the entry that the
+/// registry holds now (the record model's W1 or W2 record). The record writes
+/// are W3 (held) and W4 (cleared); each is read back on failure.
+fn roll_back(
+    plan: &Plan,
+    entry: &mut Entry,
+    registry: &Path,
+    renamed: &[TrimMove<'_>],
+    unsynced: &[TrimMove<'_>],
+    reason: &str,
+    known: &Known,
+) -> Outcome {
+    let disk = known.expected();
+    // Copies that stay aside (not put back) and why, and copies that went back
+    // but whose parent could not be synced (the record lists them too: they
+    // may be at either name after a crash).
+    let mut stay: Vec<(&TrimMove<'_>, (Cause, String))> = Vec::new();
+    let mut unsure: Vec<&TrimMove<'_>> = Vec::new();
+    let mut put_back: Vec<&TrimMove<'_>> = Vec::new();
+    for m in renamed.iter().chain(unsynced.iter()).rev() {
+        let name = m.item.path.file_name().unwrap_or_default();
+        let seen_ok = m.seen.is_some() && matches!(m.dir.ids(&m.aside), Ok(seen) if seen == m.seen);
+        // (Debug builds, the contract tests: the old-name lookup fails.)
+        #[cfg(debug_assertions)]
+        let lookup = if crate::fault::active("old-name-lookup-error") {
+            Err(io::Error::other("injected lookup error"))
+        } else {
+            m.dir.ids(name)
+        };
+        #[cfg(not(debug_assertions))]
+        let lookup = m.dir.ids(name);
+        if !seen_ok {
+            stay.push((m, (Cause::Changed, Cause::Changed.phrase().to_owned())));
+        } else {
+            match lookup {
+                // Only a lookup that says "nothing there" frees the name; an
+                // error is not "taken": it is not known.
+                Ok(None) => match m.dir.rename_new(&m.aside, name) {
+                    Ok(()) => put_back.push(m),
+                    Err(error) => stay.push((
+                        m,
+                        (
+                            Cause::RenameBackFailed,
+                            format!("the rename back failed: {error}"),
+                        ),
+                    )),
+                },
+                Ok(Some(_)) => {
+                    stay.push((m, (Cause::NameTaken, Cause::NameTaken.phrase().to_owned())))
+                }
+                Err(error) => stay.push((
+                    m,
+                    (
+                        Cause::NameUnchecked,
+                        format!("its old name can't be checked: {error}"),
+                    ),
+                )),
+            }
+        }
+    }
+    // Each restored parent is synced on its own, before the record changes:
+    // a copy whose parent can't be synced is listed, the others are not.
+    let mut synced_parents: Vec<(u64, u64)> = Vec::new();
+    for m in &put_back {
+        crate::fault::trace(&format!(
+            "prune.rollback-sync:{}",
+            m.item.path.parent().unwrap_or(&plan.target).display()
+        ));
+        // (Debug builds, the contract tests: the first sync fails.)
+        #[cfg(debug_assertions)]
+        let synced = if crate::fault::active("rollback-sync-error") {
+            Err(io::Error::other("injected sync error"))
+        } else {
+            m.dir.sync()
+        };
+        #[cfg(not(debug_assertions))]
+        let synced = m.dir.sync();
+        if synced.is_ok()
+            && let Ok(st) = m.dir.self_stat()
+        {
+            synced_parents.push(st.ids);
+        }
+    }
+    // A copy is unsure only if its parent was never synced: a later sync of the
+    // same parent covers the earlier restores in it.
+    for m in &put_back {
+        let synced = m
+            .dir
+            .self_stat()
+            .is_ok_and(|st| synced_parents.contains(&st.ids));
+        if !synced {
+            unsure.push(m);
+        }
+    }
+    let hint = clear_hint(&plan.target);
+    if stay.is_empty() && unsure.is_empty() {
+        // W4: every copy is back at its name: clear the record.
+        let mut cleared = entry.clone();
+        cleared.state = "active".to_owned();
+        cleared.pending = None;
+        let count = put_back.len();
+        return match write_tries(registry, "W4", disk, &cleared) {
+            Landed::Durable => {
+                *entry = cleared;
+                Outcome::Skipped {
+                    reason: format!("left alone: {reason}; {count} renamed copies were put back"),
+                }
+            }
+            Landed::NotDurable(error) => {
+                *entry = cleared;
+                Outcome::Skipped {
+                    reason: format!(
+                        "left alone: {reason}; {count} renamed copies were put back; the record \
+                         was cleared, but its directory sync failed ({error}), so after a crash \
+                         {} may come back (it names asides that are gone); if the target is \
+                         skipped as held, to clear it, {hint}",
+                        known.may_return()
+                    ),
+                }
+            }
+            Landed::Missed(observed, error) => {
+                // A later pass is promised only for a finishable record that
+                // was seen: read back as the record on disk. Any other record
+                // (the held one, or one that could not be read back) is for
+                // a person.
+                let after = match (&observed, &disk.pending) {
+                    (target::Observed::Old, Some(Pending::Trimming { .. })) => {
+                        "a later pass finishes it (its asides are gone)".to_owned()
+                    }
+                    (target::Observed::Absent, _) => {
+                        "the next build registers the target again".to_owned()
+                    }
+                    _ => format!("a person must clear it: {hint}"),
+                };
+                Outcome::Failed {
+                    error: format!(
+                        "{reason}; the copies went back, but the record could not be cleared: \
+                         {error}; {}; it names asides that are gone; {after}",
+                        describe_observed(&observed, disk)
+                    ),
+                }
+            }
+        };
+    }
+    let listed = |m: &TrimMove<'_>, cause: Cause, detail: String| -> HeldCopy {
+        let parent = m.item.path.parent().unwrap_or(&plan.target);
+        // The identity that was SEEN at the copy; none if none was seen.
+        let ids = m.seen.map(|(ids, _)| ids);
+        (
+            m.item.path.clone(),
+            parent.join(&m.aside),
+            ids,
+            cause,
+            detail,
+        )
+    };
+    let mut held: Vec<HeldCopy> = Vec::new();
+    for (m, (cause, detail)) in &stay {
+        held.push(listed(m, *cause, detail.clone()));
+    }
+    for m in &unsure {
+        held.push(listed(
+            m,
+            Cause::ParentNotSynced,
+            Cause::ParentNotSynced.phrase().to_owned(),
+        ));
+    }
+    // The held reason: what started the rollback, and why EVERY listed copy is
+    // listed. The record keeps all of them; only a message bounds what it
+    // shows.
+    let held_reason = format!(
+        "{reason}; per copy: {}",
+        held.iter()
+            .map(|(path, _, _, _, detail)| format!("{}: {detail}", path.display()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    // What a message shows is path-free: the fixed causes and how many copies
+    // each one has. The record (a private file) keeps the paths and the detail.
+    let causes = cause_counts(held.iter().map(|h| h.3));
+    let shown = format!(
+        "causes: {}",
+        causes
+            .iter()
+            .map(|(phrase, n)| format!("{phrase} ({n})"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    // W3: the held record, which recovery never removes.
+    let count = held.len();
+    let mut held_entry = entry.clone();
+    held_entry.pending = Some(Pending::Sweeping {
+        items: held
+            .iter()
+            .map(|(o, a, _, _, _)| (o.clone(), a.clone()))
+            .collect(),
+        ids: held.iter().map(|(_, _, i, _, _)| *i).collect(),
+        held: Some(held_reason),
+        causes: held.iter().map(|h| h.3.code().to_owned()).collect(),
+    });
+    let finishable = known.finishable_may_be_on_disk();
+    match write_tries(registry, "W3", disk, &held_entry) {
+        Landed::Durable => {
+            *entry = held_entry;
+            Outcome::Held {
+                error: format!(
+                    "{reason}; {count} renamed copies are listed in a held record, for a \
+                     person (they stay aside, or went back without a durable sync); {shown}; \
+                     to clear it, {hint}"
+                ),
+                causes,
+            }
+        }
+        Landed::NotDurable(error) => Outcome::Held {
+            causes,
+            error: format!(
+                "{reason}; {count} renamed copies are listed in a held record that is on disk, \
+                 but its directory sync failed ({error}), so after a crash {} may come back{}; \
+                 {shown}",
+                known.may_return(),
+                if finishable {
+                    " (a later recovery could then delete these verified copies)"
+                } else {
+                    ""
+                }
+            ),
+        },
+        Landed::Missed(observed, error) => {
+            let what = describe_observed(&observed, disk);
+            let tail = if matches!(disk.pending, Some(Pending::Trimming { .. }))
+                && observed == target::Observed::Old
+            {
+                // The finishable record was read back as the one on disk.
+                "a later recovery may delete these verified copies: there is NO durable hold"
+                    .to_owned()
+            } else if finishable {
+                "NO durable hold is known: a later recovery may delete these verified copies"
+                    .to_owned()
+            } else {
+                format!("recovery never removes a sweeping record; to clear it, {hint}")
+            };
+            Outcome::Held {
+                causes,
+                error: format!(
+                    "{reason}; {count} renamed copies could not be put back, and no held record \
+                     could be written: {error}; {what}; {tail}"
+                ),
+            }
+        }
     }
 }
 
@@ -4159,11 +4773,6 @@ fn trim(
     // 4.T2: open each item's directory inside T (never through a
     // symlink), check that the item is still the planned entry, and record
     // the trim set with its aside names and identities.
-    struct Move<'a> {
-        item: &'a Item,
-        dir: std::rc::Rc<crate::fsat::Dir>,
-        aside: std::ffi::OsString,
-    }
     // The one pass under the locks.
     let mut pass = match Pass::new(&plan.target, work, plan.seen.incremental, plan.seen.ids) {
         Ok(pass) => pass,
@@ -4173,7 +4782,7 @@ fn trim(
             };
         }
     };
-    let mut moves: Vec<Move<'_>> = Vec::new();
+    let mut moves: Vec<TrimMove<'_>> = Vec::new();
     let mut failures: Vec<(&Item, String)> = Vec::new();
     // One rule: in a SWEEP, a candidate that drops out after the selection and
     // before the record leaves the WHOLE target (nothing is recorded or
@@ -4242,7 +4851,12 @@ fn trim(
                 format!("its aside name is longer than {ASIDE_NAME_MAX} bytes")
             );
         }
-        moves.push(Move { item, dir, aside });
+        moves.push(TrimMove {
+            item,
+            dir,
+            aside,
+            seen: None,
+        });
         crate::fault::pause("prune.pass-item");
     }
     crate::fault::pause("prune.pass-done");
@@ -4287,6 +4901,8 @@ fn trim(
         Pending::Sweeping {
             items: renames.clone(),
             ids,
+            held: None,
+            causes: Vec::new(),
         }
     } else {
         Pending::Trimming {
@@ -4295,20 +4911,41 @@ fn trim(
         }
     };
     let registry = home.targets_dir().join(format!("{}.json", plan.id));
+    // The record model of a trim (docs/pruning.md): W1 writes a record that recovery
+    // never removes, before any rename; W2 promotes it after the verify; W3
+    // holds the copies that can't go back; W4 clears the record. Each write is
+    // read back when it fails, and acts on what the registry holds.
+    let before = entry.clone();
     entry.state = "trimming".to_owned();
-    entry.pending = Some(record.clone());
-    if let Err(error) = target::write_atomic_json(&registry, entry) {
-        return Outcome::Failed {
-            error: format!("record the trim: {error}"),
-        };
+    // Until the renamed copies are verified, the record that is on disk is one
+    // that recovery never removes (a `sweeping` record with `held` set): a
+    // crash, or a failed write, at any point before the verify passes can
+    // then never lead a later pass to delete a copy that was not verified. An
+    // ordinary trim's `trimming` record (which recovery finishes) is written
+    // only after the verify. A sweep's record is a `sweeping` one already.
+    entry.pending = Some(match &record {
+        Pending::Trimming { items, ids } => Pending::Sweeping {
+            items: items.clone(),
+            ids: ids.clone(),
+            held: Some("the renamed copies are not verified yet".to_owned()),
+            causes: Vec::new(),
+        },
+        other => other.clone(),
+    });
+    let w1 = entry.clone();
+    if let Err(failed) = target::write_observed(&registry, "W1", &before, &w1) {
+        return first_record_failed(plan, &registry, &before, &w1, failed);
     }
     crate::fault::pause("prune.trim-renaming");
     // 4.T3: rename each item aside, within its own (open) directory.
-    let mut renamed: Vec<Move<'_>> = Vec::new();
+    let mut renamed: Vec<TrimMove<'_>> = Vec::new();
     // An aside whose rename isn't durable: never deleted this pass, and
     // the record stays, so a later pass (or a person) finds it.
     let mut keep_record = false;
-    for m in moves {
+    // Copies that were renamed but whose rename isn't durable: never deleted,
+    // but moved all the same, so a verify failure puts them back too.
+    let mut unsynced: Vec<TrimMove<'_>> = Vec::new();
+    for mut m in moves {
         let name = m.item.path.file_name().unwrap_or_default();
         // Right before the rename: the entry at the name still has the
         // identity that was checked. A swap that came after the last verdict
@@ -4322,18 +4959,159 @@ fn trim(
             ));
             continue;
         }
+        crate::fault::pause("prune.trim-renaming-item");
         match m.dir.rename_new(name, &m.aside) {
             Err(error) => failures.push((m.item, format!("rename aside: {error}"))),
             // The rename reaches the disk before anything is deleted.
-            Ok(()) => match m.dir.sync() {
-                Ok(()) => renamed.push(m),
-                Err(error) => {
-                    keep_record = true;
-                    failures.push((m.item, format!("sync the rename aside: {error}")));
+            Ok(()) => {
+                // None when the read fails or the entry is gone: the verify
+                // then fails (it can't prove what was moved).
+                m.seen = m.dir.ids(&m.aside).ok().flatten();
+                // (Debug builds, the contract tests: that read fails.)
+                #[cfg(debug_assertions)]
+                if crate::fault::active("seen-identity-read-error") {
+                    m.seen = None;
                 }
-            },
+                // (Debug builds, the contract tests: the first observation
+                // names another entry than the later one.)
+                #[cfg(debug_assertions)]
+                if crate::fault::active("seen-identity-mismatch") {
+                    m.seen = m.seen.map(|((dev, ino), dir)| ((dev, ino ^ 1), dir));
+                }
+                // (Debug builds, the contract tests: this sync fails once.)
+                #[cfg(debug_assertions)]
+                let synced = if crate::fault::active("trim-rename-sync-error") {
+                    Err(io::Error::other("injected sync error"))
+                } else {
+                    m.dir.sync()
+                };
+                #[cfg(not(debug_assertions))]
+                let synced = m.dir.sync();
+                match synced {
+                    Ok(()) => renamed.push(m),
+                    Err(error) => {
+                        keep_record = true;
+                        failures.push((m.item, format!("sync the rename aside: {error}")));
+                        unsynced.push(m);
+                    }
+                }
+            }
         }
     }
+    crate::fault::trace("prune.trim-renamed");
+    crate::fault::pause("prune.trim-renamed");
+    // Verify EVERY renamed copy under the locks, before anything is deleted:
+    // the rename is atomic, so what is in the copy is what would be deleted.
+    // A marker, another entry, a failed read, the budget, or a root or parent
+    // that moved: all of the copies go back (or are held, if one cannot go).
+    let mut bad: Option<String> = None;
+    for m in renamed.iter().chain(unsynced.iter()) {
+        let here = m.item.path.display();
+        if m.seen.is_none() {
+            bad = Some(format!(
+                "the identity of the renamed copy of {here} could not be read right after the \
+                 rename"
+            ));
+            break;
+        }
+        // W2 needs three identities to agree: the plan, the first observation
+        // right after the rename, and the later one (below).
+        if m.seen.map(|(ids, _)| ids) != m.item.ids {
+            bad = Some(format!(
+                "the renamed copy of {here} was another entry than the planned one when it was \
+                 first seen after its rename"
+            ));
+            break;
+        }
+        match m.dir.stat(&m.aside) {
+            Ok(Some(st)) if Some(st.ids) == m.item.ids => {
+                // A link (a dSYM link) is an entry like any other: its own
+                // identity is the planned one, and it has no marker walk.
+                if st.is_dir
+                    && !st.is_link
+                    && marker_through(&m.dir, &m.aside, m.item.ids, pass.work, &mut |_| {})
+                {
+                    bad = Some(format!(
+                        "a ferric target marker is inside the renamed copy of {here}, or it \
+                         can't be checked"
+                    ));
+                }
+            }
+            Ok(_) => {
+                bad = Some(format!(
+                    "the renamed copy of {here} isn't the planned entry"
+                ))
+            }
+            Err(error) => bad = Some(format!("the renamed copy of {here} can't be read: {error}")),
+        }
+        if bad.is_some() {
+            break;
+        }
+    }
+    if bad.is_none() {
+        crate::fault::trace("prune.verify-walked");
+    }
+    if bad.is_none() && !unsynced.is_empty() {
+        bad = Some("a rename could not be made durable".to_owned());
+    }
+    if bad.is_none()
+        && !(renamed.is_empty() && unsynced.is_empty())
+        && let Err(why) = pass.finish(&[])
+    {
+        bad = Some(why);
+    }
+    if let Some(reason) = bad {
+        return roll_back(
+            plan,
+            entry,
+            &registry,
+            &renamed,
+            &unsynced,
+            &reason,
+            &Known::first(&w1),
+        );
+    }
+    crate::fault::trace("prune.trim-verified");
+    // Verified: now the record may be the one that recovery finishes.
+    let mut cleared = record.clone();
+    if matches!(record, Pending::Trimming { .. }) {
+        // The finishable record names only the copies that were really moved
+        // and verified, not an item whose rename was skipped or failed.
+        cleared = Pending::Trimming {
+            items: renamed
+                .iter()
+                .map(|m| {
+                    let parent = m.item.path.parent().unwrap_or(&plan.target);
+                    (m.item.path.clone(), parent.join(&m.aside))
+                })
+                .collect(),
+            ids: renamed.iter().map(|m| m.item.ids).collect(),
+        };
+        entry.pending = Some(cleared.clone());
+        let w2 = entry.clone();
+        // W2: the finishable record, after the verify.
+        if let Err(failed) = target::write_observed(&registry, "W2", &w1, &w2) {
+            // The last durable record (W1) and what the read-back said about
+            // W2 are carried apart: nothing is guessed from one of them.
+            let known = Known {
+                durable: w1.clone(),
+                w2: Some((w2.clone(), failed.observed)),
+            };
+            return roll_back(
+                plan,
+                entry,
+                &registry,
+                &renamed,
+                &unsynced,
+                &format!(
+                    "the record of the verified trim can't be written: {}",
+                    failed.error
+                ),
+                &known,
+            );
+        }
+    }
+    crate::fault::pause("prune.trim-promoted");
     // 4.T4: release both locks, delete the asides (each still the planned
     // entry, through its directory's descriptor), clear `trimming`.
     drop(overlap);
@@ -4375,10 +5153,15 @@ fn trim(
     // Items that were never renamed leave nothing behind: the record can
     // go once every renamed one is deleted, and the deletes are durable.
     let synced = renamed.iter().all(|m| m.dir.sync().is_ok());
-    if done.len() == renamed.len() && !keep_record && synced {
+    // The clear goes through the record write that reads the registry back
+    // (W4): a failure is part of the outcome, with what remains and how a
+    // person clears it.
+    let clear_note = if done.len() == renamed.len() && !keep_record && synced {
         crate::fault::trace("prune.trim-record-cleared");
-        clear_pending(home, &plan.id, |p| *p == record);
-    }
+        clear_record(home, &plan.id, |p| *p == cleared)
+    } else {
+        None
+    };
     let bytes: u64 = done.iter().map(|i| i.bytes).sum::<u64>() + maybe_freed + deferred_freed;
     for item in &done {
         emit_action(
@@ -4415,7 +5198,7 @@ fn trim(
             },
         );
     }
-    if failures.is_empty() && !deferred.is_empty() {
+    let outcome = if failures.is_empty() && !deferred.is_empty() {
         Outcome::Deferred {
             bytes,
             reason: format!(
@@ -4454,6 +5237,20 @@ fn trim(
                     .join("; ")
             ),
         }
+    };
+    match (outcome, clear_note) {
+        (Outcome::Done { bytes }, Some(note)) => Outcome::Partial {
+            bytes,
+            error: format!("the copies were deleted, but {note}"),
+        },
+        (Outcome::Partial { bytes, error }, Some(note)) => Outcome::Partial {
+            bytes,
+            error: format!("{error}; {note}"),
+        },
+        (Outcome::Failed { error }, Some(note)) => Outcome::Failed {
+            error: format!("{error}; {note}"),
+        },
+        (outcome, _) => outcome,
     }
 }
 
@@ -4502,7 +5299,25 @@ pub fn finish_leftovers_paced(
         // (Debug builds, the contract tests: lets a `sweeping` record reach
         // `finish_one`, to test its own refusal.)
         let reach = paced && crate::fault::active("sweep-recovery-reach-finish-one");
-        let outcome = if paced && pacer.limited() && !cfg.prune.incremental_delete {
+        let outcome = if let Pending::Sweeping {
+            held: Some(why), ..
+        } = &pending
+            && !reach
+        {
+            // A held record: recovery never removes it, in any mode. The
+            // target is skipped, and the outcome says why it is held and how
+            // a person clears it.
+            Outcome::Skipped {
+                reason: format!(
+                    "a held `sweeping` record is left as it is, with all its asides, for a \
+                     person: recovery never removes them; held because: {}; to clear it, \
+                     check the asides in the record (put back by hand any that you need), then \
+                     {}",
+                    bounded(why, 600),
+                    clear_hint(&entry.target)
+                ),
+            }
+        } else if paced && pacer.limited() && !cfg.prune.incremental_delete {
             Outcome::DeleteOff
         } else if paced && !pacer.limited() {
             // An unlimited pass leaves the incremental sweep's records alone.
@@ -4551,6 +5366,27 @@ pub fn finish_leftovers_paced(
                 .filter_map(|p| inside_target(&entry.target, p))
                 .collect();
             let outside = all - dirs.len() - asides.len();
+            // A held record's reason is free text (paths, system errors): the
+            // event keeps only the fixed causes and their counts, from the
+            // structured causes in the record (an older record has none: no
+            // counts). The full reason stays in the outcome that the caller
+            // reports.
+            let (event_outcome, causes) = match &pending {
+                Pending::Sweeping {
+                    held: Some(_),
+                    causes: codes,
+                    ..
+                } => (
+                    Outcome::Skipped {
+                        reason: "a held `sweeping` record is left as it is, with all its asides, \
+                                 for a person: recovery never removes them"
+                            .to_owned(),
+                    },
+                    (!codes.is_empty())
+                        .then(|| cause_counts(codes.iter().filter_map(|c| Cause::from_code(c)))),
+                ),
+                _ => (outcome.clone(), None),
+            };
             crate::events::emit(
                 home,
                 "prune.incremental_leftover_skipped",
@@ -4559,7 +5395,8 @@ pub fn finish_leftovers_paced(
                     "planned_dirs": dirs,
                     "asides": asides,
                     "paths_outside_the_target": outside,
-                    "outcome": outcome,
+                    "outcome": event_outcome,
+                    "held_causes": causes,
                 }),
             );
         }
@@ -4776,7 +5613,7 @@ fn finish_one(
                 },
             }
         }
-        Pending::Trimming { items, ids } | Pending::Sweeping { items, ids } => {
+        Pending::Trimming { items, ids } | Pending::Sweeping { items, ids, .. } => {
             // A `sweeping` record is never removed by recovery:
             // the callers leave it, and so does this, whatever reaches it.
             if matches!(pending, Pending::Sweeping { .. }) {
@@ -5122,7 +5959,7 @@ pub fn run(
                     // `prune.action` event.
                     "planned_dirs": plan.map(|p| p.items.iter().map(|i| i.path.to_string_lossy().into_owned()).collect::<Vec<_>>()),
                     "bytes_upper_bound": outcome.freed(),
-                    "outcome": outcome,
+                    "outcome": outcome.for_event(),
                 }),
             );
         }
