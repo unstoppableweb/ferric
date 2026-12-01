@@ -384,8 +384,26 @@ pub fn record(
     }
 
     let registry = targets.join(format!("{}.json", checked.id));
-    let previous = read_registry(home, &checked.id)
-        .and_then(|contents| serde_json::from_slice::<Entry>(&contents).ok());
+    // An entry that is there but can't be decoded (a record kind that this
+    // ferric doesn't know, a damaged file) is left exactly as it is: never
+    // rewritten, never deleted, and the target is not recorded over it. Only
+    // an entry that is genuinely absent is registered.
+    let previous = match stored(home, &checked.id) {
+        Stored::Absent => None,
+        Stored::Entry(entry) => Some(*entry),
+        Stored::Unreadable(why) => {
+            crate::events::emit(
+                home,
+                "registry.unreadable",
+                serde_json::json!({
+                    "target": layout.target.display().to_string(),
+                    "id": checked.id,
+                    "why": why,
+                }),
+            );
+            return Ok(false);
+        }
+    };
     let first_seen_ms = previous
         .as_ref()
         .map_or_else(crate::events::now_ms, |old| old.first_seen_ms);
@@ -809,6 +827,34 @@ pub fn observe_for_tests(path: &Path, old: &Entry, new: &Entry) -> Observed {
 /// The registry directory (`targets/`), opened as shared state.
 fn registry(home: &Home) -> io::Result<crate::fsat::Dir> {
     crate::fsat::Dir::open_last(&home.targets_dir())
+}
+
+/// What the registry holds for one id.
+enum Stored {
+    /// No entry (the registry or the file does not exist).
+    Absent,
+    /// A readable entry.
+    Entry(Box<Entry>),
+    /// A file is there, but it can't be read or decoded: why.
+    Unreadable(String),
+}
+
+/// The registry's state for `id`: absent, readable, or present but not
+/// decodable, which is NOT the same as absent.
+fn stored(home: &Home, id: &str) -> Stored {
+    let dir = match registry(home) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Stored::Absent,
+        Err(error) => return Stored::Unreadable(format!("the registry can't be opened: {error}")),
+    };
+    match dir.read_text(std::ffi::OsStr::new(&format!("{id}.json"))) {
+        Ok(None) => Stored::Absent,
+        Ok(Some(text)) => match serde_json::from_str::<Entry>(&text) {
+            Ok(entry) => Stored::Entry(Box::new(entry)),
+            Err(error) => Stored::Unreadable(format!("the record can't be decoded: {error}")),
+        },
+        Err(error) => Stored::Unreadable(format!("the record can't be read: {error}")),
+    }
 }
 
 /// The registry file `<id>.json`'s bytes, never through a symlink.

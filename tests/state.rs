@@ -191,6 +191,49 @@ fn a_symlinked_registry_file_is_never_read_or_written_through() {
 }
 
 #[test]
+fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered() {
+    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    checkout(&sb);
+    let targets = sb.home().targets_dir();
+    let find = || {
+        fs::read_dir(&targets)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "json"))
+    };
+    // A genuinely absent entry is registered by a build.
+    assert!(find().is_none());
+    let mut first = sb.cargo(&["build"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let record = find().expect("the first build registered the target");
+    // The entry now carries a record kind that this ferric does not know.
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    value["pending"] = serde_json::json!({ "kind": "a_future_kind", "items": [] });
+    let future = serde_json::to_vec(&value).unwrap();
+    fs::write(&record, &future).unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    // The build ran, and the entry is byte for byte what it was.
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        future,
+        "the build rewrote a record that it could not decode"
+    );
+    // A damaged file is kept too.
+    fs::write(&record, b"{ not json").unwrap();
+    let mut again = sb.cargo(&["build"], &[]);
+    assert_eq!(again.wait(), Some(0), "{}", again.stderr());
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        b"{ not json",
+        "a damaged record was rewritten"
+    );
+}
+
+#[test]
 fn a_hard_linked_slot_file_is_never_written_through() {
     // A hard link is a regular file of this user, so it passes the type
     // and owner checks. Opened for writing, it must still be refused: it
