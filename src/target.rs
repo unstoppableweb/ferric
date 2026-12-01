@@ -344,6 +344,12 @@ pub fn record(
     rustc: Rustc<'_>,
 ) -> io::Result<bool> {
     if !layout.target.is_dir() {
+        // Not there yet: it is recorded after the build. The registry is
+        // checked now all the same, and the entry's name is looked up: a first
+        // build is refused like any other when the directory can't be opened
+        // or searched (only a missing registry is fine). Whatever is found is
+        // dealt with after the build.
+        let _ = stored(home, &checked.id)?;
         return Ok(false);
     }
 
@@ -384,46 +390,96 @@ pub fn record(
     }
 
     let registry = targets.join(format!("{}.json", checked.id));
-    let previous = read_registry(home, &checked.id)
-        .and_then(|contents| serde_json::from_slice::<Entry>(&contents).ok());
-    let first_seen_ms = previous
-        .as_ref()
-        .map_or_else(crate::events::now_ms, |old| old.first_seen_ms);
-    let rustc = match rustc {
-        Rustc::Keep => previous.as_ref().and_then(|old| old.rustc.clone()),
-        Rustc::Known(compiler) => Some(compiler.release.clone()),
-    };
-    let generation = previous.as_ref().map_or(0, |old| old.generation);
-    // A pruner's record survives a build: a conflict stays a conflict, and
-    // a leftover aside copy can still be finished from its record.
-    let pending = previous.and_then(|old| old.pending);
-    let state = match &pending {
-        Some(Pending::Conflict { .. }) => "conflict",
-        _ => "active",
-    };
-    let entry = Entry {
-        schema: 1,
-        id: checked.id.clone(),
-        target: layout.target.clone(),
-        worktree: layout.worktree.clone(),
-        workspace: layout.workspace.clone(),
-        repo: checked.repo.clone(),
-        main_worktree: checked.main_worktree,
-        linked_worktree: checked.linked_worktree,
-        standard: checked.standard,
-        first_seen_ms,
-        last_used_ms: crate::events::now_ms(),
-        last_command: command.to_owned(),
-        kache,
-        rustc,
-        dev,
-        ino,
-        state: state.to_owned(),
-        generation,
-        pending,
-    };
-    write_atomic_json(&registry, &entry)?;
-    Ok(true)
+    // An entry that is there but can't be decoded (a record kind that this
+    // ferric doesn't know, a damaged file) is left exactly as it is: never
+    // rewritten, never deleted, and the target is not recorded over it. Only
+    // an entry that is genuinely absent is registered, and a FIRST
+    // registration is published without replacement: a record that appeared
+    // after "absent" was seen is never overwritten unread, the entry is looked
+    // at again instead.
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        let previous = match stored(home, &checked.id)? {
+            Stored::Absent => None,
+            Stored::Entry(entry) => Some(*entry),
+            Stored::Unreadable(why) => {
+                // Fixed text only: no path, no id, nothing from the record.
+                crate::events::emit(
+                    home,
+                    "registry.unreadable",
+                    serde_json::json!({ "why": why }),
+                );
+                return Ok(false);
+            }
+        };
+        let first = previous.is_none();
+        let first_seen_ms = previous
+            .as_ref()
+            .map_or_else(crate::events::now_ms, |old| old.first_seen_ms);
+        let rustc = match rustc {
+            Rustc::Keep => previous.as_ref().and_then(|old| old.rustc.clone()),
+            Rustc::Known(compiler) => Some(compiler.release.clone()),
+        };
+        let generation = previous.as_ref().map_or(0, |old| old.generation);
+        // A pruner's record survives a build: a conflict stays a conflict, and
+        // a leftover aside copy can still be finished from its record.
+        let pending = previous.and_then(|old| old.pending);
+        let state = match &pending {
+            Some(Pending::Conflict { .. }) => "conflict",
+            _ => "active",
+        };
+        let entry = Entry {
+            schema: 1,
+            id: checked.id.clone(),
+            target: layout.target.clone(),
+            worktree: layout.worktree.clone(),
+            workspace: layout.workspace.clone(),
+            repo: checked.repo.clone(),
+            main_worktree: checked.main_worktree,
+            linked_worktree: checked.linked_worktree,
+            standard: checked.standard,
+            first_seen_ms,
+            last_used_ms: crate::events::now_ms(),
+            last_command: command.to_owned(),
+            kache,
+            rustc,
+            dev,
+            ino,
+            state: state.to_owned(),
+            generation,
+            pending,
+        };
+        crate::fault::pause("target.record-before-publish");
+        if !first {
+            write_atomic_json(&registry, &entry)?;
+            return Ok(true);
+        }
+        match write_atomic_json_new(&registry, &entry) {
+            Ok(()) => return Ok(true),
+            // Something was published first. It is kept byte for byte, and
+            // nothing is merged into it: it is looked at again only to tell
+            // a registration (kept, the build goes on) from a record that
+            // can't be decoded (kept, an event says so, and the build is not
+            // recorded over it). A name that is gone again is tried once more.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                match stored(home, &checked.id)? {
+                    Stored::Entry(_) => return Ok(true),
+                    Stored::Unreadable(why) => {
+                        crate::events::emit(
+                            home,
+                            "registry.unreadable",
+                            serde_json::json!({ "why": why }),
+                        );
+                        return Ok(false);
+                    }
+                    Stored::Absent if tries < 4 => {}
+                    Stored::Absent => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Forgets the registration of `target` (`ferric targets forget`): the way
@@ -671,6 +727,17 @@ pub(crate) fn metadata_ids(metadata: &fs::Metadata) -> (u64, u64) {
 }
 
 pub(crate) fn write_atomic_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    publish_json(path, value, true)
+}
+
+/// [`write_atomic_json`] for a FIRST write: the entry is published without
+/// replacement. A file that is already at `path` is `AlreadyExists` and is not
+/// touched.
+fn write_atomic_json_new(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    publish_json(path, value, false)
+}
+
+fn publish_json(path: &Path, value: &impl Serialize, replace: bool) -> io::Result<()> {
     use std::io::Write as _;
     let bytes = serde_json::to_vec(value).map_err(invalid_data)?;
     let name = path.file_name().ok_or_else(|| {
@@ -698,7 +765,12 @@ pub(crate) fn write_atomic_json(path: &Path, value: &impl Serialize) -> io::Resu
     }
     crate::fault::trace("registry.file-synced");
     drop(file);
-    if let Err(error) = dir.rename(&temporary, name) {
+    let renamed = if replace {
+        dir.rename(&temporary, name)
+    } else {
+        dir.rename_new(&temporary, name)
+    };
+    if let Err(error) = renamed {
         let _ = dir.unlink(&temporary);
         return Err(error);
     }
@@ -809,6 +881,49 @@ pub fn observe_for_tests(path: &Path, old: &Entry, new: &Entry) -> Observed {
 /// The registry directory (`targets/`), opened as shared state.
 fn registry(home: &Home) -> io::Result<crate::fsat::Dir> {
     crate::fsat::Dir::open_last(&home.targets_dir())
+}
+
+/// What the registry holds for one id.
+enum Stored {
+    /// No entry (the registry or the file does not exist).
+    Absent,
+    /// A readable entry.
+    Entry(Box<Entry>),
+    /// A file is there, but it can't be read or decoded: a fixed reason (no
+    /// system error text, no value from the record).
+    Unreadable(&'static str),
+}
+
+/// The registry's state for `id`: absent, readable, or present but not
+/// decodable, which is NOT the same as absent.
+///
+/// # Errors
+///
+/// The registry directory can't be opened, and it is not just missing (a
+/// symlink, another owner): the caller refuses, as it always did, rather than
+/// run without a registration.
+fn stored(home: &Home, id: &str) -> io::Result<Stored> {
+    let dir = match registry(home) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Stored::Absent),
+        Err(error) => return Err(error),
+    };
+    let name = format!("{id}.json");
+    let name = std::ffi::OsStr::new(&name);
+    // Whether the name exists is established first. A lookup that fails (no
+    // search permission, say) can't tell, and is an error: only an entry that
+    // is confirmed to exist is skipped when it can't be read.
+    if dir.ids(name)?.is_none() {
+        return Ok(Stored::Absent);
+    }
+    Ok(match dir.read_text(name) {
+        Ok(None) => Stored::Absent,
+        Ok(Some(text)) => match serde_json::from_str::<Entry>(&text) {
+            Ok(entry) => Stored::Entry(Box::new(entry)),
+            Err(_) => Stored::Unreadable("the record can't be decoded"),
+        },
+        Err(_) => Stored::Unreadable("the record can't be read"),
+    })
 }
 
 /// The registry file `<id>.json`'s bytes, never through a symlink.
