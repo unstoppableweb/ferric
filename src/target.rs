@@ -113,6 +113,32 @@ pub enum Pending {
         items: Vec<(PathBuf, PathBuf)>,
         /// Each item's dev and inode, in the same order.
         ids: Vec<Option<(u64, u64)>>,
+        /// Why this record is one that recovery never removes. It has two
+        /// uses. (1) An ordinary trim writes it BEFORE any rename, with a
+        /// reason that says the copies are not verified yet, and replaces it
+        /// by the finishable `trimming` record only after the verify passed:
+        /// after a crash it stands for work that was never verified. (2) A
+        /// verify of the renamed copies failed and some copy could not be put
+        /// back: why; the copies stay aside, for a person. An optional field,
+        /// not a new kind: an older ferric that knows `sweeping` decodes the
+        /// record as `sweeping` (unknown fields are ignored) and keeps it
+        /// through builds, whereas it would drop a record of a kind that it
+        /// does not know. Not every older revision leaves a `sweeping`
+        /// record's asides alone: the revisions `e33c454` and `08b3e29` can
+        /// delete the matching asides when incremental deletion is on, so an
+        /// older binary must run with `incremental_delete = false` while ANY
+        /// `sweeping` record exists (an older build that rewrites the record drops
+        /// the `held` field, so the rule cannot rely on it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        held: Option<String>,
+        /// The structured cause of each held copy, one code per item, in the
+        /// order of `items` (`changed`, `name_taken`, `name_unchecked`,
+        /// `rename_back_failed`, `parent_not_synced`). Counts of causes come
+        /// only from here, never from the text of `held`. A record without it
+        /// (an older one, or a sweep's own) has no counts. An optional field
+        /// like `held`: an older ferric ignores it.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        causes: Vec<String>,
     },
     /// An in-use aside copy couldn't be renamed back, because `T` exists
     /// again. It is never deleted automatically.
@@ -402,22 +428,67 @@ pub fn record(
 
 /// Forgets the registration of `target` (`ferric targets forget`): the way
 /// out of a `shared` refusal whose recorded worktree ferric can't prove
-/// stale. Returns whether there was one.
+/// stale, and the way a person clears a held `sweeping` record. Returns
+/// whether there was one.
+///
+/// The removal is bound to the registration that was checked: the file's own
+/// identity is read first, a registration that records another target is
+/// refused, and the file is removed only if it is still that file. A
+/// registration that was replaced in between is left in place.
 ///
 /// # Errors
 ///
-/// The registry entry exists but can't be removed.
+/// The registry entry exists but can't be removed, records another target, or
+/// was replaced while this ran (nothing is removed then).
 pub fn forget(home: &Home, target: &Path) -> io::Result<bool> {
+    use std::io::Read as _;
     let canonical = target
         .canonicalize()
         .unwrap_or_else(|_| target.to_path_buf());
-    let name = format!("{}.json", target_id(&canonical));
+    let id = target_id(&canonical);
+    let name = format!("{id}.json");
+    let name = std::ffi::OsStr::new(&name);
     let dir = match registry(home) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    match dir.unlink(std::ffi::OsStr::new(&name)) {
+    // ONE open file gives both the identity and the text that are checked.
+    let Some(mut file) = dir.open_existing(name, false)? else {
+        return Ok(false);
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other(
+            "the registration is not a regular file: nothing was removed",
+        ));
+    }
+    let ids = metadata_ids(&metadata);
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    // The recorded target is checked even when the whole record can't be
+    // decoded (a record of a newer kind, say). A file that is not JSON at all
+    // names no target: it is damaged, which is what a person wants to drop.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(recorded) = value.get("target").and_then(serde_json::Value::as_str)
+        && Path::new(recorded) != canonical
+    {
+        return Err(io::Error::other(format!(
+            "the registration for {} records another target ({recorded}): nothing was removed",
+            canonical.display()
+        )));
+    }
+    // The target's lease: a build or a pruner that holds it also writes this
+    // file, so nothing is removed while one runs.
+    let Some(_lease) = crate::lease::try_exclusive_briefly(home, &id)? else {
+        return Err(io::Error::other(
+            "a build or a prune holds the lease of this target: nothing was removed; try again \
+             when it has ended",
+        ));
+    };
+    crate::fault::pause("targets.forget-checked");
+    // Still the file that was checked, or nothing is removed.
+    match dir.remove_expected(name, ids) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
@@ -634,6 +705,105 @@ pub(crate) fn write_atomic_json(path: &Path, value: &impl Serialize) -> io::Resu
     dir.sync_record()?;
     crate::fault::trace("registry.dir-synced");
     Ok(())
+}
+
+/// What the registry holds for an entry after a write that failed (read back,
+/// never assumed from the error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Observed {
+    /// There is no entry file.
+    Absent,
+    /// The entry can't be read, or can't be decoded, or holds neither the old
+    /// nor the new entry: why.
+    Unreadable(String),
+    /// The old entry (the write did not land).
+    Old,
+    /// The new entry (the write landed; only its directory sync failed).
+    New,
+}
+
+/// A record write that failed: what the registry shows now, and the error.
+#[derive(Debug)]
+pub struct WriteFailed {
+    /// The registry's state, read back.
+    pub observed: Observed,
+    /// Why the write failed.
+    pub error: io::Error,
+}
+
+/// Writes `new` as the entry at `path` (the entry `old` is what the registry
+/// holds now), and on ANY error reads the registry back and says what it
+/// holds: absent, unreadable, old or new. `label` names the write in a
+/// trim's record model (`W1` to `W4`); the contract tests fail it by that
+/// name, before the registry rename (`record-<label>-before`) or after it,
+/// at the directory sync (`record-<label>-after`), in debug builds only.
+pub(crate) fn write_observed(
+    path: &Path,
+    label: &str,
+    old: &Entry,
+    new: &Entry,
+) -> Result<(), WriteFailed> {
+    #[cfg(debug_assertions)]
+    {
+        let key = label.to_ascii_lowercase();
+        if crate::fault::active(&format!("record-{key}-before")) {
+            return Err(WriteFailed {
+                observed: observe(path, old, new),
+                error: io::Error::other("injected write error before the rename"),
+            });
+        }
+        if crate::fault::active(&format!("record-{key}-unreadable")) {
+            // The write fails and the read-back cannot tell what the registry
+            // holds. Simulated: nothing is written, and no path is touched.
+            return Err(WriteFailed {
+                observed: Observed::Unreadable(
+                    "the read-back was injected as unreadable".to_owned(),
+                ),
+                error: io::Error::other("injected write error with an unreadable read-back"),
+            });
+        }
+        if crate::fault::active(&format!("record-{key}-after")) {
+            crate::fsat::FAIL_NEXT_DIR_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = label;
+    write_atomic_json(path, new).map_err(|error| WriteFailed {
+        observed: observe(path, old, new),
+        error,
+    })
+}
+
+/// The state of the entry file at `path`, read back: [`Observed`].
+fn observe(path: &Path, old: &Entry, new: &Entry) -> Observed {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Observed::Unreadable("the registry path has no parent or name".to_owned());
+    };
+    let dir = match crate::fsat::Dir::open_last(parent) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Observed::Absent,
+        Err(error) => {
+            return Observed::Unreadable(format!("the registry can't be opened: {error}"));
+        }
+    };
+    match dir.read_text(name) {
+        Ok(None) => Observed::Absent,
+        Ok(Some(text)) => match serde_json::from_str::<Entry>(&text) {
+            Ok(entry) if entry == *new => Observed::New,
+            Ok(entry) if entry == *old => Observed::Old,
+            Ok(_) => Observed::Unreadable("it holds neither the old nor the new entry".to_owned()),
+            Err(error) => Observed::Unreadable(format!("the entry can't be decoded: {error}")),
+        },
+        Err(error) => Observed::Unreadable(format!("the entry can't be read: {error}")),
+    }
+}
+
+/// [`observe`], for the contract tests.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+#[must_use]
+pub fn observe_for_tests(path: &Path, old: &Entry, new: &Entry) -> Observed {
+    observe(path, old, new)
 }
 
 /// The registry directory (`targets/`), opened as shared state.
