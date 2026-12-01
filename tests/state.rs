@@ -336,6 +336,69 @@ fn a_record_that_appears_between_the_lookup_and_the_publish_is_kept() {
 }
 
 #[test]
+fn a_decodable_registration_that_appears_before_the_publish_is_kept_byte_for_byte() {
+    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut first = sb.cargo(&["build"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let record = registered(&sb);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    fs::remove_file(&record).unwrap();
+    let pauses = sb.root.join("pauses-publish-decodable");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("target.record-before-publish:{}", pauses.display());
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        common::wait_until(std::time::Duration::from_secs(20), || pauses
+            .join("target.record-before-publish.reached")
+            .exists()),
+        "the build never got to the publish"
+    );
+    // Another writer publishes a registration that this ferric can decode:
+    // it differs from the one this build would write.
+    value["last_command"] = serde_json::json!("a registration that won the race");
+    value["generation"] = serde_json::json!(7);
+    let winner = serde_json::to_vec(&value).unwrap();
+    fs::write(&record, &winner).unwrap();
+    fs::write(pauses.join("target.record-before-publish.go"), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        winner,
+        "the build changed a registration that was published before its own"
+    );
+}
+
+#[test]
+fn a_first_build_with_a_readable_but_not_searchable_registry_never_runs_cargo() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ]; then mkdir -p "$PWD/target/debug"; fi; echo "$1" >> "$LOG""#,
+    );
+    checkout(&sb);
+    fs::remove_dir_all(sb.root.join("ws/target")).unwrap();
+    // Readable, but with no search permission: the entry name can't be looked
+    // up, so it can't be told whether a registration exists.
+    let registry = sb.home().targets_dir();
+    let _restore = RestoreMode(registry.clone(), 0o700);
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o400)).unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert_ne!(code, Some(0), "{}", run.stderr());
+    assert!(
+        run.stderr().contains("refusing to build"),
+        "the first build was not refused: {}",
+        run.stderr()
+    );
+    assert!(
+        !sb.log_lines().iter().any(|l| l == "build"),
+        "Cargo ran the build: {:?}",
+        sb.log_lines()
+    );
+}
+
+#[test]
 fn a_first_build_with_an_unopenable_registry_directory_is_refused() {
     use std::os::unix::fs::PermissionsExt as _;
     // The target does not exist yet (the build creates it), and the registry

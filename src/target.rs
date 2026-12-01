@@ -344,14 +344,12 @@ pub fn record(
     rustc: Rustc<'_>,
 ) -> io::Result<bool> {
     if !layout.target.is_dir() {
-        // Not there yet: it is recorded after the build. The registry
-        // directory is checked now all the same: a first build is refused
-        // like any other when it can't be opened (only a missing one is fine).
-        match registry(home) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        // Not there yet: it is recorded after the build. The registry is
+        // checked now all the same, and the entry's name is looked up: a first
+        // build is refused like any other when the directory can't be opened
+        // or searched (only a missing registry is fine). Whatever is found is
+        // dealt with after the build.
+        let _ = stored(home, &checked.id)?;
         return Ok(false);
     }
 
@@ -459,8 +457,26 @@ pub fn record(
         }
         match write_atomic_json_new(&registry, &entry) {
             Ok(()) => return Ok(true),
-            // Something was published first: classify it again.
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && tries < 4 => {}
+            // Something was published first. It is kept byte for byte, and
+            // nothing is merged into it: it is looked at again only to tell
+            // a registration (kept, the build goes on) from a record that
+            // can't be decoded (kept, an event says so, and the build is not
+            // recorded over it). A name that is gone again is tried once more.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                match stored(home, &checked.id)? {
+                    Stored::Entry(_) => return Ok(true),
+                    Stored::Unreadable(why) => {
+                        crate::events::emit(
+                            home,
+                            "registry.unreadable",
+                            serde_json::json!({ "why": why }),
+                        );
+                        return Ok(false);
+                    }
+                    Stored::Absent if tries < 4 => {}
+                    Stored::Absent => return Err(error),
+                }
+            }
             Err(error) => return Err(error),
         }
     }
