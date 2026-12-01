@@ -267,6 +267,139 @@ fn a_registry_directory_that_cannot_be_opened_refuses_the_build() {
     );
 }
 
+/// The registry's one entry file, after a first build registered the target.
+fn registered(sb: &Sandbox) -> std::path::PathBuf {
+    fs::read_dir(sb.home().targets_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|x| x == "json"))
+        .expect("the first build registered the target")
+}
+
+#[test]
+fn the_unreadable_event_has_exactly_one_fixed_field() {
+    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut first = sb.cargo(&["build"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    fs::write(registered(&sb), b"{ not json").unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let events = fs::read_to_string(sb.home().events_path()).unwrap_or_default();
+    let line = events
+        .lines()
+        .find(|l| l.contains("\"registry.unreadable\""))
+        .unwrap_or_else(|| panic!("no event: {events}"));
+    let mut value: serde_json::Value = serde_json::from_str(line).unwrap();
+    // The standard envelope is not part of the payload.
+    let map = value.as_object_mut().unwrap();
+    for key in ["schema", "ts_ms", "pid", "kind"] {
+        map.remove(key);
+    }
+    assert_eq!(
+        value,
+        serde_json::json!({ "why": "the record can't be decoded" }),
+        "the event carries more than the fixed reason"
+    );
+}
+
+#[test]
+fn a_record_that_appears_between_the_lookup_and_the_publish_is_kept() {
+    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut first = sb.cargo(&["build"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    // The entry is gone: the next build finds "absent" and publishes a first
+    // registration. Another writer's record appears in between.
+    let record = registered(&sb);
+    fs::remove_file(&record).unwrap();
+    let pauses = sb.root.join("pauses-publish");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("target.record-before-publish:{}", pauses.display());
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        common::wait_until(std::time::Duration::from_secs(20), || pauses
+            .join("target.record-before-publish.reached")
+            .exists()),
+        "the build never got to the publish"
+    );
+    let future = br#"{"schema":1,"pending":{"kind":"a_future_kind","items":[]}}"#.to_vec();
+    fs::write(&record, &future).unwrap();
+    fs::write(pauses.join("target.record-before-publish.go"), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        future,
+        "a first registration replaced a record that appeared before it was published"
+    );
+}
+
+#[test]
+fn a_first_build_with_an_unopenable_registry_directory_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    // The target does not exist yet (the build creates it), and the registry
+    // directory can't be opened: the build is refused before it runs.
+    // The fake cargo makes the target only for the build itself, not for the
+    // probes before it: before the build, the target does not exist.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ]; then mkdir -p "$PWD/target/debug"; fi; echo ran >> "$LOG""#,
+    );
+    checkout(&sb);
+    // The sandbox made a target; a first build has none (the exact path, in
+    // the sandbox's own workspace).
+    fs::remove_dir_all(sb.root.join("ws/target")).unwrap();
+    let registry = sb.home().targets_dir();
+    let _restore = RestoreMode(registry.clone(), 0o700);
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o000)).unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert_ne!(code, Some(0), "{}", run.stderr());
+    let stderr = run.stderr();
+    assert!(
+        stderr.contains("refusing to build"),
+        "the first build was not refused: {stderr}"
+    );
+    assert!(
+        !sb.root.join("ws/target").exists(),
+        "the build ran: {:?}",
+        sb.log_lines()
+    );
+}
+
+/// Puts a directory's mode back when it drops, so a failed row can be cleaned up.
+struct RestoreMode(std::path::PathBuf, u32);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+    }
+}
+
+#[test]
+fn a_lookup_that_cannot_tell_whether_the_entry_exists_refuses_the_build() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut first = sb.cargo(&["build"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    // Readable, but with no search permission: a lookup of any name fails, so
+    // it can't be told whether the entry exists.
+    let registry = sb.home().targets_dir();
+    let _restore = RestoreMode(registry.clone(), 0o700);
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o400)).unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert_ne!(code, Some(0), "{}", run.stderr());
+    assert!(
+        run.stderr().contains("refusing to build"),
+        "the build was not refused: {}",
+        run.stderr()
+    );
+}
+
 #[test]
 fn a_hard_linked_slot_file_is_never_written_through() {
     // A hard link is a regular file of this user, so it passes the type
