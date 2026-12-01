@@ -222,6 +222,11 @@ fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered(
         future,
         "the build rewrote a record that it could not decode"
     );
+    // The event says why in fixed words: no text from the record, no system
+    // error text.
+    let events = fs::read_to_string(sb.home().events_path()).unwrap_or_default();
+    assert!(events.contains("registry.unreadable"), "{events}");
+    assert!(!events.contains("a_future_kind"), "{events}");
     // A damaged file is kept too.
     fs::write(&record, b"{ not json").unwrap();
     let mut again = sb.cargo(&["build"], &[]);
@@ -230,6 +235,35 @@ fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered(
         fs::read(&record).unwrap(),
         b"{ not json",
         "a damaged record was rewritten"
+    );
+}
+
+#[test]
+fn a_registry_directory_that_cannot_be_opened_refuses_the_build() {
+    // The registry directory becomes a symlink: it can't be opened (no link is
+    // followed), and that is not an undecodable record. The next build is
+    // refused before it runs, as before, and nothing is written behind the link.
+    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut first = sb.cargo(&["build"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let registry = sb.home().targets_dir();
+    let behind = sb.root.join("behind-the-registry-link");
+    fs::create_dir_all(&behind).unwrap();
+    fs::rename(&registry, sb.root.join("registry-moved")).unwrap();
+    std::os::unix::fs::symlink(&behind, &registry).unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    let code = run.wait();
+    assert_ne!(code, Some(0), "{}", run.stderr());
+    let stderr = run.stderr();
+    assert!(
+        stderr.contains("refusing to build"),
+        "the build was not refused: {stderr}"
+    );
+    let written: Vec<_> = fs::read_dir(&behind).unwrap().flatten().collect();
+    assert!(
+        written.is_empty(),
+        "something was written behind the registry link"
     );
 }
 

@@ -388,7 +388,7 @@ pub fn record(
     // ferric doesn't know, a damaged file) is left exactly as it is: never
     // rewritten, never deleted, and the target is not recorded over it. Only
     // an entry that is genuinely absent is registered.
-    let previous = match stored(home, &checked.id) {
+    let previous = match stored(home, &checked.id)? {
         Stored::Absent => None,
         Stored::Entry(entry) => Some(*entry),
         Stored::Unreadable(why) => {
@@ -835,26 +835,35 @@ enum Stored {
     Absent,
     /// A readable entry.
     Entry(Box<Entry>),
-    /// A file is there, but it can't be read or decoded: why.
-    Unreadable(String),
+    /// A file is there, but it can't be read or decoded: a fixed reason (no
+    /// system error text, no value from the record).
+    Unreadable(&'static str),
 }
 
 /// The registry's state for `id`: absent, readable, or present but not
 /// decodable, which is NOT the same as absent.
-fn stored(home: &Home, id: &str) -> Stored {
+///
+/// # Errors
+///
+/// The registry directory can't be opened, and it is not just missing (a
+/// symlink, another owner): the caller refuses, as it always did, rather than
+/// run without a registration.
+fn stored(home: &Home, id: &str) -> io::Result<Stored> {
     let dir = match registry(home) {
         Ok(dir) => dir,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Stored::Absent,
-        Err(error) => return Stored::Unreadable(format!("the registry can't be opened: {error}")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Stored::Absent),
+        Err(error) => return Err(error),
     };
-    match dir.read_text(std::ffi::OsStr::new(&format!("{id}.json"))) {
-        Ok(None) => Stored::Absent,
-        Ok(Some(text)) => match serde_json::from_str::<Entry>(&text) {
-            Ok(entry) => Stored::Entry(Box::new(entry)),
-            Err(error) => Stored::Unreadable(format!("the record can't be decoded: {error}")),
+    Ok(
+        match dir.read_text(std::ffi::OsStr::new(&format!("{id}.json"))) {
+            Ok(None) => Stored::Absent,
+            Ok(Some(text)) => match serde_json::from_str::<Entry>(&text) {
+                Ok(entry) => Stored::Entry(Box::new(entry)),
+                Err(_) => Stored::Unreadable("the record can't be decoded"),
+            },
+            Err(_) => Stored::Unreadable("the record can't be read"),
         },
-        Err(error) => Stored::Unreadable(format!("the record can't be read: {error}")),
-    }
+    )
 }
 
 /// The registry file `<id>.json`'s bytes, never through a symlink.
