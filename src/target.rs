@@ -179,6 +179,8 @@ pub enum Refusal {
         /// That `incremental/` dir.
         dir: PathBuf,
     },
+    /// Admission found too many distinct targets with no registration.
+    AdmissionLimit,
 }
 
 impl Refusal {
@@ -194,6 +196,7 @@ impl Refusal {
             Refusal::Source => "source",
             Refusal::Symlink => "symlink",
             Refusal::InIncremental { .. } => "in-incremental",
+            Refusal::AdmissionLimit => "admission-limit",
         }
     }
 }
@@ -272,7 +275,7 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     let id = target_id(&layout.target);
     let (registration_absent, shared) = match stored(home, &id) {
         Ok(Stored::Absent) => (true, None),
-        Ok(Stored::Entry(entry)) if entry.worktree != layout.worktree => {
+        Ok(Stored::Entry(entry, _)) if entry.worktree != layout.worktree => {
             (false, Some(entry.worktree))
         }
         _ => (false, None),
@@ -352,7 +355,7 @@ pub enum Record {
 pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, bool) {
     match stored(home, id) {
         Ok(Stored::Absent) => (0, true),
-        Ok(Stored::Entry(entry)) => (entry.generation, false),
+        Ok(Stored::Entry(entry, _)) => (entry.generation, false),
         Ok(Stored::Unreadable(_)) | Err(_) => (0, false),
     }
 }
@@ -361,6 +364,7 @@ pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, bool) {
 /// If the first lookup finds no entry, use create-only mode for every retry.
 /// If cargo must create and tag the target first, defer the write and keep
 /// the mode for the call after the build.
+/// The caller must hold the target lease.
 ///
 /// # Errors
 ///
@@ -374,15 +378,26 @@ pub fn record(
     rustc: Rustc<'_>,
     mode: RecordMode,
 ) -> io::Result<Record> {
+    let mut mode = if checked.registration_absent && matches!(mode, RecordMode::AllowUpdate) {
+        RecordMode::CreateOnly
+    } else {
+        mode
+    };
+    let targets = home.targets_dir();
+    let registry = targets.join(format!("{}.json", checked.id));
     if !layout.target.is_dir() {
-        let mode = match stored(home, &checked.id)? {
-            Stored::Absent if matches!(&mode, RecordMode::UpdateRegId(_)) => {
-                return Ok(Record::Kept);
+        return match stored(home, &checked.id)? {
+            Stored::Absent if matches!(mode, RecordMode::CreateOnly) => Ok(Record::Deferred(mode)),
+            Stored::Absent => Ok(Record::Kept),
+            Stored::Entry(entry, text) if keeps_registration(&mode, &entry) => {
+                refresh_last_used(&registry, &entry, &text)
             }
-            Stored::Absent => RecordMode::CreateOnly,
-            _ => mode,
+            Stored::Entry(entry, _) => Ok(match entry.reg_id {
+                Some(reg_id) => Record::Deferred(RecordMode::UpdateRegId(reg_id)),
+                None => Record::Kept,
+            }),
+            Stored::Unreadable(why) => Ok(keep_unreadable(home, why)),
         };
-        return Ok(Record::Deferred(mode));
     }
 
     let existing_marker = read_marker(&layout.target)?;
@@ -406,7 +421,6 @@ pub fn record(
 
     let target_metadata = fs::metadata(&layout.target)?;
     let (dev, ino) = metadata_ids(&target_metadata);
-    let targets = home.targets_dir();
     if !targets.exists() {
         if !home.root().is_dir() {
             return Err(io::Error::new(
@@ -421,8 +435,6 @@ pub fn record(
         }
     }
 
-    let registry = targets.join(format!("{}.json", checked.id));
-    let mut mode = mode;
     let mut tries = 0;
     loop {
         tries += 1;
@@ -434,22 +446,11 @@ pub fn record(
                 mode = RecordMode::CreateOnly;
                 None
             }
-            Stored::Entry(entry) => match &mode {
-                RecordMode::CreateOnly => return Ok(Record::Kept),
-                RecordMode::UpdateRegId(reg_id) if entry.reg_id.as_ref() != Some(reg_id) => {
-                    return Ok(Record::Kept);
-                }
-                _ => Some(*entry),
-            },
-            Stored::Unreadable(why) => {
-                // Fixed text only: no path, no id, nothing from the record.
-                crate::events::emit(
-                    home,
-                    "registry.unreadable",
-                    serde_json::json!({ "why": why }),
-                );
-                return Ok(Record::Kept);
+            Stored::Entry(entry, text) if keeps_registration(&mode, &entry) => {
+                return refresh_last_used(&registry, &entry, &text);
             }
+            Stored::Entry(entry, _) => Some(*entry),
+            Stored::Unreadable(why) => return Ok(keep_unreadable(home, why)),
         };
         let first_seen_ms = previous
             .as_ref()
@@ -461,12 +462,10 @@ pub fn record(
         let generation = previous.as_ref().map_or(0, |old| old.generation);
         // A pruner's record survives a build: a conflict stays a conflict, and
         // a leftover aside copy can still be finished from its record.
-        let (reg_id, pending, new_id) = match previous {
-            Some(old) => (old.reg_id, old.pending, None),
-            None => {
-                let reg_id = crate::fsat::random_hex()?;
-                (Some(reg_id.clone()), None, Some(reg_id))
-            }
+        let (reg_id, pending) = previous.map_or((None, None), |old| (old.reg_id, old.pending));
+        let reg_id = match reg_id {
+            Some(reg_id) => reg_id,
+            None => crate::fsat::random_hex()?,
         };
         let state = match &pending {
             Some(Pending::Conflict { .. }) => "conflict",
@@ -483,7 +482,7 @@ pub fn record(
             linked_worktree: checked.linked_worktree,
             standard: checked.standard,
             first_seen_ms,
-            reg_id,
+            reg_id: Some(reg_id.clone()),
             last_used_ms: crate::events::now_ms(),
             last_command: command.to_owned(),
             kache,
@@ -495,24 +494,20 @@ pub fn record(
             pending,
         };
         crate::fault::pause("target.record-before-publish");
-        let Some(new_id) = new_id else {
+        let written = Record::Written(RecordMode::UpdateRegId(reg_id));
+        if !matches!(mode, RecordMode::CreateOnly) {
             write_atomic_json(&registry, &entry)?;
-            return Ok(Record::Written(mode));
-        };
+            return Ok(written);
+        }
         match write_atomic_json_new(&registry, &entry) {
-            Ok(()) => return Ok(Record::Written(RecordMode::UpdateRegId(new_id))),
+            Ok(()) => return Ok(written),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 crate::fault::pause("target.record-before-conflict-read");
                 match stored(home, &checked.id)? {
-                    Stored::Entry(_) => return Ok(Record::Kept),
-                    Stored::Unreadable(why) => {
-                        crate::events::emit(
-                            home,
-                            "registry.unreadable",
-                            serde_json::json!({ "why": why }),
-                        );
-                        return Ok(Record::Kept);
+                    Stored::Entry(entry, text) => {
+                        return refresh_last_used(&registry, &entry, &text);
                     }
+                    Stored::Unreadable(why) => return Ok(keep_unreadable(home, why)),
                     Stored::Absent if tries < 4 => {
                         crate::fault::pause("target.record-before-retry");
                     }
@@ -522,6 +517,39 @@ pub fn record(
             Err(error) => return Err(error),
         }
     }
+}
+
+fn keeps_registration(mode: &RecordMode, entry: &Entry) -> bool {
+    match mode {
+        RecordMode::AllowUpdate => false,
+        RecordMode::CreateOnly => true,
+        RecordMode::UpdateRegId(reg_id) => entry.reg_id.as_ref() != Some(reg_id),
+    }
+}
+
+fn refresh_last_used(registry: &Path, entry: &Entry, text: &str) -> io::Result<Record> {
+    let now = crate::events::now_ms();
+    if now > entry.last_used_ms {
+        let mut value: serde_json::Value = serde_json::from_str(text).map_err(invalid_data)?;
+        let record = value.as_object_mut().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "registry record is not a JSON object",
+            )
+        })?;
+        record.insert("last_used_ms".to_owned(), now.into());
+        write_atomic_json(registry, &value)?;
+    }
+    Ok(Record::Kept)
+}
+
+fn keep_unreadable(home: &Home, why: &str) -> Record {
+    crate::events::emit(
+        home,
+        "registry.unreadable",
+        serde_json::json!({ "why": why }),
+    );
+    Record::Kept
 }
 
 /// Forgets the registration of `target` (`ferric targets forget`): the way
@@ -930,7 +958,7 @@ enum Stored {
     /// No entry (the registry or the file does not exist).
     Absent,
     /// A readable entry.
-    Entry(Box<Entry>),
+    Entry(Box<Entry>, String),
     /// A file is there, but it can't be read or decoded: a fixed reason (no
     /// system error text, no value from the record).
     Unreadable(&'static str),
@@ -961,7 +989,7 @@ fn stored(home: &Home, id: &str) -> io::Result<Stored> {
     Ok(match dir.read_text(name) {
         Ok(None) => Stored::Absent,
         Ok(Some(text)) => match serde_json::from_str::<Entry>(&text) {
-            Ok(entry) => Stored::Entry(Box::new(entry)),
+            Ok(entry) => Stored::Entry(Box::new(entry), text),
             Err(_) => Stored::Unreadable("the record can't be decoded"),
         },
         Err(_) => Stored::Unreadable("the record can't be read"),

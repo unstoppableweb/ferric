@@ -18,6 +18,19 @@ use crate::{
     target,
 };
 
+const MAX_ABSENT_REGISTRATIONS: usize = 16;
+
+fn remember_absent_registration(ids: &mut HashSet<String>, id: &str) -> bool {
+    if ids.contains(id) {
+        return true;
+    }
+    if ids.len() == MAX_ABSENT_REGISTRATIONS {
+        return false;
+    }
+    ids.insert(id.to_owned());
+    true
+}
+
 /// Subcommands that never compile, so they skip the slots. Everything else
 /// is heavy, aliases (`xtask`, `lint`) and external subcommands (`hack`,
 /// `insta`, `tarpaulin`) included: a denylist of heavy commands lets any
@@ -419,13 +432,17 @@ pub fn run_with(
             // Phase 05: what a pruner would change, as admission begins. A
             // prune that happens while this build waits shows up as a new
             // generation, or as another directory at `T`.
-            let before_prune = checked_target.as_ref().map(|(layout, checked)| {
+            let before_prune = if let Some((layout, checked)) = &checked_target {
                 let (generation, absent) = target::admission_record(&home, &checked.id);
-                if checked.registration_absent || absent {
-                    absent_registrations.insert(checked.id.clone());
+                if (checked.registration_absent || absent)
+                    && !remember_absent_registration(&mut absent_registrations, &checked.id)
+                {
+                    return refuse_target(&home, layout, &target::Refusal::AdmissionLimit);
                 }
-                (generation, target::ids(&layout.target))
-            });
+                Some((generation, target::ids(&layout.target)))
+            } else {
+                None
+            };
             // The directory that says whether this build is new, and so its
             // class: cargo's build directory when one is configured apart
             // (`.rustc_info.json` and the fingerprints live there, Kache on
@@ -596,10 +613,11 @@ pub fn run_with(
                     return code;
                 }
             };
-            if let Some((_, checked)) = &again
+            if let Some((layout, checked)) = &again
                 && checked.registration_absent
+                && !remember_absent_registration(&mut absent_registrations, &checked.id)
             {
-                absent_registrations.insert(checked.id.clone());
+                return refuse_target(&home, layout, &target::Refusal::AdmissionLimit);
             }
             let same = match (&checked_target, &again) {
                 (Some((a, _)), Some((b, _))) => a == b,
@@ -652,8 +670,8 @@ pub fn run_with(
                 };
                 crate::fault::pause("lease.acquired");
                 let (now, absent) = target::admission_record(&home, &checked.id);
-                if absent {
-                    absent_registrations.insert(checked.id.clone());
+                if absent && !remember_absent_registration(&mut absent_registrations, &checked.id) {
+                    return refuse_target(&home, layout, &target::Refusal::AdmissionLimit);
                 }
                 if now != generation || target::ids(&layout.target) != ids {
                     drop(lease);
@@ -1705,6 +1723,9 @@ fn refuse_target(home: &Home, found: &layout::TargetLayout, refusal: &target::Re
              incremental/ dir",
             dir.display()
         ),
+        target::Refusal::AdmissionLimit => format!(
+            "refusing to build into {t}: admission found more than {MAX_ABSENT_REGISTRATIONS} targets without registrations"
+        ),
     };
     say(message);
     events::emit(
@@ -2567,5 +2588,23 @@ fn launch_and_wait(
             (Err(error), _) => Err((exit::INTERNAL, anyhow::Error::from(error))),
             (Ok(()), status) => status,
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_ABSENT_REGISTRATIONS, remember_absent_registration};
+    use std::collections::HashSet;
+
+    #[test]
+    fn admission_refuses_another_absent_id_without_evicting_one() {
+        let mut ids = HashSet::new();
+        for index in 0..MAX_ABSENT_REGISTRATIONS {
+            assert!(remember_absent_registration(&mut ids, &index.to_string()));
+        }
+        let kept = ids.clone();
+        assert!(remember_absent_registration(&mut ids, "0"));
+        assert!(!remember_absent_registration(&mut ids, "overflow"));
+        assert_eq!(ids, kept);
     }
 }
