@@ -213,7 +213,7 @@ fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered(
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     value["pending"] = serde_json::json!({ "kind": "a_future_kind", "items": [] });
     let future = serde_json::to_vec(&value).unwrap();
-    fs::write(&record, &future).unwrap();
+    put_record(&record, &future);
     let mut run = sb.cargo(&["build"], &[]);
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     // The build ran, and the entry is byte for byte what it was.
@@ -228,7 +228,7 @@ fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered(
     assert!(events.contains("registry.unreadable"), "{events}");
     assert!(!events.contains("a_future_kind"), "{events}");
     // A damaged file is kept too.
-    fs::write(&record, b"{ not json").unwrap();
+    put_record(&record, b"{ not json");
     let mut again = sb.cargo(&["build"], &[]);
     assert_eq!(again.wait(), Some(0), "{}", again.stderr());
     assert_eq!(
@@ -265,6 +265,15 @@ fn a_registry_directory_that_cannot_be_opened_refuses_the_build() {
         written.is_empty(),
         "something was written behind the registry link"
     );
+}
+
+/// Writes the registry entry `record` through the registry directory's open
+/// descriptor (shared state is never written by path).
+fn put_record(record: &Path, bytes: impl AsRef<[u8]>) {
+    ferric::fsat::Dir::open(record.parent().unwrap())
+        .unwrap()
+        .write_atomic(record.file_name().unwrap(), bytes.as_ref(), false)
+        .unwrap();
 }
 
 /// The registry's one entry file, after a first build registered the target.
@@ -325,7 +334,7 @@ fn a_record_that_appears_between_the_lookup_and_the_publish_is_kept() {
         "the build never got to the publish"
     );
     let future = br#"{"schema":1,"pending":{"kind":"a_future_kind","items":[]}}"#.to_vec();
-    fs::write(&record, &future).unwrap();
+    put_record(&record, &future);
     fs::write(pauses.join("target.record-before-publish.go"), "").unwrap();
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_eq!(
@@ -359,7 +368,7 @@ fn a_decodable_registration_that_appears_before_the_publish_is_kept_byte_for_byt
     value["last_command"] = serde_json::json!("a registration that won the race");
     value["generation"] = serde_json::json!(7);
     let winner = serde_json::to_vec(&value).unwrap();
-    fs::write(&record, &winner).unwrap();
+    put_record(&record, &winner);
     fs::write(pauses.join("target.record-before-publish.go"), "").unwrap();
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_eq!(
@@ -414,13 +423,13 @@ fn registration_retry_keeps_the_other_record() {
     let spec = points.map(|point| format!("{point}:{}", pauses.display()));
     let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec.join(","))]);
     wait_for_record_pause(&pauses, points[0]);
-    fs::write(&record, &winner).unwrap();
+    put_record(&record, &winner);
     fs::write(pauses.join(format!("{}.go", points[0])), "").unwrap();
     wait_for_record_pause(&pauses, points[1]);
     fs::remove_file(&record).unwrap();
     fs::write(pauses.join(format!("{}.go", points[1])), "").unwrap();
     wait_for_record_pause(&pauses, points[2]);
-    fs::write(&record, &winner).unwrap();
+    put_record(&record, &winner);
     fs::write(pauses.join(format!("{}.go", points[2])), "").unwrap();
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_eq!(
@@ -456,7 +465,7 @@ fn registration_compiler_update_keeps_the_other_record() {
         &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
     );
     wait_for_record_pause(&pauses, point);
-    fs::write(&record, &winner).unwrap();
+    put_record(&record, &winner);
     fs::write(pauses.join(format!("{point}.go")), "").unwrap();
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_eq!(
@@ -578,7 +587,7 @@ fn registration_compiler_update_keeps_a_new_registration_with_the_same_timestamp
     }
     assert_ne!(first["reg_id"], second["reg_id"]);
     let winner = serde_json::to_vec(&second).unwrap();
-    fs::write(&record, &winner).unwrap();
+    put_record(&record, &winner);
     fs::write(pauses.join(format!("{point}.go")), "").unwrap();
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_eq!(
