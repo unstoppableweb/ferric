@@ -323,14 +323,25 @@ pub enum Rustc<'a> {
     Known(&'a crate::seed::Compiler),
 }
 
-/// After admission: if `T` exists, write the marker if absent (temp +
-/// rename) and write/update the registry entry atomically (`first_seen_ms`
-/// kept, `last_used_ms`/`last_command`/`kache`/`dev`/`ino` updated; the
-/// compiler identity as `rustc` says). If `T` doesn't exist yet, nothing is
-/// written and `Ok(false)` says so: ferric never creates `T`, because cargo
-/// only tags a target dir it creates itself (`CACHEDIR.TAG`, the backup
-/// exclusion), and Kache only tracks a tagged one. Nothing can have moved a
-/// target that doesn't exist: the caller records it after the build.
+/// Whether the caller permits an update to an existing registration.
+#[derive(Debug, Clone, Copy)]
+pub enum RecordMode {
+    AllowUpdate,
+    CreateOnly,
+}
+
+/// What [`record`] did with the registration.
+#[derive(Debug)]
+pub enum Record {
+    Written,
+    Kept,
+    Deferred(RecordMode),
+}
+
+/// Write the marker if absent and publish the registry entry atomically.
+/// If the first lookup finds no entry, use create-only mode for every retry.
+/// If cargo must create and tag the target first, defer the write and keep
+/// the mode for the call after the build.
 ///
 /// # Errors
 ///
@@ -342,15 +353,14 @@ pub fn record(
     command: &str,
     kache: bool,
     rustc: Rustc<'_>,
-) -> io::Result<bool> {
+    mode: RecordMode,
+) -> io::Result<Record> {
     if !layout.target.is_dir() {
-        // Not there yet: it is recorded after the build. The registry is
-        // checked now all the same, and the entry's name is looked up: a first
-        // build is refused like any other when the directory can't be opened
-        // or searched (only a missing registry is fine). Whatever is found is
-        // dealt with after the build.
-        let _ = stored(home, &checked.id)?;
-        return Ok(false);
+        let mode = match stored(home, &checked.id)? {
+            Stored::Absent => RecordMode::CreateOnly,
+            _ => mode,
+        };
+        return Ok(Record::Deferred(mode));
     }
 
     let existing_marker = read_marker(&layout.target)?;
@@ -390,18 +400,16 @@ pub fn record(
     }
 
     let registry = targets.join(format!("{}.json", checked.id));
-    // An entry that is there but can't be decoded (a record kind that this
-    // ferric doesn't know, a damaged file) is left exactly as it is: never
-    // rewritten, never deleted, and the target is not recorded over it. Only
-    // an entry that is genuinely absent is registered, and a FIRST
-    // registration is published without replacement: a record that appeared
-    // after "absent" was seen is never overwritten unread, the entry is looked
-    // at again instead.
+    let mut create_only = matches!(mode, RecordMode::CreateOnly);
     let mut tries = 0;
     loop {
         tries += 1;
         let previous = match stored(home, &checked.id)? {
-            Stored::Absent => None,
+            Stored::Absent => {
+                create_only = true;
+                None
+            }
+            Stored::Entry(_) if create_only => return Ok(Record::Kept),
             Stored::Entry(entry) => Some(*entry),
             Stored::Unreadable(why) => {
                 // Fixed text only: no path, no id, nothing from the record.
@@ -410,10 +418,9 @@ pub fn record(
                     "registry.unreadable",
                     serde_json::json!({ "why": why }),
                 );
-                return Ok(false);
+                return Ok(Record::Kept);
             }
         };
-        let first = previous.is_none();
         let first_seen_ms = previous
             .as_ref()
             .map_or_else(crate::events::now_ms, |old| old.first_seen_ms);
@@ -451,29 +458,27 @@ pub fn record(
             pending,
         };
         crate::fault::pause("target.record-before-publish");
-        if !first {
+        if !create_only {
             write_atomic_json(&registry, &entry)?;
-            return Ok(true);
+            return Ok(Record::Written);
         }
         match write_atomic_json_new(&registry, &entry) {
-            Ok(()) => return Ok(true),
-            // Something was published first. It is kept byte for byte, and
-            // nothing is merged into it: it is looked at again only to tell
-            // a registration (kept, the build goes on) from a record that
-            // can't be decoded (kept, an event says so, and the build is not
-            // recorded over it). A name that is gone again is tried once more.
+            Ok(()) => return Ok(Record::Written),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                crate::fault::pause("target.record-before-conflict-read");
                 match stored(home, &checked.id)? {
-                    Stored::Entry(_) => return Ok(true),
+                    Stored::Entry(_) => return Ok(Record::Kept),
                     Stored::Unreadable(why) => {
                         crate::events::emit(
                             home,
                             "registry.unreadable",
                             serde_json::json!({ "why": why }),
                         );
-                        return Ok(false);
+                        return Ok(Record::Kept);
                     }
-                    Stored::Absent if tries < 4 => {}
+                    Stored::Absent if tries < 4 => {
+                        crate::fault::pause("target.record-before-retry");
+                    }
                     Stored::Absent => return Err(error),
                 }
             }

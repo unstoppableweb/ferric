@@ -717,15 +717,21 @@ pub fn run_with(
                     &command,
                     kache_on,
                     target::Rustc::Keep,
+                    target::RecordMode::AllowUpdate,
                 ) {
-                    Ok(true) => {
-                        recorded = Some((layout.clone(), checked.clone(), command.clone()));
+                    Ok(target::Record::Written) => {
+                        recorded = Some((
+                            layout.clone(),
+                            checked.clone(),
+                            command.clone(),
+                            target::RecordMode::AllowUpdate,
+                        ));
                     }
-                    // Not there yet: cargo creates (and tags) it; record it
-                    // after the build.
-                    Ok(false) => {
-                        record_after = Some((layout.clone(), checked.clone(), command.clone()))
+                    Ok(target::Record::Deferred(mode)) => {
+                        record_after =
+                            Some((layout.clone(), checked.clone(), command.clone(), mode));
                     }
+                    Ok(target::Record::Kept) => {}
                     Err(error) => {
                         drop(std::mem::take(&mut locks));
                         say(format_args!(
@@ -870,9 +876,9 @@ pub fn run_with(
     let after = record_after.or(recorded.filter(|_| !matches!(identity, target::Rustc::Keep)));
     // The holder has let the lease go with the slots: a pruner may hold it
     // now, between its registry writes. Take it shared again for this one.
-    if let Some((layout, checked, command)) = after
+    if let Some((layout, checked, command, mode)) = after
         && let Err(error) = crate::lease::shared(&home, &checked.id, || {}).and_then(|_lease| {
-            target::record(&home, &layout, &checked, &command, kache_on, identity)
+            target::record(&home, &layout, &checked, &command, kache_on, identity, mode)
         })
     {
         say(format_args!(

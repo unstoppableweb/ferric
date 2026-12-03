@@ -369,6 +369,127 @@ fn a_decodable_registration_that_appears_before_the_publish_is_kept_byte_for_byt
     );
 }
 
+fn registration_winner(sb: &Sandbox, kache: bool) -> (std::path::PathBuf, String) {
+    checkout(sb);
+    let mut first = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", if kache { "1" } else { "0" })],
+    );
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let record = registered(sb);
+    let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    if kache {
+        assert_eq!(
+            entry["rustc"], "1.99.0",
+            "the Kache build did not record rustc"
+        );
+    }
+    entry["last_command"] = serde_json::json!("the other registration");
+    entry["generation"] = serde_json::json!(7);
+    entry["rustc"] = serde_json::json!("1.98.0");
+    fs::remove_file(&record).unwrap();
+    (record, entry.to_string())
+}
+
+fn wait_for_record_pause(pauses: &Path, point: &str) {
+    assert!(
+        common::wait_until(std::time::Duration::from_secs(10), || pauses
+            .join(format!("{point}.reached"))
+            .exists()),
+        "the build did not reach {point}"
+    );
+}
+
+#[test]
+fn registration_retry_keeps_the_other_record() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    let (record, winner) = registration_winner(&sb, false);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let points = [
+        "target.record-before-publish",
+        "target.record-before-conflict-read",
+        "target.record-before-retry",
+    ];
+    let spec = points.map(|point| format!("{point}:{}", pauses.display()));
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec.join(","))]);
+    wait_for_record_pause(&pauses, points[0]);
+    fs::write(&record, &winner).unwrap();
+    fs::write(pauses.join(format!("{}.go", points[0])), "").unwrap();
+    wait_for_record_pause(&pauses, points[1]);
+    fs::remove_file(&record).unwrap();
+    fs::write(pauses.join(format!("{}.go", points[1])), "").unwrap();
+    wait_for_record_pause(&pauses, points[2]);
+    fs::write(&record, &winner).unwrap();
+    fs::write(pauses.join(format!("{}.go", points[2])), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        winner,
+        "the retry replaced the other registration"
+    );
+}
+
+#[test]
+fn registration_compiler_update_keeps_the_other_record() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    let kache = sb.root.join("real/kache");
+    fs::write(&kache, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
+    sb.kache_on(&kache);
+    let rustc = sb.root.join("real/rustc");
+    fs::write(&rustc, "#!/bin/sh\necho 'release: 1.99.0'\n").unwrap();
+    fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+    let (record, winner) = registration_winner(&sb, true);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "target.record-before-publish";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
+    );
+    wait_for_record_pause(&pauses, point);
+    fs::write(&record, &winner).unwrap();
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        winner,
+        "the compiler update replaced the other registration"
+    );
+}
+
+#[test]
+fn registration_deferred_until_cargo_creates_the_target_keeps_the_other_record() {
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ] && [ -n "$WINNER" ]; then
+    test ! -e "$PWD/target" && test ! -e "$RECORD" || exit 1
+    mkdir -p "$PWD/target/debug" && cp "$WINNER" "$RECORD"
+fi"#,
+    );
+    let (record, winner) = registration_winner(&sb, false);
+    let winner_file = sb.root.join("winner");
+    fs::write(&winner_file, &winner).unwrap();
+    fs::remove_dir_all(sb.root.join("ws/target")).unwrap();
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("WINNER", winner_file.to_str().unwrap()),
+            ("RECORD", record.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        winner,
+        "the deferred registration replaced the other registration"
+    );
+}
+
 #[test]
 fn a_first_build_with_a_readable_but_not_searchable_registry_never_runs_cargo() {
     use std::os::unix::fs::PermissionsExt as _;
