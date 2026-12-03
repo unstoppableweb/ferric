@@ -116,7 +116,7 @@ The sweep takes the lease of every registered target that overlaps a candidate, 
 The sweep never deletes a whole target. It never touches `deps/` or other items outside the allowlist. It never follows a symlink.
 
 The sweep uses the same locks as other trims. It takes the target lease and Kache's `target-use.lock` exclusively without waiting. If a build holds a lock, ferric skips the target. No build can start while ferric holds the locks.
-Under the locks, ferric checks that no build used the target since the plan. It checks every `.cargo-lock` and the processes that run from the items. It then renames the directories aside and deletes them.
+Under the locks, ferric checks that no build used the target since the plan. Apply compares the per-target use stamp as well as the last use time. It checks every `.cargo-lock` and the processes that run from the items. It then renames the directories aside and deletes them.
 Without `--apply`, the sweep previews its actions. Deletion also requires the opt-in. The plan explains each selection. For each target that the sweep acts on, `prune.incremental` lists the planned directories and an upper bound on the bytes freed. The sweep never runs `kache gc`.
 
 ### Background sweep

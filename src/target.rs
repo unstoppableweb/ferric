@@ -275,7 +275,7 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     let id = target_id(&layout.target);
     let (registration_absent, shared) = match stored(home, &id) {
         Ok(Stored::Absent) => (true, None),
-        Ok(Stored::Entry(entry, _)) if entry.worktree != layout.worktree => {
+        Ok(Stored::Entry(entry)) if entry.worktree != layout.worktree => {
             (false, Some(entry.worktree))
         }
         _ => (false, None),
@@ -341,6 +341,8 @@ pub enum RecordMode {
     AllowUpdate,
     CreateOnly,
     UpdateRegId(String),
+    /// Write the target marker but do not write the registration.
+    MarkerOnly,
 }
 
 /// What [`record`] did with the registration.
@@ -355,9 +357,36 @@ pub enum Record {
 pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, bool) {
     match stored(home, id) {
         Ok(Stored::Absent) => (0, true),
-        Ok(Stored::Entry(entry, _)) => (entry.generation, false),
+        Ok(Stored::Entry(entry)) => (entry.generation, false),
         Ok(Stored::Unreadable(_)) | Err(_) => (0, false),
     }
+}
+
+/// Return the target's use counter. A missing or unreadable counter is zero.
+#[must_use]
+pub fn use_stamp(home: &Home, id: &str) -> u64 {
+    let name = format!("{id}.use");
+    registry(home)
+        .and_then(|dir| read_use_stamp(&dir, std::ffi::OsStr::new(&name)))
+        .unwrap_or_default()
+}
+
+fn read_use_stamp(dir: &crate::fsat::Dir, name: &std::ffi::OsStr) -> io::Result<u64> {
+    Ok(dir
+        .read_text(name)?
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or_default())
+}
+
+/// Advance the use counter while the caller holds the registry write lock.
+fn bump_use_stamp(home: &Home, id: &str) -> io::Result<()> {
+    let dir = registry(home)?;
+    let name = format!("{id}.use");
+    let name = std::ffi::OsStr::new(&name);
+    let next = read_use_stamp(&dir, name)?
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("the registry use counter reached its limit"))?;
+    dir.write_atomic(name, next.to_string().as_bytes(), true)
 }
 
 /// Write the marker if absent and publish the registry entry atomically.
@@ -368,7 +397,7 @@ pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, bool) {
 ///
 /// # Errors
 ///
-/// The marker or registry can't be written.
+/// The registry lock cannot be taken, or the marker or registry cannot be written.
 pub fn record(
     home: &Home,
     layout: &TargetLayout,
@@ -378,6 +407,7 @@ pub fn record(
     rustc: Rustc<'_>,
     mode: RecordMode,
 ) -> io::Result<Record> {
+    let _writer = crate::lease::registry_write(home, &checked.id)?;
     let mut mode = if checked.registration_absent && matches!(mode, RecordMode::AllowUpdate) {
         RecordMode::CreateOnly
     } else {
@@ -389,14 +419,21 @@ pub fn record(
         return match stored(home, &checked.id)? {
             Stored::Absent if matches!(mode, RecordMode::CreateOnly) => Ok(Record::Deferred(mode)),
             Stored::Absent => Ok(Record::Kept),
-            Stored::Entry(entry, text) if keeps_registration(&mode, &entry) => {
-                refresh_last_used(&registry, &entry, &text)
+            Stored::Entry(entry) => {
+                bump_use_stamp(home, &checked.id)?;
+                let deferred = if keeps_registration(&mode, &entry) {
+                    RecordMode::MarkerOnly
+                } else {
+                    entry
+                        .reg_id
+                        .map_or(RecordMode::MarkerOnly, RecordMode::UpdateRegId)
+                };
+                Ok(Record::Deferred(deferred))
             }
-            Stored::Entry(entry, _) => Ok(match entry.reg_id {
-                Some(reg_id) => Record::Deferred(RecordMode::UpdateRegId(reg_id)),
-                None => Record::Kept,
-            }),
-            Stored::Unreadable(why) => Ok(keep_unreadable(home, why)),
+            Stored::Unreadable(why) => {
+                keep_unreadable(home, why);
+                Ok(Record::Deferred(RecordMode::MarkerOnly))
+            }
         };
     }
 
@@ -439,17 +476,20 @@ pub fn record(
     loop {
         tries += 1;
         let previous = match stored(home, &checked.id)? {
-            Stored::Absent if matches!(&mode, RecordMode::UpdateRegId(_)) => {
+            Stored::Absent
+                if matches!(&mode, RecordMode::UpdateRegId(_) | RecordMode::MarkerOnly) =>
+            {
                 return Ok(Record::Kept);
             }
             Stored::Absent => {
                 mode = RecordMode::CreateOnly;
                 None
             }
-            Stored::Entry(entry, text) if keeps_registration(&mode, &entry) => {
-                return refresh_last_used(&registry, &entry, &text);
+            Stored::Entry(entry) if keeps_registration(&mode, &entry) => {
+                bump_use_stamp(home, &checked.id)?;
+                return Ok(Record::Kept);
             }
-            Stored::Entry(entry, _) => Some(*entry),
+            Stored::Entry(entry) => Some(*entry),
             Stored::Unreadable(why) => return Ok(keep_unreadable(home, why)),
         };
         let first_seen_ms = previous
@@ -497,15 +537,20 @@ pub fn record(
         let written = Record::Written(RecordMode::UpdateRegId(reg_id));
         if !matches!(mode, RecordMode::CreateOnly) {
             write_atomic_json(&registry, &entry)?;
+            bump_use_stamp(home, &checked.id)?;
             return Ok(written);
         }
         match write_atomic_json_new(&registry, &entry) {
-            Ok(()) => return Ok(written),
+            Ok(()) => {
+                bump_use_stamp(home, &checked.id)?;
+                return Ok(written);
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 crate::fault::pause("target.record-before-conflict-read");
                 match stored(home, &checked.id)? {
-                    Stored::Entry(entry, text) => {
-                        return refresh_last_used(&registry, &entry, &text);
+                    Stored::Entry(_) => {
+                        bump_use_stamp(home, &checked.id)?;
+                        return Ok(Record::Kept);
                     }
                     Stored::Unreadable(why) => return Ok(keep_unreadable(home, why)),
                     Stored::Absent if tries < 4 => {
@@ -522,25 +567,9 @@ pub fn record(
 fn keeps_registration(mode: &RecordMode, entry: &Entry) -> bool {
     match mode {
         RecordMode::AllowUpdate => false,
-        RecordMode::CreateOnly => true,
+        RecordMode::CreateOnly | RecordMode::MarkerOnly => true,
         RecordMode::UpdateRegId(reg_id) => entry.reg_id.as_ref() != Some(reg_id),
     }
-}
-
-fn refresh_last_used(registry: &Path, entry: &Entry, text: &str) -> io::Result<Record> {
-    let now = crate::events::now_ms();
-    if now > entry.last_used_ms {
-        let mut value: serde_json::Value = serde_json::from_str(text).map_err(invalid_data)?;
-        let record = value.as_object_mut().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "registry record is not a JSON object",
-            )
-        })?;
-        record.insert("last_used_ms".to_owned(), now.into());
-        write_atomic_json(registry, &value)?;
-    }
-    Ok(Record::Kept)
 }
 
 fn keep_unreadable(home: &Home, why: &str) -> Record {
@@ -958,7 +987,7 @@ enum Stored {
     /// No entry (the registry or the file does not exist).
     Absent,
     /// A readable entry.
-    Entry(Box<Entry>, String),
+    Entry(Box<Entry>),
     /// A file is there, but it can't be read or decoded: a fixed reason (no
     /// system error text, no value from the record).
     Unreadable(&'static str),
@@ -989,7 +1018,7 @@ fn stored(home: &Home, id: &str) -> io::Result<Stored> {
     Ok(match dir.read_text(name) {
         Ok(None) => Stored::Absent,
         Ok(Some(text)) => match serde_json::from_str::<Entry>(&text) {
-            Ok(entry) => Stored::Entry(Box::new(entry), text),
+            Ok(entry) => Stored::Entry(Box::new(entry)),
             Err(_) => Stored::Unreadable("the record can't be decoded"),
         },
         Err(_) => Stored::Unreadable("the record can't be read"),

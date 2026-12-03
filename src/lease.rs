@@ -24,7 +24,7 @@ pub fn path(home: &Home, id: &str) -> PathBuf {
     home.leases_dir().join(format!("{id}.lock"))
 }
 
-fn open(home: &Home, id: &str) -> io::Result<File> {
+fn open(home: &Home, id: &str, suffix: &str) -> io::Result<File> {
     // `ferric setup` makes `leases/`. A home set up before phase 05 doesn't
     // have it yet: make it here (never its parent). The directory is shared
     // state: never through a symlink, and the lease file a
@@ -32,7 +32,7 @@ fn open(home: &Home, id: &str) -> io::Result<File> {
     let leases = crate::fsat::Dir::open(&home.root().canonicalize()?)?
         .make_child(std::ffi::OsStr::new("leases"))?;
     leases.open_file(
-        std::ffi::OsStr::new(&format!("{id}.lock")),
+        std::ffi::OsStr::new(&format!("{id}.{suffix}")),
         libc::O_RDWR | libc::O_CREAT,
     )
 }
@@ -63,7 +63,7 @@ fn wait_limit() -> Duration {
 /// The lease file can't be opened or locked, or the wait reached its limit
 /// (`TimedOut`).
 pub fn shared(home: &Home, id: &str, mut on_wait: impl FnMut()) -> io::Result<File> {
-    let file = open(home, id)?;
+    let file = open(home, id, "lock")?;
     let mut waited = false;
     let deadline = std::time::Instant::now() + wait_limit();
     loop {
@@ -91,6 +91,52 @@ pub fn shared(home: &Home, id: &str, mut on_wait: impl FnMut()) -> io::Result<Fi
     }
 }
 
+fn registry_wait_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var_os("FERRIC_TEST_REGISTRY_WAIT_MS")
+        .and_then(|value| value.to_str().and_then(|text| text.parse::<u64>().ok()))
+    {
+        return Duration::from_millis(ms);
+    }
+    Duration::from_secs(10)
+}
+
+/// Locks a target's registry writes after the caller takes the shared target lease.
+/// A ferric binary without this lock does not take it. Create-only publication
+/// and registration ID checks remain the defence.
+///
+/// # Errors
+///
+/// The lock cannot be opened or acquired, or the wait reaches its 10 s limit
+/// (`TimedOut`).
+pub(crate) fn registry_write(home: &Home, id: &str) -> io::Result<File> {
+    let file = open(home, id, "reg")?;
+    let deadline = std::time::Instant::now() + registry_wait_limit();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                crate::fault::pause("target.registry-write-waiting");
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "timed out waiting for the registry write lock",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+}
+
+/// Holds a registry lock for a test driver.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn registry_write_for_tests(home: &Home, id: &str) -> io::Result<File> {
+    registry_write(home, id)
+}
+
 /// Takes the lease exclusive, without waiting. `Ok(None)`: a build (or
 /// another pruner) holds it.
 ///
@@ -98,7 +144,7 @@ pub fn shared(home: &Home, id: &str, mut on_wait: impl FnMut()) -> io::Result<Fi
 ///
 /// The lease file can't be opened or locked.
 pub fn try_exclusive(home: &Home, id: &str) -> io::Result<Option<File>> {
-    let file = open(home, id)?;
+    let file = open(home, id, "lock")?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(TryLockError::WouldBlock) => Ok(None),

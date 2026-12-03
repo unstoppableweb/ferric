@@ -7169,6 +7169,38 @@ fn a_build_since_the_plan_keeps_the_incremental_data() {
 }
 
 #[test]
+fn a_build_use_seen_only_by_the_use_stamp_makes_the_stale_plan_skip() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    fill(&target);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &target);
+    assert_eq!(plan.action, Action::Trim);
+    let home = lab.sb.home();
+    let registry = ferric::fsat::Dir::open(&home.targets_dir()).unwrap();
+    let name = format!("{}.json", plan.id);
+    let name = std::ffi::OsStr::new(&name);
+    let record = registry.read_text(name).unwrap().unwrap();
+    let before = ferric::target::use_stamp(&home, &plan.id);
+    lab.build(0);
+    registry
+        .write_atomic(name, record.as_bytes(), false)
+        .unwrap();
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason == "a build used it since the plan"),
+        "{outcome:?}"
+    );
+    assert!(
+        target
+            .join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+    assert_eq!(ferric::target::use_stamp(&home, &plan.id), before + 1);
+}
+
+#[test]
 fn the_sweep_never_takes_a_custom_root_and_takes_triple_layouts() {
     let lab = lab(1);
     lab.build(0);

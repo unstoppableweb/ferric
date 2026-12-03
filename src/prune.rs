@@ -339,6 +339,7 @@ struct Seen {
     /// The last build's time: the incremental sweep skips a target that a
     /// build used since the plan.
     last_used_ms: u64,
+    use_seq: u64,
     /// An incremental sweep's plan.
     incremental: bool,
 }
@@ -1592,7 +1593,7 @@ pub fn plan(home: &Home, cfg: &Config, hints: Option<&Hints>, options: &Options)
     target::list(home)
         .into_iter()
         .filter(|entry| only.as_ref().is_none_or(|t| &entry.target == t))
-        .map(|entry| plan_one(&entry, cfg, hints, options))
+        .map(|entry| plan_one(home, &entry, cfg, hints, options))
         .collect()
 }
 
@@ -2878,7 +2879,14 @@ fn plan_incremental(
     (Action::Trim, items, Some(why), refused)
 }
 
-fn plan_one(entry: &Entry, cfg: &Config, hints: Option<&Hints>, options: &Options) -> Plan {
+fn plan_one(
+    home: &Home,
+    entry: &Entry,
+    cfg: &Config,
+    hints: Option<&Hints>,
+    options: &Options,
+) -> Plan {
+    let use_seq = target::use_stamp(home, &entry.id);
     let managed = managed(entry, cfg, hints, true);
     if options.incremental {
         let (action, items, why, refused) = plan_incremental(entry, cfg, &managed);
@@ -2898,6 +2906,7 @@ fn plan_one(entry: &Entry, cfg: &Config, hints: Option<&Hints>, options: &Option
                 state: entry.state.clone(),
                 ids: target::ids(&entry.target),
                 last_used_ms: entry.last_used_ms,
+                use_seq,
                 incremental: true,
             },
             seal: 0,
@@ -2959,6 +2968,7 @@ fn plan_one(entry: &Entry, cfg: &Config, hints: Option<&Hints>, options: &Option
             state: entry.state.clone(),
             ids: target::ids(&entry.target),
             last_used_ms: entry.last_used_ms,
+            use_seq,
             incremental: false,
         },
         seal: 0,
@@ -3697,7 +3707,9 @@ pub fn apply_paced(
     // build used since the plan keeps its incremental data, and only the
     // allowlisted dirs go.
     if plan.seen.incremental {
-        if entry.last_used_ms != plan.seen.last_used_ms {
+        if entry.last_used_ms != plan.seen.last_used_ms
+            || target::use_stamp(home, &plan.id) != plan.seen.use_seq
+        {
             return Outcome::Skipped {
                 reason: "a build used it since the plan".to_owned(),
             };
