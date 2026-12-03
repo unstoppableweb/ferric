@@ -430,11 +430,9 @@ fn registration_retry_keeps_the_other_record() {
     );
 }
 
-#[test]
-fn registration_compiler_update_keeps_the_other_record() {
+fn enable_fake_kache(sb: &Sandbox) {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
     let kache = sb.root.join("real/kache");
     fs::write(&kache, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
@@ -442,6 +440,12 @@ fn registration_compiler_update_keeps_the_other_record() {
     let rustc = sb.root.join("real/rustc");
     fs::write(&rustc, "#!/bin/sh\necho 'release: 1.99.0'\n").unwrap();
     fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn registration_compiler_update_keeps_the_other_record() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    enable_fake_kache(&sb);
     let (record, winner) = registration_winner(&sb, true);
     let pauses = sb.root.join("pauses");
     fs::create_dir(&pauses).unwrap();
@@ -459,6 +463,60 @@ fn registration_compiler_update_keeps_the_other_record() {
         fs::read_to_string(&record).unwrap(),
         winner,
         "the compiler update replaced the other registration"
+    );
+}
+
+#[test]
+fn registration_admission_keeps_the_other_builds_first_record() {
+    let sb = Sandbox::new(2, r#"echo "$1" >> "$LOG""#);
+    checkout(&sb);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "lease.acquired";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    wait_for_record_pause(&pauses, point);
+    let mut other = sb.cargo(&["check"], &[]);
+    assert_eq!(other.wait(), Some(0), "{}", other.stderr());
+    let record = registered(&sb);
+    let winner = fs::read_to_string(&record).unwrap();
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        winner,
+        "admission replaced the other build's first registration"
+    );
+}
+
+#[test]
+fn registration_compiler_update_keeps_a_new_registration_after_forget() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    checkout(&sb);
+    enable_fake_kache(&sb);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "target.record-before-post-build";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
+    );
+    wait_for_record_pause(&pauses, point);
+    let record = registered(&sb);
+    let first: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert!(ferric::target::forget(&sb.home(), &sb.root.join("ws/target")).unwrap());
+    let mut other = sb.cargo(&["check"], &[]);
+    assert_eq!(other.wait(), Some(0), "{}", other.stderr());
+    let winner = fs::read_to_string(&record).unwrap();
+    let second: serde_json::Value = serde_json::from_str(&winner).unwrap();
+    assert_ne!(first["first_seen_ms"], second["first_seen_ms"]);
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        winner,
+        "the compiler update replaced the new registration"
     );
 }
 

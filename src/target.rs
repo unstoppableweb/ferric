@@ -328,14 +328,24 @@ pub enum Rustc<'a> {
 pub enum RecordMode {
     AllowUpdate,
     CreateOnly,
+    UpdateFirstSeen(u64),
 }
 
 /// What [`record`] did with the registration.
 #[derive(Debug)]
 pub enum Record {
-    Written,
+    Written(RecordMode),
     Kept,
     Deferred(RecordMode),
+}
+
+/// Return the generation for prune checks and the write mode for admission.
+pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, RecordMode) {
+    match stored(home, id) {
+        Ok(Stored::Absent) => (0, RecordMode::CreateOnly),
+        Ok(Stored::Entry(entry)) => (entry.generation, RecordMode::AllowUpdate),
+        Ok(Stored::Unreadable(_)) | Err(_) => (0, RecordMode::AllowUpdate),
+    }
 }
 
 /// Write the marker if absent and publish the registry entry atomically.
@@ -400,17 +410,25 @@ pub fn record(
     }
 
     let registry = targets.join(format!("{}.json", checked.id));
-    let mut create_only = matches!(mode, RecordMode::CreateOnly);
+    let mut mode = mode;
     let mut tries = 0;
     loop {
         tries += 1;
         let previous = match stored(home, &checked.id)? {
+            Stored::Absent if matches!(mode, RecordMode::UpdateFirstSeen(_)) => {
+                return Ok(Record::Kept);
+            }
             Stored::Absent => {
-                create_only = true;
+                mode = RecordMode::CreateOnly;
                 None
             }
-            Stored::Entry(_) if create_only => return Ok(Record::Kept),
-            Stored::Entry(entry) => Some(*entry),
+            Stored::Entry(entry) => match mode {
+                RecordMode::CreateOnly => return Ok(Record::Kept),
+                RecordMode::UpdateFirstSeen(ms) if ms != entry.first_seen_ms => {
+                    return Ok(Record::Kept);
+                }
+                _ => Some(*entry),
+            },
             Stored::Unreadable(why) => {
                 // Fixed text only: no path, no id, nothing from the record.
                 crate::events::emit(
@@ -458,12 +476,12 @@ pub fn record(
             pending,
         };
         crate::fault::pause("target.record-before-publish");
-        if !create_only {
+        if !matches!(mode, RecordMode::CreateOnly) {
             write_atomic_json(&registry, &entry)?;
-            return Ok(Record::Written);
+            return Ok(Record::Written(mode));
         }
         match write_atomic_json_new(&registry, &entry) {
-            Ok(()) => return Ok(Record::Written),
+            Ok(()) => return Ok(Record::Written(RecordMode::UpdateFirstSeen(first_seen_ms))),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 crate::fault::pause("target.record-before-conflict-read");
                 match stored(home, &checked.id)? {

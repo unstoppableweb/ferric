@@ -418,10 +418,8 @@ pub fn run_with(
             // prune that happens while this build waits shows up as a new
             // generation, or as another directory at `T`.
             let before_prune = checked_target.as_ref().map(|(layout, checked)| {
-                (
-                    target::entry(&home, &checked.id).map_or(0, |e| e.generation),
-                    target::ids(&layout.target),
-                )
+                let (generation, mode) = target::admission_record(&home, &checked.id);
+                (generation, mode, target::ids(&layout.target))
             });
             // The directory that says whether this build is new, and so its
             // class: cargo's build directory when one is configured apart
@@ -606,7 +604,7 @@ pub fn run_with(
             // this target (renames and cheap checks). Then revalidate: a
             // target pruned since admission began is now new and cold, so
             // release everything and admit it again from the start.
-            if let (Some((layout, checked)), Some((generation, ids))) =
+            if let (Some((layout, checked)), Some((generation, _, ids))) =
                 (&checked_target, &before_prune)
             {
                 let lease = match crate::lease::shared(&home, &checked.id, || {
@@ -694,7 +692,7 @@ pub fn run_with(
                     Err(error) => space_unknown(&home, floor, &error),
                 }
             }
-            if let Some((layout, checked)) = &checked_target {
+            if let (Some((layout, checked)), Some((_, mode, _))) = (&checked_target, before_prune) {
                 report.target = Some(layout.target.clone());
                 if let Some(old) = &checked.taken_over {
                     say(format_args!(
@@ -717,15 +715,10 @@ pub fn run_with(
                     &command,
                     kache_on,
                     target::Rustc::Keep,
-                    target::RecordMode::AllowUpdate,
+                    mode,
                 ) {
-                    Ok(target::Record::Written) => {
-                        recorded = Some((
-                            layout.clone(),
-                            checked.clone(),
-                            command.clone(),
-                            target::RecordMode::AllowUpdate,
-                        ));
+                    Ok(target::Record::Written(mode)) => {
+                        recorded = Some((layout.clone(), checked.clone(), command.clone(), mode));
                     }
                     Ok(target::Record::Deferred(mode)) => {
                         record_after =
@@ -874,6 +867,9 @@ pub fn run_with(
     // updated, unless that stays as it was.
     let identity = record_rustc(kache_on, &args, &code, rustc.as_ref());
     let after = record_after.or(recorded.filter(|_| !matches!(identity, target::Rustc::Keep)));
+    if after.is_some() {
+        crate::fault::pause("target.record-before-post-build");
+    }
     // The holder has let the lease go with the slots: a pruner may hold it
     // now, between its registry writes. Take it shared again for this one.
     if let Some((layout, checked, command, mode)) = after
