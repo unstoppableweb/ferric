@@ -490,6 +490,37 @@ fn registration_admission_keeps_the_other_builds_first_record() {
 }
 
 #[test]
+fn registration_admission_restart_keeps_the_other_builds_first_record() {
+    let sb = Sandbox::new(2, r#"echo "$1" >> "$LOG""#);
+    checkout(&sb);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "lease.acquired";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    wait_for_record_pause(&pauses, point);
+    let target = sb.root.join("ws/target");
+    fs::rename(&target, sb.root.join("first-target")).unwrap();
+    fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
+    let mut other = sb.cargo(&["check"], &[]);
+    assert_eq!(other.wait(), Some(0), "{}", other.stderr());
+    let record = registered(&sb);
+    let winner = fs::read(&record).unwrap();
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let events = fs::read_to_string(sb.home().events_path()).unwrap();
+    assert!(
+        events.contains("\"lease.restart\""),
+        "admission did not restart"
+    );
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        winner,
+        "the admission restart replaced the other build's first registration"
+    );
+}
+
+#[test]
 fn registration_compiler_update_keeps_a_new_registration_after_forget() {
     let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
     checkout(&sb);
@@ -517,6 +548,43 @@ fn registration_compiler_update_keeps_a_new_registration_after_forget() {
         fs::read_to_string(&record).unwrap(),
         winner,
         "the compiler update replaced the new registration"
+    );
+}
+
+#[test]
+fn registration_compiler_update_keeps_a_new_registration_with_the_same_timestamp() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    checkout(&sb);
+    enable_fake_kache(&sb);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "target.record-before-post-build";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
+    );
+    wait_for_record_pause(&pauses, point);
+    let record = registered(&sb);
+    let first: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert!(ferric::target::forget(&sb.home(), &sb.root.join("ws/target")).unwrap());
+    let mut other = sb.cargo(&["check"], &[]);
+    assert_eq!(other.wait(), Some(0), "{}", other.stderr());
+    let mut second: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    second["first_seen_ms"] = first["first_seen_ms"].clone();
+    if second["reg_id"].is_null() {
+        second["reg_id"] = serde_json::json!("0000000000000000");
+    }
+    assert_ne!(first["reg_id"], second["reg_id"]);
+    let winner = serde_json::to_vec(&second).unwrap();
+    fs::write(&record, &winner).unwrap();
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(
+        fs::read(&record).unwrap(),
+        winner,
+        "the compiler update replaced a new registration with the same timestamp"
     );
 }
 

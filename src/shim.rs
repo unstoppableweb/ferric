@@ -3,6 +3,7 @@
 //! and `build` pools), the holder, the launch handshake and signal
 //! forwarding. See `README.md`, "The shim".
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::fd::AsRawFd as _;
@@ -405,6 +406,7 @@ pub fn run_with(
         // A pass started again by a wait for space resolves the layout
         // afresh, without reporting it again.
         let mut relayout = false;
+        let mut absent_registrations = HashSet::new();
         loop {
             let announce = !std::mem::take(&mut relayout);
             let checked_target = match check_target(&home, &args, &real, &probe_env, announce) {
@@ -418,8 +420,11 @@ pub fn run_with(
             // prune that happens while this build waits shows up as a new
             // generation, or as another directory at `T`.
             let before_prune = checked_target.as_ref().map(|(layout, checked)| {
-                let (generation, mode) = target::admission_record(&home, &checked.id);
-                (generation, mode, target::ids(&layout.target))
+                let (generation, absent) = target::admission_record(&home, &checked.id);
+                if checked.registration_absent || absent {
+                    absent_registrations.insert(checked.id.clone());
+                }
+                (generation, target::ids(&layout.target))
             });
             // The directory that says whether this build is new, and so its
             // class: cargo's build directory when one is configured apart
@@ -591,6 +596,11 @@ pub fn run_with(
                     return code;
                 }
             };
+            if let Some((_, checked)) = &again
+                && checked.registration_absent
+            {
+                absent_registrations.insert(checked.id.clone());
+            }
             let same = match (&checked_target, &again) {
                 (Some((a, _)), Some((b, _))) => a == b,
                 (None, None) => true,
@@ -604,8 +614,8 @@ pub fn run_with(
             // this target (renames and cheap checks). Then revalidate: a
             // target pruned since admission began is now new and cold, so
             // release everything and admit it again from the start.
-            if let (Some((layout, checked)), Some((generation, _, ids))) =
-                (&checked_target, &before_prune)
+            if let (Some((layout, checked)), Some((generation, ids))) =
+                (&checked_target, before_prune)
             {
                 let lease = match crate::lease::shared(&home, &checked.id, || {
                     say(format_args!(
@@ -641,8 +651,11 @@ pub fn run_with(
                     }
                 };
                 crate::fault::pause("lease.acquired");
-                let now = target::entry(&home, &checked.id).map_or(0, |e| e.generation);
-                if now != *generation || target::ids(&layout.target) != *ids {
+                let (now, absent) = target::admission_record(&home, &checked.id);
+                if absent {
+                    absent_registrations.insert(checked.id.clone());
+                }
+                if now != generation || target::ids(&layout.target) != ids {
                     drop(lease);
                     drop(std::mem::take(&mut locks));
                     say(format_args!(
@@ -692,7 +705,7 @@ pub fn run_with(
                     Err(error) => space_unknown(&home, floor, &error),
                 }
             }
-            if let (Some((layout, checked)), Some((_, mode, _))) = (&checked_target, before_prune) {
+            if let Some((layout, checked)) = &checked_target {
                 report.target = Some(layout.target.clone());
                 if let Some(old) = &checked.taken_over {
                     say(format_args!(
@@ -708,6 +721,11 @@ pub fn run_with(
                 }
                 // The compiler identity is recorded after the build: only a
                 // build that ran may change it.
+                let mode = if absent_registrations.contains(&checked.id) {
+                    target::RecordMode::CreateOnly
+                } else {
+                    target::RecordMode::AllowUpdate
+                };
                 match target::record(
                     &home,
                     layout,

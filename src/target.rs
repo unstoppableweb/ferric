@@ -51,6 +51,9 @@ pub struct Entry {
     pub standard: bool,
     /// First time ferric served it.
     pub first_seen_ms: u64,
+    /// ID of this registration. Older records have no ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reg_id: Option<String>,
     /// Last heavy command.
     pub last_used_ms: u64,
     /// That command (`build`, `test`, ...).
@@ -200,6 +203,8 @@ impl Refusal {
 pub struct Checked {
     /// [`target_id`] of the canonical target.
     pub id: String,
+    /// The registry lookup confirmed that no registration exists.
+    pub(crate) registration_absent: bool,
     /// `T` is exactly `canonical(W)/target` and not a symlink.
     pub standard: bool,
     /// `W/.git` is a directory.
@@ -265,10 +270,13 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     }
 
     let id = target_id(&layout.target);
-    let shared = read_registry(home, &id)
-        .and_then(|contents| serde_json::from_slice::<Entry>(&contents).ok())
-        .map(|entry| entry.worktree)
-        .filter(|worktree| worktree != &layout.worktree);
+    let (registration_absent, shared) = match stored(home, &id) {
+        Ok(Stored::Absent) => (true, None),
+        Ok(Stored::Entry(entry)) if entry.worktree != layout.worktree => {
+            (false, Some(entry.worktree))
+        }
+        _ => (false, None),
+    };
     let mut taken_over = None;
     if let Some(other) = shared {
         // A registration is genuine only while its worktree is still a
@@ -289,6 +297,7 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     let (main_worktree, linked_worktree, repo) = worktree_metadata(&layout.worktree);
     Ok(Checked {
         id,
+        registration_absent,
         standard: layout.target == layout.worktree.join("target") && !raw_is_symlink(&layout.raw),
         main_worktree,
         linked_worktree,
@@ -324,11 +333,11 @@ pub enum Rustc<'a> {
 }
 
 /// Whether the caller permits an update to an existing registration.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum RecordMode {
     AllowUpdate,
     CreateOnly,
-    UpdateFirstSeen(u64),
+    UpdateRegId(String),
 }
 
 /// What [`record`] did with the registration.
@@ -339,12 +348,12 @@ pub enum Record {
     Deferred(RecordMode),
 }
 
-/// Return the generation for prune checks and the write mode for admission.
-pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, RecordMode) {
+/// Return the generation for prune checks and whether the record is absent.
+pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, bool) {
     match stored(home, id) {
-        Ok(Stored::Absent) => (0, RecordMode::CreateOnly),
-        Ok(Stored::Entry(entry)) => (entry.generation, RecordMode::AllowUpdate),
-        Ok(Stored::Unreadable(_)) | Err(_) => (0, RecordMode::AllowUpdate),
+        Ok(Stored::Absent) => (0, true),
+        Ok(Stored::Entry(entry)) => (entry.generation, false),
+        Ok(Stored::Unreadable(_)) | Err(_) => (0, false),
     }
 }
 
@@ -367,6 +376,9 @@ pub fn record(
 ) -> io::Result<Record> {
     if !layout.target.is_dir() {
         let mode = match stored(home, &checked.id)? {
+            Stored::Absent if matches!(&mode, RecordMode::UpdateRegId(_)) => {
+                return Ok(Record::Kept);
+            }
             Stored::Absent => RecordMode::CreateOnly,
             _ => mode,
         };
@@ -415,16 +427,16 @@ pub fn record(
     loop {
         tries += 1;
         let previous = match stored(home, &checked.id)? {
-            Stored::Absent if matches!(mode, RecordMode::UpdateFirstSeen(_)) => {
+            Stored::Absent if matches!(&mode, RecordMode::UpdateRegId(_)) => {
                 return Ok(Record::Kept);
             }
             Stored::Absent => {
                 mode = RecordMode::CreateOnly;
                 None
             }
-            Stored::Entry(entry) => match mode {
+            Stored::Entry(entry) => match &mode {
                 RecordMode::CreateOnly => return Ok(Record::Kept),
-                RecordMode::UpdateFirstSeen(ms) if ms != entry.first_seen_ms => {
+                RecordMode::UpdateRegId(reg_id) if entry.reg_id.as_ref() != Some(reg_id) => {
                     return Ok(Record::Kept);
                 }
                 _ => Some(*entry),
@@ -449,7 +461,13 @@ pub fn record(
         let generation = previous.as_ref().map_or(0, |old| old.generation);
         // A pruner's record survives a build: a conflict stays a conflict, and
         // a leftover aside copy can still be finished from its record.
-        let pending = previous.and_then(|old| old.pending);
+        let (reg_id, pending, new_id) = match previous {
+            Some(old) => (old.reg_id, old.pending, None),
+            None => {
+                let reg_id = crate::fsat::random_hex()?;
+                (Some(reg_id.clone()), None, Some(reg_id))
+            }
+        };
         let state = match &pending {
             Some(Pending::Conflict { .. }) => "conflict",
             _ => "active",
@@ -465,6 +483,7 @@ pub fn record(
             linked_worktree: checked.linked_worktree,
             standard: checked.standard,
             first_seen_ms,
+            reg_id,
             last_used_ms: crate::events::now_ms(),
             last_command: command.to_owned(),
             kache,
@@ -476,12 +495,12 @@ pub fn record(
             pending,
         };
         crate::fault::pause("target.record-before-publish");
-        if !matches!(mode, RecordMode::CreateOnly) {
+        let Some(new_id) = new_id else {
             write_atomic_json(&registry, &entry)?;
             return Ok(Record::Written(mode));
-        }
+        };
         match write_atomic_json_new(&registry, &entry) {
-            Ok(()) => return Ok(Record::Written(RecordMode::UpdateFirstSeen(first_seen_ms))),
+            Ok(()) => return Ok(Record::Written(RecordMode::UpdateRegId(new_id))),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 crate::fault::pause("target.record-before-conflict-read");
                 match stored(home, &checked.id)? {
