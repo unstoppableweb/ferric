@@ -339,7 +339,7 @@ struct Seen {
     /// The last build's time: the incremental sweep skips a target that a
     /// build used since the plan.
     last_used_ms: u64,
-    use_seq: u64,
+    use_seq: Option<u64>,
     /// An incremental sweep's plan.
     incremental: bool,
 }
@@ -1597,10 +1597,14 @@ pub fn plan(home: &Home, cfg: &Config, hints: Option<&Hints>, options: &Options)
         .collect()
 }
 
-/// Why the incremental sweep selects `entry`'s target: no build for
+fn effective_last_use_ms(entry: &Entry, stamp_file_mtime: Option<u64>) -> u64 {
+    stamp_file_mtime.map_or_else(now_ms, |mtime| entry.last_used_ms.max(mtime))
+}
+
+/// Why the incremental sweep selects a target: no build for
 /// `incremental_idle_hours`, or incremental dirs over `incremental_cap_gib`.
-fn sweep_reason(entry: &Entry, cfg: &Config, bytes: u64) -> Option<String> {
-    let idle_ms = now_ms().saturating_sub(entry.last_used_ms);
+fn sweep_reason(last_use_ms: u64, cfg: &Config, bytes: u64) -> Option<String> {
+    let idle_ms = now_ms().saturating_sub(last_use_ms);
     if idle_ms >= cfg.prune.incremental_idle_hours.saturating_mul(3_600_000) {
         return Some(format!(
             "idle: no build for {:.1} h (the limit is {} h)",
@@ -2721,6 +2725,7 @@ fn plan_incremental(
     entry: &Entry,
     cfg: &Config,
     managed: &Result<Evidence, String>,
+    last_use_ms: u64,
 ) -> (Action, Vec<Item>, Option<String>, Vec<Refused>) {
     let nothing = |reason: &str| Action::Nothing {
         reason: reason.to_owned(),
@@ -2759,7 +2764,7 @@ fn plan_incremental(
     let bytes = items.iter().map(|i| i.bytes).sum();
     // (Main's first look, on its own measure: the reason is decided again
     // below, on the candidates that passed both walks.)
-    if sweep_reason(entry, cfg, bytes).is_none() {
+    if sweep_reason(last_use_ms, cfg, bytes).is_none() {
         return (
             nothing("recently built, and under the incremental cap"),
             Vec::new(),
@@ -2860,7 +2865,7 @@ fn plan_incremental(
     // entry it measured): what the first measure saw of a candidate that was
     // swapped out does not decide.
     let bytes = items.iter().map(|i| i.bytes).sum();
-    let Some(why) = sweep_reason(entry, cfg, bytes) else {
+    let Some(why) = sweep_reason(last_use_ms, cfg, bytes) else {
         return (
             nothing("recently built, and under the incremental cap"),
             Vec::new(),
@@ -2886,10 +2891,12 @@ fn plan_one(
     hints: Option<&Hints>,
     options: &Options,
 ) -> Plan {
-    let use_seq = target::use_stamp(home, &entry.id);
+    let stamp = target::use_stamp_with_mtime(home, &entry.id);
+    let use_seq = stamp.map(|(count, _)| count);
+    let last_use_ms = effective_last_use_ms(entry, stamp.map(|(_, mtime)| mtime));
     let managed = managed(entry, cfg, hints, true);
     if options.incremental {
-        let (action, items, why, refused) = plan_incremental(entry, cfg, &managed);
+        let (action, items, why, refused) = plan_incremental(entry, cfg, &managed, last_use_ms);
         let bytes = items.iter().map(|i| i.bytes).sum();
         return Plan {
             id: entry.id.clone(),
@@ -2934,7 +2941,7 @@ fn plan_one(
                 Vec::new(),
             ),
             Ok(Evidence::ManagedRoots) => {
-                let idle_ms = now_ms().saturating_sub(entry.last_used_ms);
+                let idle_ms = now_ms().saturating_sub(last_use_ms);
                 let idle_enough = idle_ms >= cfg.prune.delete_idle_days.saturating_mul(86_400_000);
                 if explicit && options.delete && idle_enough {
                     (Action::Delete, Vec::new())
@@ -3701,15 +3708,21 @@ pub fn apply_paced(
         }
         Ok(_) => {}
     }
+    let (Some(planned_use_seq), Some((use_seq, stamp_mtime))) = (
+        plan.seen.use_seq,
+        target::use_stamp_with_mtime(home, &plan.id),
+    ) else {
+        return Outcome::Skipped {
+            reason: "its use counter can't be read".to_owned(),
+        };
+    };
     // The leases of the targets that overlap a dir to delete (below).
     let mut overlap: Vec<File> = Vec::new();
     // The incremental sweep: a target that a
     // build used since the plan keeps its incremental data, and only the
     // allowlisted dirs go.
     if plan.seen.incremental {
-        if entry.last_used_ms != plan.seen.last_used_ms
-            || target::use_stamp(home, &plan.id) != plan.seen.use_seq
-        {
+        if entry.last_used_ms != plan.seen.last_used_ms || use_seq != planned_use_seq {
             return Outcome::Skipped {
                 reason: "a build used it since the plan".to_owned(),
             };
@@ -3769,7 +3782,7 @@ pub fn apply_paced(
     // target idle long enough: a build since the plan resets that.
     if matches!(plan.action, Action::Delete)
         && matches!(plan.managed, Ok(Evidence::ManagedRoots))
-        && now_ms().saturating_sub(entry.last_used_ms)
+        && now_ms().saturating_sub(effective_last_use_ms(&entry, Some(stamp_mtime)))
             < cfg.prune.delete_idle_days.saturating_mul(86_400_000)
     {
         return Outcome::Skipped {
@@ -5861,6 +5874,18 @@ pub fn run(
     // The sweep's start: a target that a build used after it (during the
     // leftovers, say) keeps its incremental data in this pass.
     let started_ms = now_ms();
+    let use_at_start: std::collections::HashMap<_, _> = if options.incremental && apply_it {
+        target::list(home)
+            .into_iter()
+            .map(|entry| {
+                let stamp = target::use_stamp(home, &entry.id);
+                (entry.id, stamp)
+            })
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+    crate::fault::pause("prune.sweep-use-snapshot");
     let mut pacer = if options.incremental && apply_it {
         Pacer::new(home, limits)
     } else {
@@ -5911,7 +5936,11 @@ pub fn run(
                 }
                 continue;
             }
-            if plan.seen.incremental && plan.seen.last_used_ms >= started_ms {
+            if plan.seen.incremental
+                && (plan.seen.last_used_ms >= started_ms
+                    || plan.seen.use_seq.is_none()
+                    || use_at_start.get(&plan.id) != Some(&plan.seen.use_seq))
+            {
                 results.push((
                     plan.target.clone(),
                     Outcome::Skipped {

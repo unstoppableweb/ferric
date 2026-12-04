@@ -192,7 +192,11 @@ fn a_symlinked_registry_file_is_never_read_or_written_through() {
 
 #[test]
 fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered() {
-    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    // Only the build call creates the target: the probes before it must not.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ]; then mkdir -p "$PWD/target/debug"; fi; echo ran >> "$LOG""#,
+    );
     checkout(&sb);
     let targets = sb.home().targets_dir();
     let find = || {
@@ -228,6 +232,7 @@ fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered(
     let events = fs::read_to_string(sb.home().events_path()).unwrap_or_default();
     assert!(events.contains("registry.unreadable"), "{events}");
     assert!(!events.contains("a_future_kind"), "{events}");
+    assert_eq!(use_stamp(&sb, &record), before + 1);
     // A damaged file is kept too.
     put_record(&record, b"{ not json");
     let mut again = sb.cargo(&["build"], &[]);
@@ -237,14 +242,67 @@ fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered(
         b"{ not json",
         "a damaged record was rewritten"
     );
-    assert_eq!(use_stamp(&sb, &record), before);
+    assert_eq!(use_stamp(&sb, &record), before + 2);
     let target = sb.root.join("ws/target");
     fs::remove_dir_all(&target).unwrap();
     let mut rebuild = sb.cargo(&["build"], &[]);
     assert_eq!(rebuild.wait(), Some(0), "{}", rebuild.stderr());
     assert!(target.join(ferric::target::MARKER).is_file());
     assert_kept_registration(&record, b"{ not json");
-    assert_eq!(use_stamp(&sb, &record), before);
+    assert_eq!(use_stamp(&sb, &record), before + 4);
+}
+
+#[test]
+fn an_unreadable_use_counter_is_not_replaced_and_does_not_refuse_the_build() {
+    for directory in [false, true] {
+        let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+        let (record, winner) = registration_winner(&sb, false);
+        put_record(&record, winner);
+        let stamp = record.with_extension("use");
+        let registry = ferric::fsat::Dir::open(stamp.parent().unwrap()).unwrap();
+        let name = stamp.file_name().unwrap();
+        let bad_text = b"not a count\n";
+        if directory {
+            registry.unlink(name).unwrap();
+            registry.make_child(name).unwrap();
+        } else {
+            put_record(&stamp, bad_text);
+        }
+        let mut run = sb.cargo(&["build"], &[]);
+        assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+        assert_eq!(
+            sb.log_lines()
+                .iter()
+                .filter(|line| *line == "build")
+                .count(),
+            2,
+            "{:?}",
+            sb.log_lines()
+        );
+        if directory {
+            assert!(registry.stat(name).unwrap().unwrap().is_dir);
+        } else {
+            assert_eq!(
+                registry.read_text(name).unwrap().unwrap().as_bytes(),
+                bad_text
+            );
+        }
+        let events = fs::read_to_string(sb.home().events_path()).unwrap();
+        let uses: Vec<serde_json::Value> = events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["kind"] == "registry.use_unreadable")
+            .collect();
+        assert_eq!(uses.len(), 1, "{events}");
+        let mut event = uses.into_iter().next().unwrap();
+        for key in ["schema", "ts_ms", "pid", "kind"] {
+            event.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(
+            event,
+            serde_json::json!({ "why": "the use counter can't be read" })
+        );
+    }
 }
 
 #[test]
@@ -301,7 +359,12 @@ fn assert_kept_registration(record: &Path, winner: impl AsRef<[u8]>) {
 }
 
 fn use_stamp(sb: &Sandbox, record: &Path) -> u64 {
-    ferric::target::use_stamp(&sb.home(), record.file_stem().unwrap().to_str().unwrap())
+    let stamp = record.with_extension("use");
+    ferric::fsat::Dir::open(&sb.home().targets_dir())
+        .unwrap()
+        .read_text(stamp.file_name().unwrap())
+        .unwrap()
+        .map_or(0, |text| text.trim().parse().unwrap())
 }
 
 /// The registry's one entry file, after a first build registered the target.

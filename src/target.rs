@@ -362,28 +362,65 @@ pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, bool) {
     }
 }
 
-/// Return the target's use counter. A missing or unreadable counter is zero.
+/// Return the target's use counter. An absent counter is `Some(0)`.
+/// `None` means the counter could not be read or decoded.
 #[must_use]
-pub fn use_stamp(home: &Home, id: &str) -> u64 {
-    let name = format!("{id}.use");
-    registry(home)
-        .and_then(|dir| read_use_stamp(&dir, std::ffi::OsStr::new(&name)))
-        .unwrap_or_default()
+pub fn use_stamp(home: &Home, id: &str) -> Option<u64> {
+    use_stamp_with_mtime(home, id).map(|(count, _)| count)
 }
 
-fn read_use_stamp(dir: &crate::fsat::Dir, name: &std::ffi::OsStr) -> io::Result<u64> {
-    Ok(dir
-        .read_text(name)?
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or_default())
+/// Return the use counter and its modification time in Unix milliseconds.
+/// An absent counter gives `(0, 0)`. `None` means the read failed.
+pub(crate) fn use_stamp_with_mtime(home: &Home, id: &str) -> Option<(u64, u64)> {
+    let dir = match registry(home) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some((0, 0)),
+        Err(_) => return None,
+    };
+    let name = format!("{id}.use");
+    let name = std::ffi::OsStr::new(&name);
+    let Some(count) = read_use_stamp(&dir, name).ok()? else {
+        return Some((0, 0));
+    };
+    let stat = dir.stat(name).ok()??;
+    if stat.is_link || stat.is_dir {
+        return None;
+    }
+    let mtime = stat
+        .mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        });
+    Some((count, mtime))
+}
+
+fn read_use_stamp(dir: &crate::fsat::Dir, name: &std::ffi::OsStr) -> io::Result<Option<u64>> {
+    dir.read_text(name)?
+        .map(|text| {
+            text.trim()
+                .parse()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+        .transpose()
 }
 
 /// Advance the use counter while the caller holds the registry write lock.
+/// Leave an unreadable counter in place and report it without refusing the build.
 fn bump_use_stamp(home: &Home, id: &str) -> io::Result<()> {
-    let dir = registry(home)?;
     let name = format!("{id}.use");
     let name = std::ffi::OsStr::new(&name);
-    let next = read_use_stamp(&dir, name)?
+    let read = registry(home).and_then(|dir| Ok((read_use_stamp(&dir, name)?, dir)));
+    let Ok((count, dir)) = read else {
+        crate::events::emit(
+            home,
+            "registry.use_unreadable",
+            serde_json::json!({ "why": "the use counter can't be read" }),
+        );
+        return Ok(());
+    };
+    let next = count
+        .unwrap_or_default()
         .checked_add(1)
         .ok_or_else(|| io::Error::other("the registry use counter reached its limit"))?;
     dir.write_atomic(name, next.to_string().as_bytes(), true)
@@ -431,7 +468,7 @@ pub fn record(
                 Ok(Record::Deferred(deferred))
             }
             Stored::Unreadable(why) => {
-                keep_unreadable(home, why);
+                keep_unreadable(home, &checked.id, why)?;
                 Ok(Record::Deferred(RecordMode::MarkerOnly))
             }
         };
@@ -490,7 +527,7 @@ pub fn record(
                 return Ok(Record::Kept);
             }
             Stored::Entry(entry) => Some(*entry),
-            Stored::Unreadable(why) => return Ok(keep_unreadable(home, why)),
+            Stored::Unreadable(why) => return keep_unreadable(home, &checked.id, why),
         };
         let first_seen_ms = previous
             .as_ref()
@@ -552,7 +589,7 @@ pub fn record(
                         bump_use_stamp(home, &checked.id)?;
                         return Ok(Record::Kept);
                     }
-                    Stored::Unreadable(why) => return Ok(keep_unreadable(home, why)),
+                    Stored::Unreadable(why) => return keep_unreadable(home, &checked.id, why),
                     Stored::Absent if tries < 4 => {
                         crate::fault::pause("target.record-before-retry");
                     }
@@ -572,13 +609,14 @@ fn keeps_registration(mode: &RecordMode, entry: &Entry) -> bool {
     }
 }
 
-fn keep_unreadable(home: &Home, why: &str) -> Record {
+fn keep_unreadable(home: &Home, id: &str, why: &str) -> io::Result<Record> {
     crate::events::emit(
         home,
         "registry.unreadable",
         serde_json::json!({ "why": why }),
     );
-    Record::Kept
+    bump_use_stamp(home, id)?;
+    Ok(Record::Kept)
 }
 
 /// Forgets the registration of `target` (`ferric targets forget`): the way
