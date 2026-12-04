@@ -1021,7 +1021,7 @@ fn registry(home: &Home) -> io::Result<crate::fsat::Dir> {
 }
 
 /// What the registry holds for one id.
-enum Stored {
+pub(crate) enum Stored {
     /// No entry (the registry or the file does not exist).
     Absent,
     /// A readable entry.
@@ -1039,7 +1039,7 @@ enum Stored {
 /// The registry directory can't be opened, and it is not just missing (a
 /// symlink, another owner): the caller refuses, as it always did, rather than
 /// run without a registration.
-fn stored(home: &Home, id: &str) -> io::Result<Stored> {
+pub(crate) fn stored(home: &Home, id: &str) -> io::Result<Stored> {
     let dir = match registry(home) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Stored::Absent),

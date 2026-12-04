@@ -2718,8 +2718,10 @@ fn intersect(
     change.map_or(Ok(kept), Err)
 }
 
+const CLEAR_DOC: &str = "See \"Plan and recovery records\" in docs/pruning.md.";
+
 /// Why a planner leaves `entry`: its state and, for a held sweeping record,
-/// the fixed cause codes and how a person clears the record.
+/// the fixed cause codes and where to read about recovery.
 fn pending_plan_reason(entry: &Entry) -> String {
     let mut reason = format!("state {}", entry.state);
     if let Some(Pending::Sweeping {
@@ -2738,8 +2740,8 @@ fn pending_plan_reason(entry: &Entry) -> String {
             reason.push_str(": ");
             reason.push_str(&codes);
         }
-        reason.push_str("; recovery leaves it; to clear it, ");
-        reason.push_str(&clear_hint_for("<target>"));
+        reason.push_str("; recovery leaves it. ");
+        reason.push_str(CLEAR_DOC);
     }
     reason
 }
@@ -4187,7 +4189,6 @@ enum ClearFailure {
 impl ClearFailure {
     fn note(self, target: &Path, pending: &Pending) -> String {
         let sweeping = matches!(pending, Pending::Sweeping { .. });
-        let forget = || forget_command(&quote_shell_arg(&target.to_string_lossy()));
         let lease_note = || {
             if sweeping {
                 sweeping_clear_note(target)
@@ -4203,21 +4204,17 @@ impl ClearFailure {
             Self::LeaseUnavailable => format!("the lease could not be taken; {}", lease_note()),
             Self::LeaseBusy => format!("the lease is busy; {}", lease_note()),
             Self::RegistrationUnreadable => format!(
-                "the registration could not be read; recovery does not read this registration. \
-                 To remove it, run {}; if the file is not valid UTF-8, move it out of `targets/` \
-                 by hand.",
-                forget()
+                "the registration could not be read, so a record may remain; recovery does not \
+                 read it. {CLEAR_DOC}"
             ),
             Self::ParentSyncFailed if sweeping => format!(
                 "a parent directory could not be synced after deletion; the sweeping record stays, \
-                 and recovery leaves it. Run `sync`, then {}.",
-                forget()
+                 and recovery leaves it. {CLEAR_DOC}"
             ),
-            Self::ParentSyncFailed => {
+            Self::ParentSyncFailed => format!(
                 "a parent directory could not be synced after deletion; the trimming record stays, \
-                 and recovery checks it again. The deletes may not be durable."
-                    .to_owned()
-            }
+                 and recovery checks it again. The deletes may not be durable. {CLEAR_DOC}"
+            ),
         }
     }
 }
@@ -4237,7 +4234,16 @@ fn clear_record(
     let _lease = crate::lease::try_exclusive_briefly(home, id)
         .map_err(|_| ClearFailure::LeaseUnavailable)?
         .ok_or(ClearFailure::LeaseBusy)?;
-    let before = target::entry(home, id).ok_or(ClearFailure::RegistrationUnreadable)?;
+    let before = match target::stored(home, id) {
+        Ok(target::Stored::Entry(entry)) => *entry,
+        Ok(target::Stored::Absent) => return Ok(None),
+        Ok(target::Stored::Unreadable(_)) => return Err(ClearFailure::RegistrationUnreadable),
+        Err(_) => {
+            return Ok(Some(format!(
+                "the registration could not be checked, so a record may remain. {CLEAR_DOC}"
+            )));
+        }
+    };
     let mut entry = before.clone();
     if entry.pending.as_ref().is_some_and(&matches) {
         match (entry.state.as_str(), entry.pending.take()) {
@@ -4499,31 +4505,11 @@ fn describe_observed(observed: &target::Observed, disk: &Entry) -> String {
 
 /// What a person does about a sweeping record that no copy needs.
 fn clear_hint(target: &Path) -> String {
-    clear_hint_for(&quote_shell_arg(&target.to_string_lossy()))
-}
-
-fn clear_hint_for(target_arg: &str) -> String {
     format!(
-        "run {} (it drops the registration; the next build registers \
+        "run `ferric targets forget {}` (it drops the registration; the next build registers \
          the target again; first make sure that no renamed copy is left aside for it)",
-        forget_command(target_arg)
+        target.display()
     )
-}
-
-fn forget_command(target_arg: &str) -> String {
-    format!("`ferric targets forget {target_arg}`")
-}
-
-fn quote_shell_arg(value: &str) -> String {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_./+:@%,=-".contains(&byte))
-    {
-        value.to_owned()
-    } else {
-        format!("'{}'", value.replace('\'', "'\\''"))
-    }
 }
 
 fn sweeping_clear_note(target: &Path) -> String {
@@ -6206,21 +6192,4 @@ pub fn run(
         println!("kache gc: {figures}");
     }
     Ok(std::process::ExitCode::SUCCESS)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::quote_shell_arg;
-
-    #[test]
-    fn target_arguments_use_shell_quotes_only_when_needed() {
-        let plain = "root/target_1.2+cache:@%,=-";
-        assert_eq!(quote_shell_arg(plain), plain);
-        assert_eq!(quote_shell_arg("build target"), "'build target'");
-        assert_eq!(quote_shell_arg("target's"), r"'target'\''s'");
-        assert_eq!(
-            quote_shell_arg("target;$HOME`cmd`&|<>()*?!"),
-            "'target;$HOME`cmd`&|<>()*?!'"
-        );
-    }
 }

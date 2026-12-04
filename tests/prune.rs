@@ -9277,15 +9277,31 @@ fn a_sweep_reports_the_clear_step_when_the_registration_is_unreadable() {
     write_entry(&home, &id, b"invalid registration");
     go(&pauses, "fsat.before-open");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
-    let note = format!(
-        "the registration could not be read; recovery does not read this registration. To remove \
-         it, run `ferric targets forget {}`; if the file is not valid UTF-8, move it out of \
-         `targets/` by hand.",
-        target.display()
-    );
-    assert_sweep_clear_note(&lab, &target, &note, &prune_out(&lab));
+    let note = "the registration could not be read, so a record may remain; recovery does not \
+                read it. See \"Plan and recovery records\" in docs/pruning.md.";
+    assert_sweep_clear_note(&lab, &target, note, &prune_out(&lab));
     assert!(!candidates[0].exists());
     assert!(ferric::target::entry(&home, &id).is_none());
+}
+
+#[test]
+fn a_sweep_finishes_when_the_registration_is_already_gone() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let candidates = pass_target(&target, &["debug"], 1);
+    let (mut pruner, pauses) = pause_sweep_before_delete(&lab);
+    let home = lab.sb.home();
+    assert!(ferric::target::forget(&home, &target).unwrap());
+    go(&pauses, "fsat.before-open");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report["results"][0]["outcome"];
+    assert_eq!(outcome["result"], "done", "{report}");
+    assert!(outcome.get("error").is_none(), "{report}");
+    assert!(!candidates[0].exists());
+    assert!(trim_asides(&target.join("debug/incremental")).is_empty());
+    assert!(ferric::target::entry(&home, &lab.id(&target)).is_none());
 }
 
 #[test]
@@ -9296,12 +9312,9 @@ fn a_sweep_reports_the_clear_step_when_a_parent_sync_fails() {
     let candidates = pass_target(&target, &["debug"], 1);
     write_sweep_config(&lab, 0);
     let report = sweep_with_faults(&lab, "trim-delete-sync-error");
-    let note = format!(
-        "a parent directory could not be synced after deletion; the sweeping record stays, and \
-         recovery leaves it. Run `sync`, then `ferric targets forget {}`.",
-        target.display()
-    );
-    assert_sweep_clear_note(&lab, &target, &note, &report);
+    let note = "a parent directory could not be synced after deletion; the sweeping record stays, \
+                and recovery leaves it. See \"Plan and recovery records\" in docs/pruning.md.";
+    assert_sweep_clear_note(&lab, &target, note, &report);
     assert!(!candidates[0].exists());
     assert!(matches!(
         pending_of(&lab, &target),
@@ -9321,7 +9334,8 @@ fn a_trim_reports_recovery_when_a_parent_sync_fails() {
     assert_eq!(
         outcome["error"],
         "the copies were deleted, but a parent directory could not be synced after deletion; the \
-         trimming record stays, and recovery checks it again. The deletes may not be durable.",
+         trimming record stays, and recovery checks it again. The deletes may not be durable. \
+         See \"Plan and recovery records\" in docs/pruning.md.",
         "{report}"
     );
     assert!(!old.exists());
@@ -9444,10 +9458,8 @@ fn dry_run_plans_show_only_fixed_held_causes_and_the_clear_steps() {
     });
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
 
-    let expected = "state trimming; held: name_taken; recovery leaves it; to clear it, run \
-                    `ferric targets forget <target>` (it drops the registration; the next build \
-                    registers the target again; first make sure that no renamed copy is left \
-                    aside for it)";
+    let expected = "state trimming; held: name_taken; recovery leaves it. \
+                    See \"Plan and recovery records\" in docs/pruning.md.";
     let path = entry.target.to_string_lossy();
     let check = |reason: &serde_json::Value| {
         let text = reason.as_str().unwrap();
