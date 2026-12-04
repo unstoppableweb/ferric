@@ -9223,19 +9223,14 @@ fn pause_sweep_before_delete(lab: &Lab) -> (Supervised, PathBuf) {
     (pruner, pauses)
 }
 
-fn assert_sweep_clear_note(lab: &Lab, target: &Path, why: &str, report: &str) {
+fn assert_sweep_clear_note(lab: &Lab, target: &Path, note: &str, report: &str) {
     let report: serde_json::Value = serde_json::from_str(report).unwrap();
     let outcome = &report["results"][0]["outcome"];
     assert_eq!(outcome["result"], "partial", "{report}");
-    let error = outcome["error"].as_str().unwrap();
-    assert!(error.contains(why), "{error}");
-    assert!(
-        error.contains("the sweeping record may remain, and recovery leaves it"),
-        "{error}"
-    );
-    assert!(
-        error.contains(&format!("`ferric targets forget {}`", target.display())),
-        "{error}"
+    assert_eq!(
+        outcome["error"],
+        format!("the copies were deleted, but {note}"),
+        "{report}"
     );
     let events = event_lines(lab, "prune.incremental");
     let event: serde_json::Value = serde_json::from_str(events.last().unwrap()).unwrap();
@@ -9256,7 +9251,13 @@ fn a_sweep_reports_the_clear_step_when_the_lease_is_busy() {
     go(&pauses, "fsat.before-open");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     drop(lease);
-    assert_sweep_clear_note(&lab, &target, "the lease is busy", &prune_out(&lab));
+    let note = format!(
+        "the lease is busy; the sweeping record may remain, and recovery leaves it; to clear it, \
+         run `ferric targets forget {}` (it drops the registration; the next build registers the \
+         target again; first make sure that no renamed copy is left aside for it)",
+        target.display()
+    );
+    assert_sweep_clear_note(&lab, &target, &note, &prune_out(&lab));
     assert!(!candidates[0].exists());
     assert!(matches!(
         pending_of(&lab, &target),
@@ -9276,12 +9277,13 @@ fn a_sweep_reports_the_clear_step_when_the_registration_is_unreadable() {
     write_entry(&home, &id, b"invalid registration");
     go(&pauses, "fsat.before-open");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
-    assert_sweep_clear_note(
-        &lab,
-        &target,
-        "the registration could not be read",
-        &prune_out(&lab),
+    let note = format!(
+        "the registration could not be read; recovery does not read this registration. To remove \
+         it, run `ferric targets forget {}`; if the file is not valid UTF-8, move it out of \
+         `targets/` by hand.",
+        target.display()
     );
+    assert_sweep_clear_note(&lab, &target, &note, &prune_out(&lab));
     assert!(!candidates[0].exists());
     assert!(ferric::target::entry(&home, &id).is_none());
 }
@@ -9294,16 +9296,39 @@ fn a_sweep_reports_the_clear_step_when_a_parent_sync_fails() {
     let candidates = pass_target(&target, &["debug"], 1);
     write_sweep_config(&lab, 0);
     let report = sweep_with_faults(&lab, "trim-delete-sync-error");
-    assert_sweep_clear_note(
-        &lab,
-        &target,
-        "a parent directory could not be synced after deletion",
-        &report,
+    let note = format!(
+        "a parent directory could not be synced after deletion; the sweeping record stays, and \
+         recovery leaves it. Run `sync`, then `ferric targets forget {}`.",
+        target.display()
     );
+    assert_sweep_clear_note(&lab, &target, &note, &report);
     assert!(!candidates[0].exists());
     assert!(matches!(
         pending_of(&lab, &target),
         Some(ferric::target::Pending::Sweeping { .. })
+    ));
+}
+
+#[test]
+fn a_trim_reports_recovery_when_a_parent_sync_fails() {
+    let lab = lab(1);
+    lab.build(0);
+    let (incremental, old, report) =
+        trim_with_faults(&lab, "trim-delete-sync-error", None, &|_, _| {});
+    let result: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let outcome = &result["results"][0]["outcome"];
+    assert_eq!(outcome["result"], "partial", "{report}");
+    assert_eq!(
+        outcome["error"],
+        "the copies were deleted, but a parent directory could not be synced after deletion; the \
+         trimming record stays, and recovery checks it again. The deletes may not be durable.",
+        "{report}"
+    );
+    assert!(!old.exists());
+    assert!(trim_asides(&incremental).is_empty());
+    assert!(matches!(
+        pending_of(&lab, &lab.target(0)),
+        Some(ferric::target::Pending::Trimming { .. })
     ));
 }
 
@@ -9419,18 +9444,15 @@ fn dry_run_plans_show_only_fixed_held_causes_and_the_clear_steps() {
     });
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
 
-    let prefix = format!(
-        "state trimming; held: name_taken; recovery leaves it; to clear it, run `ferric targets \
-         forget {}`",
-        entry.target.display()
-    );
+    let expected = "state trimming; held: name_taken; recovery leaves it; to clear it, run \
+                    `ferric targets forget <target>` (it drops the registration; the next build \
+                    registers the target again; first make sure that no renamed copy is left \
+                    aside for it)";
+    let path = entry.target.to_string_lossy();
     let check = |reason: &serde_json::Value| {
         let text = reason.as_str().unwrap();
-        assert!(text.starts_with(&prefix), "{text}");
-        assert!(
-            !text.contains("private path") && !text.contains("unknown cause"),
-            "{text}"
-        );
+        assert!(!text.contains(path.as_ref()), "{text}");
+        assert_eq!(text, expected);
     };
     for args in [&[][..], &["--incremental"][..]] {
         let mut pruner = prune_cli(&lab, "live", args, &[]);
