@@ -9251,13 +9251,9 @@ fn a_sweep_reports_the_clear_step_when_the_lease_is_busy() {
     go(&pauses, "fsat.before-open");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     drop(lease);
-    let note = format!(
-        "the lease is busy; the sweeping record may remain, and recovery leaves it; to clear it, \
-         run `ferric targets forget {}` (it drops the registration; the next build registers the \
-         target again; first make sure that no renamed copy is left aside for it)",
-        target.display()
-    );
-    assert_sweep_clear_note(&lab, &target, &note, &prune_out(&lab));
+    let note = "the lease is busy, so a record may remain; recovery leaves it. \
+                See \"Plan and recovery records\" in docs/pruning.md.";
+    assert_sweep_clear_note(&lab, &target, note, &prune_out(&lab));
     assert!(!candidates[0].exists());
     assert!(matches!(
         pending_of(&lab, &target),
@@ -9312,8 +9308,8 @@ fn a_sweep_reports_the_clear_step_when_a_parent_sync_fails() {
     let candidates = pass_target(&target, &["debug"], 1);
     write_sweep_config(&lab, 0);
     let report = sweep_with_faults(&lab, "trim-delete-sync-error");
-    let note = "a parent directory could not be synced after deletion; the sweeping record stays, \
-                and recovery leaves it. See \"Plan and recovery records\" in docs/pruning.md.";
+    let note = "a parent directory could not be synced after deletion; the sweeping record may \
+                remain, and recovery leaves it. See \"Plan and recovery records\" in docs/pruning.md.";
     assert_sweep_clear_note(&lab, &target, note, &report);
     assert!(!candidates[0].exists());
     assert!(matches!(
@@ -9334,8 +9330,8 @@ fn a_trim_reports_recovery_when_a_parent_sync_fails() {
     assert_eq!(
         outcome["error"],
         "the copies were deleted, but a parent directory could not be synced after deletion; the \
-         trimming record stays, and recovery checks it again. The deletes may not be durable. \
-         See \"Plan and recovery records\" in docs/pruning.md.",
+         trimming record may remain, and recovery checks it again. The deletes may not be \
+         durable. See \"Plan and recovery records\" in docs/pruning.md.",
         "{report}"
     );
     assert!(!old.exists());

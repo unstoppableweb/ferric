@@ -4187,33 +4187,32 @@ enum ClearFailure {
 }
 
 impl ClearFailure {
-    fn note(self, target: &Path, pending: &Pending) -> String {
+    fn note(self, pending: &Pending) -> String {
         let sweeping = matches!(pending, Pending::Sweeping { .. });
-        let lease_note = || {
-            if sweeping {
-                sweeping_clear_note(target)
-            } else {
-                format!(
-                    "the trimming record may remain, and recovery checks it again; to clear it by \
-                     hand, {}",
-                    clear_hint(target)
-                )
-            }
+        let recovery = if sweeping {
+            "leaves it"
+        } else {
+            "checks it again"
         };
         match self {
-            Self::LeaseUnavailable => format!("the lease could not be taken; {}", lease_note()),
-            Self::LeaseBusy => format!("the lease is busy; {}", lease_note()),
+            Self::LeaseUnavailable => format!(
+                "the lease could not be taken, so a record may remain; recovery {recovery}. \
+                 {CLEAR_DOC}"
+            ),
+            Self::LeaseBusy => format!(
+                "the lease is busy, so a record may remain; recovery {recovery}. {CLEAR_DOC}"
+            ),
             Self::RegistrationUnreadable => format!(
                 "the registration could not be read, so a record may remain; recovery does not \
                  read it. {CLEAR_DOC}"
             ),
             Self::ParentSyncFailed if sweeping => format!(
-                "a parent directory could not be synced after deletion; the sweeping record stays, \
-                 and recovery leaves it. {CLEAR_DOC}"
+                "a parent directory could not be synced after deletion; the sweeping record may \
+                 remain, and recovery leaves it. {CLEAR_DOC}"
             ),
             Self::ParentSyncFailed => format!(
-                "a parent directory could not be synced after deletion; the trimming record stays, \
-                 and recovery checks it again. The deletes may not be durable. {CLEAR_DOC}"
+                "a parent directory could not be synced after deletion; the trimming record may \
+                 remain, and recovery checks it again. The deletes may not be durable. {CLEAR_DOC}"
             ),
         }
     }
@@ -5276,7 +5275,7 @@ fn trim(
         } else {
             Err(ClearFailure::ParentSyncFailed)
         };
-        clear.unwrap_or_else(|failure| Some(failure.note(&plan.target, &cleared)))
+        clear.unwrap_or_else(|failure| Some(failure.note(&cleared)))
     } else {
         None
     };
