@@ -9252,7 +9252,7 @@ fn a_sweep_reports_the_clear_step_when_the_lease_is_busy() {
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     drop(lease);
     let note = "the lease is busy, so a record may remain; recovery leaves it. \
-                See \"Plan and recovery records\" in docs/pruning.md.";
+                See \"The record of a trim (W1 to W4)\" in docs/pruning.md.";
     assert_sweep_clear_note(&lab, &target, note, &prune_out(&lab));
     assert!(!candidates[0].exists());
     assert!(matches!(
@@ -9274,7 +9274,7 @@ fn a_sweep_reports_the_clear_step_when_the_registration_is_unreadable() {
     go(&pauses, "fsat.before-open");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let note = "the registration could not be read, so a record may remain; recovery does not \
-                read it. See \"Plan and recovery records\" in docs/pruning.md.";
+                read it. See \"The record of a trim (W1 to W4)\" in docs/pruning.md.";
     assert_sweep_clear_note(&lab, &target, note, &prune_out(&lab));
     assert!(!candidates[0].exists());
     assert!(ferric::target::entry(&home, &id).is_none());
@@ -9309,7 +9309,8 @@ fn a_sweep_reports_the_clear_step_when_a_parent_sync_fails() {
     write_sweep_config(&lab, 0);
     let report = sweep_with_faults(&lab, "trim-delete-sync-error");
     let note = "a parent directory could not be synced after deletion; the sweeping record may \
-                remain, and recovery leaves it. See \"Plan and recovery records\" in docs/pruning.md.";
+                remain, and recovery leaves it. See \"The record of a trim (W1 to W4)\" in \
+                docs/pruning.md.";
     assert_sweep_clear_note(&lab, &target, note, &report);
     assert!(!candidates[0].exists());
     assert!(matches!(
@@ -9331,7 +9332,7 @@ fn a_trim_reports_recovery_when_a_parent_sync_fails() {
         outcome["error"],
         "the copies were deleted, but a parent directory could not be synced after deletion; the \
          trimming record may remain, and recovery checks it again. The deletes may not be \
-         durable. See \"Plan and recovery records\" in docs/pruning.md.",
+         durable. See \"The record of a trim (W1 to W4)\" in docs/pruning.md.",
         "{report}"
     );
     assert!(!old.exists());
@@ -9450,12 +9451,17 @@ fn dry_run_plans_show_only_fixed_held_causes_and_the_clear_steps() {
         items: Vec::new(),
         ids: Vec::new(),
         held: Some("private path and system error".to_owned()),
-        causes: vec!["name_taken".to_owned(), "unknown cause".to_owned()],
+        causes: vec![
+            "parent_not_synced".to_owned(),
+            "name_taken".to_owned(),
+            "unknown cause".to_owned(),
+            "name_taken".to_owned(),
+        ],
     });
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
 
-    let expected = "state trimming; held: name_taken; recovery leaves it. \
-                    See \"Plan and recovery records\" in docs/pruning.md.";
+    let expected = "state trimming; held: name_taken (2), parent_not_synced (1); recovery leaves \
+                    it. See \"The record of a trim (W1 to W4)\" in docs/pruning.md.";
     let path = entry.target.to_string_lossy();
     let check = |reason: &serde_json::Value| {
         let text = reason.as_str().unwrap();

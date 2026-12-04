@@ -2718,7 +2718,7 @@ fn intersect(
     change.map_or(Ok(kept), Err)
 }
 
-const CLEAR_DOC: &str = "See \"Plan and recovery records\" in docs/pruning.md.";
+const CLEAR_DOC: &str = "See \"The record of a trim (W1 to W4)\" in docs/pruning.md.";
 
 /// Why a planner leaves `entry`: its state and, for a held sweeping record,
 /// the fixed cause codes and where to read about recovery.
@@ -2730,9 +2730,13 @@ fn pending_plan_reason(entry: &Entry) -> String {
         ..
     }) = &entry.pending
     {
-        let codes = causes
-            .iter()
-            .filter_map(|code| Cause::from_code(code).map(Cause::code))
+        let mut counts = std::collections::BTreeMap::new();
+        for cause in causes.iter().filter_map(|code| Cause::from_code(code)) {
+            *counts.entry(cause.code()).or_insert(0_usize) += 1;
+        }
+        let codes = counts
+            .into_iter()
+            .map(|(code, count)| format!("{code} ({count})"))
             .collect::<Vec<_>>()
             .join(", ");
         reason.push_str("; held");
@@ -6191,4 +6195,38 @@ pub fn run(
         println!("kache gc: {figures}");
     }
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClearFailure, Pending};
+
+    #[test]
+    fn lease_clear_notes_name_recovery_by_record_kind() {
+        let sweeping = Pending::Sweeping {
+            items: Vec::new(),
+            ids: Vec::new(),
+            held: None,
+            causes: Vec::new(),
+        };
+        let trimming = Pending::Trimming {
+            items: Vec::new(),
+            ids: Vec::new(),
+        };
+        assert_eq!(
+            ClearFailure::LeaseUnavailable.note(&sweeping),
+            "the lease could not be taken, so a record may remain; recovery leaves it. \
+             See \"The record of a trim (W1 to W4)\" in docs/pruning.md."
+        );
+        assert_eq!(
+            ClearFailure::LeaseUnavailable.note(&trimming),
+            "the lease could not be taken, so a record may remain; recovery checks it again. \
+             See \"The record of a trim (W1 to W4)\" in docs/pruning.md."
+        );
+        assert_eq!(
+            ClearFailure::LeaseBusy.note(&trimming),
+            "the lease is busy, so a record may remain; recovery checks it again. \
+             See \"The record of a trim (W1 to W4)\" in docs/pruning.md."
+        );
+    }
 }
