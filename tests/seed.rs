@@ -199,6 +199,15 @@ impl Repo {
     }
 }
 
+fn events(repo: &Repo, kind: &str) -> Vec<serde_json::Value> {
+    fs::read_to_string(repo.sb.home().events_path())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["kind"].as_str() == Some(kind))
+        .collect()
+}
+
 /// Takes `pool`'s only slot as the test (its record naming a real child
 /// of the test, never a made-up pid).
 fn hold(sb: &Sandbox, pool: Pool) -> common::HeldSlot {
@@ -290,6 +299,38 @@ fn a_seeded_build_waits_for_seed_holding_nothing_and_releases_it_early() {
         outcomes.iter().filter(|o| o.contains("\"seeded\"")).count() >= 2,
         "{outcomes:?}"
     );
+}
+
+#[test]
+fn a_seeded_cold_build_reports_its_early_seed_slot_release() {
+    let repo = repo(2, "");
+    assert_eq!(repo.build(0, &[]).wait(), Some(0));
+    let donor = repo.target(0).to_str().unwrap().to_owned();
+    let mut run = repo.build(1, &[("SEED_FROM", &donor), ("SLEEP", "2")]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+
+    let acquired = events(&repo, "slot.acquired");
+    let released: Vec<_> = events(&repo, "slot.released")
+        .into_iter()
+        .filter(|event| event["class"] == "seeded")
+        .collect();
+    let acquired: Vec<_> = acquired
+        .into_iter()
+        .filter(|event| event["class"] == "seeded")
+        .collect();
+    assert_eq!(acquired.len(), 2);
+    assert_eq!(released.len(), 2);
+    let seed = released
+        .iter()
+        .find(|event| event["pool"] == "seed")
+        .unwrap();
+    let build = released
+        .iter()
+        .find(|event| event["pool"] == "build")
+        .unwrap();
+    assert_eq!(seed["pid"], build["pid"]);
+    assert_eq!(seed["pid"], acquired[0]["pid"]);
+    assert!(seed["held_ms"].as_u64().unwrap() < build["held_ms"].as_u64().unwrap());
 }
 
 #[test]
