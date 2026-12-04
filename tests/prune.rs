@@ -1212,14 +1212,20 @@ fn an_explicit_delete_needs_the_target_idle_at_apply_time() {
     let home = lab.sb.home();
     let t = lab.target(0);
     let id = lab.id(&t);
+    let registry = ferric::fsat::Dir::open(&home.targets_dir()).unwrap();
+    registry
+        .unlink(std::ffi::OsStr::new(&format!("{id}.use")))
+        .unwrap();
     let set_last_used = |ms: u64| {
         let mut entry = ferric::target::entry(&home, &id).unwrap();
         entry.last_used_ms = ms;
-        fs::write(
-            home.targets_dir().join(format!("{id}.json")),
-            serde_json::to_vec(&entry).unwrap(),
-        )
-        .unwrap();
+        registry
+            .write_atomic(
+                std::ffi::OsStr::new(&format!("{id}.json")),
+                &serde_json::to_vec(&entry).unwrap(),
+                false,
+            )
+            .unwrap();
     };
     set_last_used(ferric::events::now_ms() - 30 * 86_400_000);
     let cfg = lab.cfg();
@@ -1235,6 +1241,45 @@ fn an_explicit_delete_needs_the_target_idle_at_apply_time() {
     let outcome = prune::apply(&home, &cfg, None, &plan, &idle);
     assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
     assert!(t.join("debug").is_dir());
+}
+
+#[test]
+fn managed_roots_delete_keeps_a_target_with_a_fresh_use_stamp() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let registry = ferric::fsat::Dir::open(&home.targets_dir()).unwrap();
+    let stamp = format!("{id}.use");
+    let stamp = std::ffi::OsStr::new(&stamp);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.last_used_ms = 1;
+    registry
+        .write_atomic(
+            std::ffi::OsStr::new(&format!("{id}.json")),
+            &serde_json::to_vec(&entry).unwrap(),
+            false,
+        )
+        .unwrap();
+    registry.unlink(stamp).unwrap();
+    let cfg = lab.cfg();
+    let options = Options {
+        target: Some(target.clone()),
+        delete: true,
+        incremental: false,
+    };
+    let plan = prune::plan(&home, &cfg, None, &options).remove(0);
+    assert_eq!(plan.action, Action::Delete);
+    registry.write_atomic(stamp, b"1", false).unwrap();
+    let fresh = prune::plan(&home, &cfg, None, &options).remove(0);
+    assert_ne!(fresh.action, Action::Delete);
+    let outcome = prune::apply(&home, &cfg, None, &plan, &idle);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason == "it was used within [prune] delete_idle_days"),
+        "{outcome:?}"
+    );
+    assert!(target.join("debug").is_dir());
 }
 
 #[test]
@@ -7166,6 +7211,143 @@ fn a_build_since_the_plan_keeps_the_incremental_data() {
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
     );
+}
+
+#[test]
+fn a_build_use_seen_only_by_the_use_stamp_makes_the_stale_plan_skip() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    fill(&target);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &target);
+    assert_eq!(plan.action, Action::Trim);
+    let home = lab.sb.home();
+    let registry = ferric::fsat::Dir::open(&home.targets_dir()).unwrap();
+    let name = format!("{}.json", plan.id);
+    let name = std::ffi::OsStr::new(&name);
+    let record = registry.read_text(name).unwrap().unwrap();
+    let stamp = format!("{}.use", plan.id);
+    let count = || {
+        registry
+            .read_text(std::ffi::OsStr::new(&stamp))
+            .unwrap()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let before = count();
+    lab.build(0);
+    registry
+        .write_atomic(name, record.as_bytes(), false)
+        .unwrap();
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason == "a build used it since the plan"),
+        "{outcome:?}"
+    );
+    assert!(
+        target
+            .join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+    assert_eq!(count(), before + 1);
+}
+
+#[test]
+fn apply_skips_if_the_use_counter_is_unreadable_in_the_plan_or_at_apply() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    fill(&target);
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let registry = ferric::fsat::Dir::open(&lab.sb.home().targets_dir()).unwrap();
+    let stamp = format!("{}.use", lab.id(&target));
+    let stamp = std::ffi::OsStr::new(&stamp);
+    registry.unlink(stamp).unwrap();
+    let absent = sweep_plan(&lab, &cfg, &target);
+    assert_eq!(absent.action, Action::Trim);
+    registry.write_atomic(stamp, b"not a count", false).unwrap();
+    let unreadable = sweep_plan(&lab, &cfg, &target);
+    assert_eq!(unreadable.action, Action::Trim);
+    assert_eq!(
+        sweep_apply(&lab, &cfg, &absent),
+        Outcome::Skipped {
+            reason: "its use counter can't be read".to_owned(),
+        }
+    );
+    registry.unlink(stamp).unwrap();
+    assert_eq!(
+        sweep_apply(&lab, &cfg, &unreadable),
+        Outcome::Skipped {
+            reason: "its use counter can't be read".to_owned(),
+        }
+    );
+    assert!(
+        target
+            .join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_non_owner_use_before_planning_makes_the_sweep_skip() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    fill(&target);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let registry = ferric::fsat::Dir::open(&home.targets_dir()).unwrap();
+    let record = format!("{id}.json");
+    let record = std::ffi::OsStr::new(&record);
+    let stamp = format!("{id}.use");
+    let count = || {
+        registry
+            .read_text(std::ffi::OsStr::new(&stamp))
+            .unwrap()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.last_used_ms = 1;
+    let bytes = serde_json::to_vec(&entry).unwrap();
+    registry.write_atomic(record, &bytes, false).unwrap();
+    let before = count();
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 24\nincremental_cap_gib = 0\nincremental_delete = true\n",
+        lab.sb.root.join("wt").display()
+    ));
+    let report = sweep_with_pause(&lab, "prune.sweep-use-snapshot", &|| {
+        let pauses = lab.sb.root.join("build-pauses");
+        fs::create_dir(&pauses).unwrap();
+        let point = "lease.acquired";
+        let spec = format!("{point}:{}", pauses.display());
+        registry.unlink(record).unwrap();
+        let mut build = lab.build_in(&lab.worktrees[0], &[("FERRIC_TEST_PAUSE", &spec)]);
+        assert!(reached(&pauses, point), "the build did not reach {point}");
+        registry.write_atomic(record, &bytes, false).unwrap();
+        go(&pauses, point);
+        assert_eq!(build.wait(), Some(0), "{}", build.stderr());
+        assert_eq!(
+            registry.read_text(record).unwrap().unwrap().as_bytes(),
+            bytes
+        );
+        assert_eq!(count(), before + 1);
+    });
+    assert!(
+        report.contains("a build used it after the sweep started"),
+        "{report}"
+    );
+    assert!(
+        target
+            .join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+    let under_cap = sweep_plan(&lab, &sweep_cfg(&lab, 24, 20), &target);
+    assert!(matches!(under_cap.action, Action::Nothing { reason }
+        if reason == "recently built, and under the incremental cap"));
 }
 
 #[test]

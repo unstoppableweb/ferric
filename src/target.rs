@@ -51,6 +51,9 @@ pub struct Entry {
     pub standard: bool,
     /// First time ferric served it.
     pub first_seen_ms: u64,
+    /// ID of this registration. Older records have no ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reg_id: Option<String>,
     /// Last heavy command.
     pub last_used_ms: u64,
     /// That command (`build`, `test`, ...).
@@ -176,6 +179,8 @@ pub enum Refusal {
         /// That `incremental/` dir.
         dir: PathBuf,
     },
+    /// Admission found too many distinct targets with no registration.
+    AdmissionLimit,
 }
 
 impl Refusal {
@@ -191,6 +196,7 @@ impl Refusal {
             Refusal::Source => "source",
             Refusal::Symlink => "symlink",
             Refusal::InIncremental { .. } => "in-incremental",
+            Refusal::AdmissionLimit => "admission-limit",
         }
     }
 }
@@ -200,6 +206,8 @@ impl Refusal {
 pub struct Checked {
     /// [`target_id`] of the canonical target.
     pub id: String,
+    /// The registry lookup confirmed that no registration exists.
+    pub(crate) registration_absent: bool,
     /// `T` is exactly `canonical(W)/target` and not a symlink.
     pub standard: bool,
     /// `W/.git` is a directory.
@@ -265,10 +273,13 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     }
 
     let id = target_id(&layout.target);
-    let shared = read_registry(home, &id)
-        .and_then(|contents| serde_json::from_slice::<Entry>(&contents).ok())
-        .map(|entry| entry.worktree)
-        .filter(|worktree| worktree != &layout.worktree);
+    let (registration_absent, shared) = match stored(home, &id) {
+        Ok(Stored::Absent) => (true, None),
+        Ok(Stored::Entry(entry)) if entry.worktree != layout.worktree => {
+            (false, Some(entry.worktree))
+        }
+        _ => (false, None),
+    };
     let mut taken_over = None;
     if let Some(other) = shared {
         // A registration is genuine only while its worktree is still a
@@ -289,6 +300,7 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     let (main_worktree, linked_worktree, repo) = worktree_metadata(&layout.worktree);
     Ok(Checked {
         id,
+        registration_absent,
         standard: layout.target == layout.worktree.join("target") && !raw_is_symlink(&layout.raw),
         main_worktree,
         linked_worktree,
@@ -323,18 +335,106 @@ pub enum Rustc<'a> {
     Known(&'a crate::seed::Compiler),
 }
 
-/// After admission: if `T` exists, write the marker if absent (temp +
-/// rename) and write/update the registry entry atomically (`first_seen_ms`
-/// kept, `last_used_ms`/`last_command`/`kache`/`dev`/`ino` updated; the
-/// compiler identity as `rustc` says). If `T` doesn't exist yet, nothing is
-/// written and `Ok(false)` says so: ferric never creates `T`, because cargo
-/// only tags a target dir it creates itself (`CACHEDIR.TAG`, the backup
-/// exclusion), and Kache only tracks a tagged one. Nothing can have moved a
-/// target that doesn't exist: the caller records it after the build.
+/// Whether the caller permits an update to an existing registration.
+#[derive(Debug, Clone)]
+pub enum RecordMode {
+    AllowUpdate,
+    CreateOnly,
+    UpdateRegId(String),
+    /// Write the target marker but do not write the registration.
+    MarkerOnly,
+}
+
+/// What [`record`] did with the registration.
+#[derive(Debug)]
+pub enum Record {
+    Written(RecordMode),
+    Kept,
+    Deferred(RecordMode),
+}
+
+/// Return the generation for prune checks and whether the record is absent.
+pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, bool) {
+    match stored(home, id) {
+        Ok(Stored::Absent) => (0, true),
+        Ok(Stored::Entry(entry)) => (entry.generation, false),
+        Ok(Stored::Unreadable(_)) | Err(_) => (0, false),
+    }
+}
+
+/// Return the target's use counter. An absent counter is `Some(0)`.
+/// `None` means the counter could not be read or decoded.
+#[must_use]
+pub fn use_stamp(home: &Home, id: &str) -> Option<u64> {
+    use_stamp_with_mtime(home, id).map(|(count, _)| count)
+}
+
+/// Return the use counter and its modification time in Unix milliseconds.
+/// An absent counter gives `(0, 0)`. `None` means the read failed.
+pub(crate) fn use_stamp_with_mtime(home: &Home, id: &str) -> Option<(u64, u64)> {
+    let dir = match registry(home) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some((0, 0)),
+        Err(_) => return None,
+    };
+    let name = format!("{id}.use");
+    let name = std::ffi::OsStr::new(&name);
+    let Some(count) = read_use_stamp(&dir, name).ok()? else {
+        return Some((0, 0));
+    };
+    let stat = dir.stat(name).ok()??;
+    if stat.is_link || stat.is_dir {
+        return None;
+    }
+    let mtime = stat
+        .mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        });
+    Some((count, mtime))
+}
+
+fn read_use_stamp(dir: &crate::fsat::Dir, name: &std::ffi::OsStr) -> io::Result<Option<u64>> {
+    dir.read_text(name)?
+        .map(|text| {
+            text.trim()
+                .parse()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        })
+        .transpose()
+}
+
+/// Advance the use counter while the caller holds the registry write lock.
+/// Leave an unreadable counter in place and report it without refusing the build.
+fn bump_use_stamp(home: &Home, id: &str) -> io::Result<()> {
+    let name = format!("{id}.use");
+    let name = std::ffi::OsStr::new(&name);
+    let read = registry(home).and_then(|dir| Ok((read_use_stamp(&dir, name)?, dir)));
+    let Ok((count, dir)) = read else {
+        crate::events::emit(
+            home,
+            "registry.use_unreadable",
+            serde_json::json!({ "why": "the use counter can't be read" }),
+        );
+        return Ok(());
+    };
+    let next = count
+        .unwrap_or_default()
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("the registry use counter reached its limit"))?;
+    dir.write_atomic(name, next.to_string().as_bytes(), true)
+}
+
+/// Write the marker if absent and publish the registry entry atomically.
+/// If the first lookup finds no entry, use create-only mode for every retry.
+/// If cargo must create and tag the target first, defer the write and keep
+/// the mode for the call after the build.
+/// The caller must hold the target lease.
 ///
 /// # Errors
 ///
-/// The marker or registry can't be written.
+/// The registry lock cannot be taken, or the marker or registry cannot be written.
 pub fn record(
     home: &Home,
     layout: &TargetLayout,
@@ -342,15 +442,36 @@ pub fn record(
     command: &str,
     kache: bool,
     rustc: Rustc<'_>,
-) -> io::Result<bool> {
+    mode: RecordMode,
+) -> io::Result<Record> {
+    let _writer = crate::lease::registry_write(home, &checked.id)?;
+    let mut mode = if checked.registration_absent && matches!(mode, RecordMode::AllowUpdate) {
+        RecordMode::CreateOnly
+    } else {
+        mode
+    };
+    let targets = home.targets_dir();
+    let registry = targets.join(format!("{}.json", checked.id));
     if !layout.target.is_dir() {
-        // Not there yet: it is recorded after the build. The registry is
-        // checked now all the same, and the entry's name is looked up: a first
-        // build is refused like any other when the directory can't be opened
-        // or searched (only a missing registry is fine). Whatever is found is
-        // dealt with after the build.
-        let _ = stored(home, &checked.id)?;
-        return Ok(false);
+        return match stored(home, &checked.id)? {
+            Stored::Absent if matches!(mode, RecordMode::CreateOnly) => Ok(Record::Deferred(mode)),
+            Stored::Absent => Ok(Record::Kept),
+            Stored::Entry(entry) => {
+                bump_use_stamp(home, &checked.id)?;
+                let deferred = if keeps_registration(&mode, &entry) {
+                    RecordMode::MarkerOnly
+                } else {
+                    entry
+                        .reg_id
+                        .map_or(RecordMode::MarkerOnly, RecordMode::UpdateRegId)
+                };
+                Ok(Record::Deferred(deferred))
+            }
+            Stored::Unreadable(why) => {
+                keep_unreadable(home, &checked.id, why)?;
+                Ok(Record::Deferred(RecordMode::MarkerOnly))
+            }
+        };
     }
 
     let existing_marker = read_marker(&layout.target)?;
@@ -374,7 +495,6 @@ pub fn record(
 
     let target_metadata = fs::metadata(&layout.target)?;
     let (dev, ino) = metadata_ids(&target_metadata);
-    let targets = home.targets_dir();
     if !targets.exists() {
         if !home.root().is_dir() {
             return Err(io::Error::new(
@@ -389,31 +509,26 @@ pub fn record(
         }
     }
 
-    let registry = targets.join(format!("{}.json", checked.id));
-    // An entry that is there but can't be decoded (a record kind that this
-    // ferric doesn't know, a damaged file) is left exactly as it is: never
-    // rewritten, never deleted, and the target is not recorded over it. Only
-    // an entry that is genuinely absent is registered, and a FIRST
-    // registration is published without replacement: a record that appeared
-    // after "absent" was seen is never overwritten unread, the entry is looked
-    // at again instead.
     let mut tries = 0;
     loop {
         tries += 1;
         let previous = match stored(home, &checked.id)? {
-            Stored::Absent => None,
-            Stored::Entry(entry) => Some(*entry),
-            Stored::Unreadable(why) => {
-                // Fixed text only: no path, no id, nothing from the record.
-                crate::events::emit(
-                    home,
-                    "registry.unreadable",
-                    serde_json::json!({ "why": why }),
-                );
-                return Ok(false);
+            Stored::Absent
+                if matches!(&mode, RecordMode::UpdateRegId(_) | RecordMode::MarkerOnly) =>
+            {
+                return Ok(Record::Kept);
             }
+            Stored::Absent => {
+                mode = RecordMode::CreateOnly;
+                None
+            }
+            Stored::Entry(entry) if keeps_registration(&mode, &entry) => {
+                bump_use_stamp(home, &checked.id)?;
+                return Ok(Record::Kept);
+            }
+            Stored::Entry(entry) => Some(*entry),
+            Stored::Unreadable(why) => return keep_unreadable(home, &checked.id, why),
         };
-        let first = previous.is_none();
         let first_seen_ms = previous
             .as_ref()
             .map_or_else(crate::events::now_ms, |old| old.first_seen_ms);
@@ -424,7 +539,11 @@ pub fn record(
         let generation = previous.as_ref().map_or(0, |old| old.generation);
         // A pruner's record survives a build: a conflict stays a conflict, and
         // a leftover aside copy can still be finished from its record.
-        let pending = previous.and_then(|old| old.pending);
+        let (reg_id, pending) = previous.map_or((None, None), |old| (old.reg_id, old.pending));
+        let reg_id = match reg_id {
+            Some(reg_id) => reg_id,
+            None => crate::fsat::random_hex()?,
+        };
         let state = match &pending {
             Some(Pending::Conflict { .. }) => "conflict",
             _ => "active",
@@ -440,6 +559,7 @@ pub fn record(
             linked_worktree: checked.linked_worktree,
             standard: checked.standard,
             first_seen_ms,
+            reg_id: Some(reg_id.clone()),
             last_used_ms: crate::events::now_ms(),
             last_command: command.to_owned(),
             kache,
@@ -451,35 +571,52 @@ pub fn record(
             pending,
         };
         crate::fault::pause("target.record-before-publish");
-        if !first {
+        let written = Record::Written(RecordMode::UpdateRegId(reg_id));
+        if !matches!(mode, RecordMode::CreateOnly) {
             write_atomic_json(&registry, &entry)?;
-            return Ok(true);
+            bump_use_stamp(home, &checked.id)?;
+            return Ok(written);
         }
         match write_atomic_json_new(&registry, &entry) {
-            Ok(()) => return Ok(true),
-            // Something was published first. It is kept byte for byte, and
-            // nothing is merged into it: it is looked at again only to tell
-            // a registration (kept, the build goes on) from a record that
-            // can't be decoded (kept, an event says so, and the build is not
-            // recorded over it). A name that is gone again is tried once more.
+            Ok(()) => {
+                bump_use_stamp(home, &checked.id)?;
+                return Ok(written);
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                crate::fault::pause("target.record-before-conflict-read");
                 match stored(home, &checked.id)? {
-                    Stored::Entry(_) => return Ok(true),
-                    Stored::Unreadable(why) => {
-                        crate::events::emit(
-                            home,
-                            "registry.unreadable",
-                            serde_json::json!({ "why": why }),
-                        );
-                        return Ok(false);
+                    Stored::Entry(_) => {
+                        bump_use_stamp(home, &checked.id)?;
+                        return Ok(Record::Kept);
                     }
-                    Stored::Absent if tries < 4 => {}
+                    Stored::Unreadable(why) => return keep_unreadable(home, &checked.id, why),
+                    Stored::Absent if tries < 4 => {
+                        crate::fault::pause("target.record-before-retry");
+                    }
                     Stored::Absent => return Err(error),
                 }
             }
             Err(error) => return Err(error),
         }
     }
+}
+
+fn keeps_registration(mode: &RecordMode, entry: &Entry) -> bool {
+    match mode {
+        RecordMode::AllowUpdate => false,
+        RecordMode::CreateOnly | RecordMode::MarkerOnly => true,
+        RecordMode::UpdateRegId(reg_id) => entry.reg_id.as_ref() != Some(reg_id),
+    }
+}
+
+fn keep_unreadable(home: &Home, id: &str, why: &str) -> io::Result<Record> {
+    crate::events::emit(
+        home,
+        "registry.unreadable",
+        serde_json::json!({ "why": why }),
+    );
+    bump_use_stamp(home, id)?;
+    Ok(Record::Kept)
 }
 
 /// Forgets the registration of `target` (`ferric targets forget`): the way

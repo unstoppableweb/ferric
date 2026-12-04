@@ -192,7 +192,11 @@ fn a_symlinked_registry_file_is_never_read_or_written_through() {
 
 #[test]
 fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered() {
-    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
+    // Only the build call creates the target: the probes before it must not.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ]; then mkdir -p "$PWD/target/debug"; fi; echo ran >> "$LOG""#,
+    );
     checkout(&sb);
     let targets = sb.home().targets_dir();
     let find = || {
@@ -209,11 +213,12 @@ fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered(
     let mut first = sb.cargo(&["build"], &[]);
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
     let record = find().expect("the first build registered the target");
+    let before = use_stamp(&sb, &record);
     // The entry now carries a record kind that this ferric does not know.
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     value["pending"] = serde_json::json!({ "kind": "a_future_kind", "items": [] });
     let future = serde_json::to_vec(&value).unwrap();
-    fs::write(&record, &future).unwrap();
+    put_record(&record, &future);
     let mut run = sb.cargo(&["build"], &[]);
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     // The build ran, and the entry is byte for byte what it was.
@@ -227,8 +232,9 @@ fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered(
     let events = fs::read_to_string(sb.home().events_path()).unwrap_or_default();
     assert!(events.contains("registry.unreadable"), "{events}");
     assert!(!events.contains("a_future_kind"), "{events}");
+    assert_eq!(use_stamp(&sb, &record), before + 1);
     // A damaged file is kept too.
-    fs::write(&record, b"{ not json").unwrap();
+    put_record(&record, b"{ not json");
     let mut again = sb.cargo(&["build"], &[]);
     assert_eq!(again.wait(), Some(0), "{}", again.stderr());
     assert_eq!(
@@ -236,6 +242,67 @@ fn a_record_of_an_unknown_kind_survives_a_build_and_an_absent_one_is_registered(
         b"{ not json",
         "a damaged record was rewritten"
     );
+    assert_eq!(use_stamp(&sb, &record), before + 2);
+    let target = sb.root.join("ws/target");
+    fs::remove_dir_all(&target).unwrap();
+    let mut rebuild = sb.cargo(&["build"], &[]);
+    assert_eq!(rebuild.wait(), Some(0), "{}", rebuild.stderr());
+    assert!(target.join(ferric::target::MARKER).is_file());
+    assert_kept_registration(&record, b"{ not json");
+    assert_eq!(use_stamp(&sb, &record), before + 4);
+}
+
+#[test]
+fn an_unreadable_use_counter_is_not_replaced_and_does_not_refuse_the_build() {
+    for directory in [false, true] {
+        let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+        let (record, winner) = registration_winner(&sb, false);
+        put_record(&record, winner);
+        let stamp = record.with_extension("use");
+        let registry = ferric::fsat::Dir::open(stamp.parent().unwrap()).unwrap();
+        let name = stamp.file_name().unwrap();
+        let bad_text = b"not a count\n";
+        if directory {
+            registry.unlink(name).unwrap();
+            registry.make_child(name).unwrap();
+        } else {
+            put_record(&stamp, bad_text);
+        }
+        let mut run = sb.cargo(&["build"], &[]);
+        assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+        assert_eq!(
+            sb.log_lines()
+                .iter()
+                .filter(|line| *line == "build")
+                .count(),
+            2,
+            "{:?}",
+            sb.log_lines()
+        );
+        if directory {
+            assert!(registry.stat(name).unwrap().unwrap().is_dir);
+        } else {
+            assert_eq!(
+                registry.read_text(name).unwrap().unwrap().as_bytes(),
+                bad_text
+            );
+        }
+        let events = fs::read_to_string(sb.home().events_path()).unwrap();
+        let uses: Vec<serde_json::Value> = events
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| event["kind"] == "registry.use_unreadable")
+            .collect();
+        assert_eq!(uses.len(), 1, "{events}");
+        let mut event = uses.into_iter().next().unwrap();
+        for key in ["schema", "ts_ms", "pid", "kind"] {
+            event.as_object_mut().unwrap().remove(key);
+        }
+        assert_eq!(
+            event,
+            serde_json::json!({ "why": "the use counter can't be read" })
+        );
+    }
 }
 
 #[test]
@@ -267,6 +334,39 @@ fn a_registry_directory_that_cannot_be_opened_refuses_the_build() {
     );
 }
 
+/// Writes the registry entry `record` through the registry directory's open
+/// descriptor (shared state is never written by path).
+fn put_record(record: &Path, bytes: impl AsRef<[u8]>) {
+    ferric::fsat::Dir::open(record.parent().unwrap())
+        .unwrap()
+        .write_atomic(record.file_name().unwrap(), bytes.as_ref(), false)
+        .unwrap();
+}
+
+fn remove_record(record: &Path) {
+    ferric::fsat::Dir::open(record.parent().unwrap())
+        .unwrap()
+        .unlink(record.file_name().unwrap())
+        .unwrap();
+}
+
+fn assert_kept_registration(record: &Path, winner: impl AsRef<[u8]>) {
+    assert_eq!(
+        fs::read(record).unwrap(),
+        winner.as_ref(),
+        "the build changed the other registration"
+    );
+}
+
+fn use_stamp(sb: &Sandbox, record: &Path) -> u64 {
+    let stamp = record.with_extension("use");
+    ferric::fsat::Dir::open(&sb.home().targets_dir())
+        .unwrap()
+        .read_text(stamp.file_name().unwrap())
+        .unwrap()
+        .map_or(0, |text| text.trim().parse().unwrap())
+}
+
 /// The registry's one entry file, after a first build registered the target.
 fn registered(sb: &Sandbox) -> std::path::PathBuf {
     fs::read_dir(sb.home().targets_dir())
@@ -283,7 +383,7 @@ fn the_unreadable_event_has_exactly_one_fixed_field() {
     checkout(&sb);
     let mut first = sb.cargo(&["build"], &[]);
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
-    fs::write(registered(&sb), b"{ not json").unwrap();
+    put_record(&registered(&sb), b"{ not json");
     let mut run = sb.cargo(&["build"], &[]);
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     let events = fs::read_to_string(sb.home().events_path()).unwrap_or_default();
@@ -313,7 +413,7 @@ fn a_record_that_appears_between_the_lookup_and_the_publish_is_kept() {
     // The entry is gone: the next build finds "absent" and publishes a first
     // registration. Another writer's record appears in between.
     let record = registered(&sb);
-    fs::remove_file(&record).unwrap();
+    remove_record(&record);
     let pauses = sb.root.join("pauses-publish");
     fs::create_dir_all(&pauses).unwrap();
     let spec = format!("target.record-before-publish:{}", pauses.display());
@@ -325,7 +425,7 @@ fn a_record_that_appears_between_the_lookup_and_the_publish_is_kept() {
         "the build never got to the publish"
     );
     let future = br#"{"schema":1,"pending":{"kind":"a_future_kind","items":[]}}"#.to_vec();
-    fs::write(&record, &future).unwrap();
+    put_record(&record, &future);
     fs::write(pauses.join("target.record-before-publish.go"), "").unwrap();
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_eq!(
@@ -336,14 +436,14 @@ fn a_record_that_appears_between_the_lookup_and_the_publish_is_kept() {
 }
 
 #[test]
-fn a_decodable_registration_that_appears_before_the_publish_is_kept_byte_for_byte() {
+fn a_decodable_registration_that_appears_before_the_publish_keeps_its_fields() {
     let sb = Sandbox::new(1, r#"mkdir -p "$PWD/target/debug"; echo ran >> "$LOG""#);
     checkout(&sb);
     let mut first = sb.cargo(&["build"], &[]);
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
     let record = registered(&sb);
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
-    fs::remove_file(&record).unwrap();
+    remove_record(&record);
     let pauses = sb.root.join("pauses-publish-decodable");
     fs::create_dir_all(&pauses).unwrap();
     let spec = format!("target.record-before-publish:{}", pauses.display());
@@ -359,14 +459,518 @@ fn a_decodable_registration_that_appears_before_the_publish_is_kept_byte_for_byt
     value["last_command"] = serde_json::json!("a registration that won the race");
     value["generation"] = serde_json::json!(7);
     let winner = serde_json::to_vec(&value).unwrap();
-    fs::write(&record, &winner).unwrap();
+    put_record(&record, &winner);
     fs::write(pauses.join("target.record-before-publish.go"), "").unwrap();
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
-    assert_eq!(
-        fs::read(&record).unwrap(),
-        winner,
-        "the build changed a registration that was published before its own"
+    assert_kept_registration(&record, winner);
+}
+
+#[test]
+fn registration_publish_conflict_bumps_only_the_use_stamp() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    let (record, winner) = registration_winner(&sb, false);
+    let mut winner: serde_json::Value = serde_json::from_str(&winner).unwrap();
+    winner["last_used_ms"] = serde_json::json!(1);
+    winner["pending"] = serde_json::json!({"kind": "trimming", "items": [], "ids": []});
+    winner["extra"] = serde_json::json!({"note": "keep unknown fields"});
+    check_publish_conflict(&sb, &record, &serde_json::to_vec(&winner).unwrap());
+}
+
+#[test]
+fn registration_unknown_large_integer_stays_exact() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    let (record, winner) = registration_winner(&sb, false);
+    let mut winner: serde_json::Value = serde_json::from_str(&winner).unwrap();
+    winner["last_used_ms"] = serde_json::json!(1);
+    let winner = winner.to_string();
+    let winner = format!(
+        r#"{},"extra":18446744073709551617}}"#,
+        winner.strip_suffix('}').unwrap()
     );
+    check_publish_conflict(&sb, &record, winner.as_bytes());
+}
+
+fn check_publish_conflict(sb: &Sandbox, record: &Path, winner: &[u8]) {
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "target.record-before-publish";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    wait_for_record_pause(&pauses, point);
+    put_record(record, winner);
+    let before = use_stamp(sb, record);
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_kept_registration(record, winner);
+    assert_eq!(use_stamp(sb, record), before + 1);
+}
+
+#[test]
+fn registration_api_keeps_the_winner_after_check_confirms_absence() {
+    use ferric::{layout::TargetLayout, target};
+
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    let (record, winner) = registration_winner(&sb, false);
+    let worktree = sb.root.join("ws");
+    let target = worktree.join("target");
+    let layout = TargetLayout {
+        raw: target.clone(),
+        target,
+        workspace: worktree.clone(),
+        worktree,
+        build_dir: None,
+    };
+    let home = sb.home();
+    let checked = target::check(&home, &layout).unwrap();
+    put_record(&record, &winner);
+    let _lease = ferric::lease::shared(&home, &checked.id, || {}).unwrap();
+    let result = target::record(
+        &home,
+        &layout,
+        &checked,
+        "build",
+        false,
+        target::Rustc::Keep,
+        target::RecordMode::AllowUpdate,
+    )
+    .unwrap();
+    assert_kept_registration(&record, winner);
+    assert!(matches!(result, target::Record::Kept));
+}
+
+fn registration_winner(sb: &Sandbox, kache: bool) -> (std::path::PathBuf, String) {
+    checkout(sb);
+    let mut first = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", if kache { "1" } else { "0" })],
+    );
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let record = registered(sb);
+    let mut entry: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    if kache {
+        assert_eq!(
+            entry["rustc"], "1.99.0",
+            "the Kache build did not record rustc"
+        );
+    }
+    entry["last_command"] = serde_json::json!("the other registration");
+    entry["generation"] = serde_json::json!(7);
+    entry["rustc"] = serde_json::json!("1.98.0");
+    remove_record(&record);
+    (record, entry.to_string())
+}
+
+fn wait_for_record_pause(pauses: &Path, point: &str) {
+    assert!(
+        common::wait_until(std::time::Duration::from_secs(10), || pauses
+            .join(format!("{point}.reached"))
+            .exists()),
+        "the build did not reach {point}"
+    );
+}
+
+#[test]
+fn registration_update_and_kept_use_do_not_restore_stale_fields() {
+    let sb = Sandbox::new(2, r#"echo "$1" >> "$LOG""#);
+    let (record, winner) = registration_winner(&sb, false);
+    let mut winner: serde_json::Value = serde_json::from_str(&winner).unwrap();
+    winner["last_used_ms"] = serde_json::json!(1);
+    let before = use_stamp(&sb, &record);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let admitted = "lease.acquired";
+    let waiting = "target.registry-write-waiting";
+    let spec = format!("{admitted}:{dir},{waiting}:{dir}", dir = pauses.display());
+    let mut loser = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    wait_for_record_pause(&pauses, admitted);
+    put_record(&record, winner.to_string());
+    let writer = ferric::lease::registry_write_for_tests(
+        &sb.home(),
+        record.file_stem().unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(pauses.join(format!("{admitted}.go")), "").unwrap();
+    wait_for_record_pause(&pauses, waiting);
+    drop(writer);
+    let mut updater = sb.cargo(&["check"], &[]);
+    assert_eq!(updater.wait(), Some(0), "{}", updater.stderr());
+    let updated = fs::read(&record).unwrap();
+    let entry: serde_json::Value = serde_json::from_slice(&updated).unwrap();
+    assert_eq!(entry["last_command"], "check");
+    assert_eq!(entry["generation"], winner["generation"]);
+    fs::write(pauses.join(format!("{waiting}.go")), "").unwrap();
+    assert_eq!(loser.wait(), Some(0), "{}", loser.stderr());
+    assert_kept_registration(&record, updated);
+    assert_eq!(use_stamp(&sb, &record), before + 2);
+}
+
+#[test]
+fn registration_two_admissions_give_a_legacy_entry_one_id() {
+    let sb = Sandbox::new(2, r#"echo "$1" >> "$LOG""#);
+    enable_fake_kache(&sb);
+    let (record, legacy) = registration_winner(&sb, false);
+    let mut legacy: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+    assert!(legacy.as_object_mut().unwrap().remove("reg_id").is_some());
+    legacy.as_object_mut().unwrap().remove("rustc");
+    put_record(&record, legacy.to_string());
+    let before = use_stamp(&sb, &record);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let waiting = "target.registry-write-waiting";
+    let post = "target.record-before-post-build";
+    let spec = format!("{waiting}:{dir},{post}:{dir}", dir = pauses.display());
+    let writer = ferric::lease::registry_write_for_tests(
+        &sb.home(),
+        record.file_stem().unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    let mut first = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
+    );
+    wait_for_record_pause(&pauses, waiting);
+    drop(writer);
+    fs::write(
+        sb.root.join("real/rustc"),
+        "#!/bin/sh\necho 'release: 1.98.0'\n",
+    )
+    .unwrap();
+    let mut second = sb.cargo(&["check"], &[("FERRIC_KACHE", "1")]);
+    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
+    let updated: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    let reg_id = updated["reg_id"].as_str().unwrap();
+    assert_eq!(updated["last_command"], "check");
+    assert_eq!(updated["rustc"], "1.98.0");
+    fs::write(pauses.join(format!("{waiting}.go")), "").unwrap();
+    wait_for_record_pause(&pauses, post);
+    let admitted: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    fs::write(pauses.join(format!("{post}.go")), "").unwrap();
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    assert_eq!(admitted["last_command"], "build");
+    assert_eq!(admitted["reg_id"].as_str().unwrap(), reg_id);
+    assert_eq!(admitted["rustc"], "1.98.0");
+    let final_entry: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(final_entry["reg_id"].as_str().unwrap(), reg_id);
+    assert_eq!(final_entry["rustc"], "1.99.0");
+    assert_eq!(use_stamp(&sb, &record), before + 4);
+}
+
+#[test]
+fn registration_write_lock_timeout_refuses_the_build() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    let (record, winner) = registration_winner(&sb, false);
+    put_record(&record, &winner);
+    let before = use_stamp(&sb, &record);
+    let logged = sb.log_lines().len();
+    let _writer = ferric::lease::registry_write_for_tests(
+        &sb.home(),
+        record.file_stem().unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    let mut run = sb.cargo(&["check"], &[("FERRIC_TEST_REGISTRY_WAIT_MS", "60")]);
+    assert_eq!(run.wait(), Some(87), "{}", run.stderr());
+    assert!(
+        run.stderr()
+            .contains("timed out waiting for the registry write lock")
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    // The refused command never reached cargo itself (only probes may run).
+    assert!(
+        !sb.log_lines()[logged..].iter().any(|line| line == "check"),
+        "cargo ran the refused command: {:?}",
+        sb.log_lines()
+    );
+    assert_kept_registration(&record, winner);
+    assert_eq!(use_stamp(&sb, &record), before);
+}
+
+#[test]
+fn registration_retry_keeps_the_other_record() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    let (record, winner) = registration_winner(&sb, false);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let points = [
+        "target.record-before-publish",
+        "target.record-before-conflict-read",
+        "target.record-before-retry",
+    ];
+    let spec = points.map(|point| format!("{point}:{}", pauses.display()));
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec.join(","))]);
+    wait_for_record_pause(&pauses, points[0]);
+    put_record(&record, &winner);
+    fs::write(pauses.join(format!("{}.go", points[0])), "").unwrap();
+    wait_for_record_pause(&pauses, points[1]);
+    remove_record(&record);
+    fs::write(pauses.join(format!("{}.go", points[1])), "").unwrap();
+    wait_for_record_pause(&pauses, points[2]);
+    put_record(&record, &winner);
+    fs::write(pauses.join(format!("{}.go", points[2])), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_kept_registration(&record, winner);
+}
+
+fn enable_fake_kache(sb: &Sandbox) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let kache = sb.root.join("real/kache");
+    fs::write(&kache, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
+    sb.kache_on(&kache);
+    let rustc = sb.root.join("real/rustc");
+    fs::write(&rustc, "#!/bin/sh\necho 'release: 1.99.0'\n").unwrap();
+    fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn registration_compiler_update_keeps_the_other_record() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    enable_fake_kache(&sb);
+    let (record, winner) = registration_winner(&sb, true);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "target.record-before-publish";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
+    );
+    wait_for_record_pause(&pauses, point);
+    put_record(&record, &winner);
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_kept_registration(&record, winner);
+}
+
+#[test]
+fn registration_admission_keeps_the_other_builds_first_record() {
+    let sb = Sandbox::new(2, r#"echo "$1" >> "$LOG""#);
+    checkout(&sb);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "lease.acquired";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    wait_for_record_pause(&pauses, point);
+    let mut other = sb.cargo(&["check"], &[]);
+    assert_eq!(other.wait(), Some(0), "{}", other.stderr());
+    let record = registered(&sb);
+    let winner = fs::read(&record).unwrap();
+    let other_entry: serde_json::Value = serde_json::from_slice(&winner).unwrap();
+    assert_eq!(other_entry["last_command"], "check");
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_kept_registration(&record, winner);
+}
+
+#[test]
+fn registration_admission_restart_keeps_the_other_builds_first_record() {
+    let sb = Sandbox::new(2, r#"echo "$1" >> "$LOG""#);
+    checkout(&sb);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "lease.acquired";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    wait_for_record_pause(&pauses, point);
+    let target = sb.root.join("ws/target");
+    fs::rename(&target, sb.root.join("first-target")).unwrap();
+    fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
+    let mut other = sb.cargo(&["check"], &[]);
+    assert_eq!(other.wait(), Some(0), "{}", other.stderr());
+    let record = registered(&sb);
+    let winner = fs::read(&record).unwrap();
+    let other_entry: serde_json::Value = serde_json::from_slice(&winner).unwrap();
+    assert_eq!(other_entry["last_command"], "check");
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let events = fs::read_to_string(sb.home().events_path()).unwrap();
+    assert!(
+        events.contains("\"lease.restart\""),
+        "admission did not restart"
+    );
+    assert_kept_registration(&record, winner);
+}
+
+#[test]
+fn registration_mismatched_update_keeps_the_replacement_byte_for_byte() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    checkout(&sb);
+    enable_fake_kache(&sb);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "target.record-before-post-build";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
+    );
+    wait_for_record_pause(&pauses, point);
+    let record = registered(&sb);
+    let first: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert!(ferric::target::forget(&sb.home(), &sb.root.join("ws/target")).unwrap());
+    let mut other = sb.cargo(&["check"], &[]);
+    assert_eq!(other.wait(), Some(0), "{}", other.stderr());
+    let mut second: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_ne!(
+        first["reg_id"].as_str().unwrap(),
+        second["reg_id"].as_str().unwrap()
+    );
+    second["last_used_ms"] = serde_json::json!(1);
+    let winner = serde_json::to_vec(&second).unwrap();
+    put_record(&record, &winner);
+    let before = use_stamp(&sb, &record);
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_kept_registration(&record, winner);
+    assert_eq!(use_stamp(&sb, &record), before + 1);
+}
+
+fn check_compiler_update_after_existing_registration(deferred: bool, legacy: bool) {
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ]; then mkdir -p "$PWD/target/debug"; fi"#,
+    );
+    checkout(&sb);
+    enable_fake_kache(&sb);
+    let mut first = sb.cargo(&["check"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let record = registered(&sb);
+    let original: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    let target = sb.root.join("ws/target");
+    if legacy {
+        let mut entry = original.clone();
+        entry.as_object_mut().unwrap().remove("reg_id");
+        put_record(&record, serde_json::to_vec(&entry).unwrap());
+    }
+    if deferred {
+        fs::remove_dir_all(&target).unwrap();
+    }
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "target.record-before-post-build";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
+    );
+    wait_for_record_pause(&pauses, point);
+    let before_forget: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(
+        before_forget["last_command"],
+        if deferred { "check" } else { "build" }
+    );
+    assert!(ferric::target::forget(&sb.home(), &target).unwrap());
+    let mut other = sb.cargo(&["check"], &[]);
+    assert_eq!(other.wait(), Some(0), "{}", other.stderr());
+    let winner = fs::read(&record).unwrap();
+    let other_entry: serde_json::Value = serde_json::from_slice(&winner).unwrap();
+    assert_eq!(other_entry["last_command"], "check");
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_kept_registration(&record, winner);
+    let admitted_id = before_forget["reg_id"].as_str().unwrap();
+    assert_ne!(admitted_id, other_entry["reg_id"].as_str().unwrap());
+    if !legacy {
+        assert_eq!(admitted_id, original["reg_id"].as_str().unwrap());
+    }
+}
+
+#[test]
+fn registration_compiler_update_after_admission_update_keeps_a_replacement() {
+    check_compiler_update_after_existing_registration(false, false);
+    check_compiler_update_after_existing_registration(false, true);
+}
+
+#[test]
+fn registration_deferred_update_keeps_a_replacement() {
+    check_compiler_update_after_existing_registration(true, false);
+}
+
+#[test]
+fn registration_compiler_update_keeps_a_new_registration_with_the_same_timestamp() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    checkout(&sb);
+    enable_fake_kache(&sb);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "target.record-before-post-build";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
+    );
+    wait_for_record_pause(&pauses, point);
+    let record = registered(&sb);
+    let first: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert!(ferric::target::forget(&sb.home(), &sb.root.join("ws/target")).unwrap());
+    let mut other = sb.cargo(&["check"], &[]);
+    assert_eq!(other.wait(), Some(0), "{}", other.stderr());
+    let mut second: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    second["first_seen_ms"] = first["first_seen_ms"].clone();
+    assert_ne!(
+        first["reg_id"].as_str().unwrap(),
+        second["reg_id"].as_str().unwrap()
+    );
+    let winner = serde_json::to_vec(&second).unwrap();
+    put_record(&record, &winner);
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_kept_registration(&record, winner);
+}
+
+#[test]
+fn registration_deferred_until_cargo_creates_the_target_keeps_the_other_record() {
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ] && [ -n "$GATE" ]; then
+    test ! -e "$PWD/target" || exit 1
+    mkdir -p "$PWD/target/debug" || exit 1
+    : > "${GATE}.reached"
+    tries=0
+    until [ -e "${GATE}.go" ]; do
+        [ "$tries" -lt 300 ] || exit 1
+        tries=$((tries + 1))
+        sleep 0.05
+    done
+fi"#,
+    );
+    let (record, winner) = registration_winner(&sb, false);
+    fs::remove_dir_all(sb.root.join("ws/target")).unwrap();
+    let gate = sb.root.join("build");
+    let mut run = sb.cargo(&["build"], &[("GATE", gate.to_str().unwrap())]);
+    wait_for_record_pause(&sb.root, "build");
+    put_record(&record, &winner);
+    fs::write(sb.root.join("build.go"), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_kept_registration(&record, winner);
+}
+
+#[test]
+fn registration_deferred_legacy_entry_still_gets_the_marker() {
+    // Only the build call creates the target: the probes before it must not.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ]; then mkdir -p "$PWD/target/debug"; fi"#,
+    );
+    let (record, legacy) = registration_winner(&sb, false);
+    let mut legacy: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+    assert!(legacy.as_object_mut().unwrap().remove("reg_id").is_some());
+    let legacy = serde_json::to_vec(&legacy).unwrap();
+    put_record(&record, &legacy);
+    let target = sb.root.join("ws/target");
+    fs::remove_dir_all(&target).unwrap();
+    let before = use_stamp(&sb, &record);
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert!(target.join(ferric::target::MARKER).is_file());
+    assert_kept_registration(&record, legacy);
+    assert_eq!(use_stamp(&sb, &record), before + 2);
 }
 
 #[test]
