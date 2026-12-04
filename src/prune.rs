@@ -2718,6 +2718,32 @@ fn intersect(
     change.map_or(Ok(kept), Err)
 }
 
+/// Why a planner leaves `entry`: its state and, for a held sweeping record,
+/// the fixed cause codes and how a person clears the record.
+fn pending_plan_reason(entry: &Entry) -> String {
+    let mut reason = format!("state {}", entry.state);
+    if let Some(Pending::Sweeping {
+        held: Some(_),
+        causes,
+        ..
+    }) = &entry.pending
+    {
+        let codes = causes
+            .iter()
+            .filter_map(|code| Cause::from_code(code).map(Cause::code))
+            .collect::<Vec<_>>()
+            .join(", ");
+        reason.push_str("; held");
+        if !codes.is_empty() {
+            reason.push_str(": ");
+            reason.push_str(&codes);
+        }
+        reason.push_str("; recovery leaves it; to clear it, ");
+        reason.push_str(&clear_hint(&entry.target));
+    }
+    reason
+}
+
 /// The incremental sweep's plan for `entry` (see [`Options::incremental`]):
 /// a trim of its allowlisted crate dirs, or nothing. A busy or failed
 /// worktree, an unmanaged target, or a target in another state is left.
@@ -2731,7 +2757,7 @@ fn plan_incremental(
         reason: reason.to_owned(),
     };
     if entry.pending.is_some() || entry.state != "active" {
-        let reason = format!("state {}", entry.state);
+        let reason = pending_plan_reason(entry);
         return (nothing(&reason), Vec::new(), None, Vec::new());
     }
     match managed {
@@ -2925,7 +2951,7 @@ fn plan_one(
         reason: reason.to_owned(),
     };
     let (action, items) = if entry.pending.is_some() || entry.state != "active" {
-        (nothing(&format!("state {}", entry.state)), Vec::new())
+        (nothing(&pending_plan_reason(entry)), Vec::new())
     } else {
         match &managed {
             Err(why) => (nothing(&format!("unmanaged ({why})")), Vec::new()),
@@ -4154,15 +4180,19 @@ fn clear_pending(home: &Home, id: &str, matches: impl Fn(&Pending) -> bool) {
 /// [`clear_pending`] through the record write that reads the registry back
 /// (W4). A clear that failed returns what a person needs to know: the
 /// registry's state, what remains, and how to clear it by hand.
-fn clear_record(home: &Home, id: &str, matches: impl Fn(&Pending) -> bool) -> Option<String> {
+fn clear_record(
+    home: &Home,
+    id: &str,
+    matches: impl Fn(&Pending) -> bool,
+) -> Result<Option<String>, &'static str> {
     // A brief, bounded retry: a hold of a few milliseconds (a child that a
     // fork gave a copy of the lease, until it execs) shouldn't leave the
     // record behind. A build that holds the lease longer wins: the record
-    // stays, and the next pass clears it.
-    let Ok(Some(_lease)) = crate::lease::try_exclusive_briefly(home, id) else {
-        return None;
-    };
-    let before = target::entry(home, id)?;
+    // stays.
+    let _lease = crate::lease::try_exclusive_briefly(home, id)
+        .map_err(|_| "the lease could not be taken")?
+        .ok_or("the lease is busy")?;
+    let before = target::entry(home, id).ok_or("the registration could not be read")?;
     let mut entry = before.clone();
     if entry.pending.as_ref().is_some_and(&matches) {
         match (entry.state.as_str(), entry.pending.take()) {
@@ -4187,12 +4217,10 @@ fn clear_record(home: &Home, id: &str, matches: impl Fn(&Pending) -> bool) -> Op
             Some(Pending::Trimming { .. }) => {
                 "a later pass finishes it (its asides are gone)".to_owned()
             }
-            Some(Pending::Sweeping { .. }) => format!(
-                "the sweeping record may remain, and recovery leaves it; to clear it, {hint}"
-            ),
+            Some(Pending::Sweeping { .. }) => sweeping_clear_note(&before.target),
             _ => format!("to clear it, {hint}"),
         };
-        return match write_tries(&registry, "W4", &before, &entry) {
+        return Ok(match write_tries(&registry, "W4", &before, &entry) {
             Landed::Durable => None,
             Landed::NotDurable(error) => Some(format!(
                 "the record was cleared, but its directory sync failed ({error}): after a crash \
@@ -4217,9 +4245,9 @@ fn clear_record(home: &Home, id: &str, matches: impl Fn(&Pending) -> bool) -> Op
                     describe_observed(&observed, &before)
                 ))
             }
-        };
+        });
     }
-    None
+    Ok(None)
 }
 
 /// Deletes the aside `name` in `dir` (the entry `ids`), each file counted
@@ -4430,6 +4458,13 @@ fn clear_hint(target: &Path) -> String {
         "run `ferric targets forget {}` (it drops the registration; the next build registers \
          the target again; first make sure that no renamed copy is left aside for it)",
         target.display()
+    )
+}
+
+fn sweeping_clear_note(target: &Path) -> String {
+    format!(
+        "the sweeping record may remain, and recovery leaves it; to clear it, {}",
+        clear_hint(target)
     )
 }
 
@@ -5177,13 +5212,31 @@ fn trim(
     }
     // Items that were never renamed leave nothing behind: the record can
     // go once every renamed one is deleted, and the deletes are durable.
-    let synced = renamed.iter().all(|m| m.dir.sync().is_ok());
+    let synced = renamed
+        .iter()
+        .all(|m| !crate::fault::active("trim-delete-sync-error") && m.dir.sync().is_ok());
     // The clear goes through the record write that reads the registry back
     // (W4): a failure is part of the outcome, with what remains and how a
     // person clears it.
-    let clear_note = if done.len() == renamed.len() && !keep_record && synced {
-        crate::fault::trace("prune.trim-record-cleared");
-        clear_record(home, &plan.id, |p| *p == cleared)
+    let clear_note = if done.len() == renamed.len() && !keep_record {
+        let clear = if synced {
+            crate::fault::trace("prune.trim-record-cleared");
+            clear_record(home, &plan.id, |p| *p == cleared)
+        } else {
+            Err("a parent directory could not be synced after deletion")
+        };
+        clear.unwrap_or_else(|why| {
+            let next = if matches!(cleared, Pending::Sweeping { .. }) {
+                sweeping_clear_note(&plan.target)
+            } else {
+                format!(
+                    "the trimming record may remain, and recovery checks it again; to clear it by \
+                     hand, {}",
+                    clear_hint(&plan.target)
+                )
+            };
+            Some(format!("{why}; {next}"))
+        })
     } else {
         None
     };

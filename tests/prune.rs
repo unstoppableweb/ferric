@@ -9208,6 +9208,105 @@ fn the_clear_after_a_finished_sweep_says_that_a_hold_may_remain_and_how_to_clear
     ));
 }
 
+fn pause_sweep_before_delete(lab: &Lab) -> (Supervised, PathBuf) {
+    write_sweep_config(lab, 0);
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("fsat.before-open:{}", pauses.display());
+    let pruner = prune_cli(
+        lab,
+        "live",
+        &["--incremental", "--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(reached(&pauses, "fsat.before-open"));
+    (pruner, pauses)
+}
+
+fn assert_sweep_clear_note(lab: &Lab, target: &Path, why: &str, report: &str) {
+    let report: serde_json::Value = serde_json::from_str(report).unwrap();
+    let outcome = &report["results"][0]["outcome"];
+    assert_eq!(outcome["result"], "partial", "{report}");
+    let error = outcome["error"].as_str().unwrap();
+    assert!(error.contains(why), "{error}");
+    assert!(
+        error.contains("the sweeping record may remain, and recovery leaves it"),
+        "{error}"
+    );
+    assert!(
+        error.contains(&format!("`ferric targets forget {}`", target.display())),
+        "{error}"
+    );
+    let events = event_lines(lab, "prune.incremental");
+    let event: serde_json::Value = serde_json::from_str(events.last().unwrap()).unwrap();
+    assert_eq!(&event["outcome"], outcome);
+    assert!(trim_asides(&target.join("debug/incremental")).is_empty());
+}
+
+#[test]
+fn a_sweep_reports_the_clear_step_when_the_lease_is_busy() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let candidates = pass_target(&target, &["debug"], 1);
+    let (mut pruner, pauses) = pause_sweep_before_delete(&lab);
+    let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target))
+        .unwrap()
+        .unwrap();
+    go(&pauses, "fsat.before-open");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    drop(lease);
+    assert_sweep_clear_note(&lab, &target, "the lease is busy", &prune_out(&lab));
+    assert!(!candidates[0].exists());
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Sweeping { .. })
+    ));
+}
+
+#[test]
+fn a_sweep_reports_the_clear_step_when_the_registration_is_unreadable() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let candidates = pass_target(&target, &["debug"], 1);
+    let (mut pruner, pauses) = pause_sweep_before_delete(&lab);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    write_entry(&home, &id, b"invalid registration");
+    go(&pauses, "fsat.before-open");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_sweep_clear_note(
+        &lab,
+        &target,
+        "the registration could not be read",
+        &prune_out(&lab),
+    );
+    assert!(!candidates[0].exists());
+    assert!(ferric::target::entry(&home, &id).is_none());
+}
+
+#[test]
+fn a_sweep_reports_the_clear_step_when_a_parent_sync_fails() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let candidates = pass_target(&target, &["debug"], 1);
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_faults(&lab, "trim-delete-sync-error");
+    assert_sweep_clear_note(
+        &lab,
+        &target,
+        "a parent directory could not be synced after deletion",
+        &report,
+    );
+    assert!(!candidates[0].exists());
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Sweeping { .. })
+    ));
+}
+
 /// The original name of a trim's aside (`.<name>.ferric-trim-<suffix>`).
 fn original_of(aside: &Path) -> PathBuf {
     let name = aside.file_name().unwrap().to_string_lossy().into_owned();
@@ -9302,6 +9401,46 @@ fn a_skipped_target_names_the_held_reason_and_the_clear_steps() {
     let report = prune_out(&lab);
     assert!(report.contains("its old name is taken"), "{report}");
     assert!(report.contains("ferric targets forget"), "{report}");
+}
+
+#[test]
+fn dry_run_plans_show_only_fixed_held_causes_and_the_clear_steps() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let id = lab.id(&lab.target(0));
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(ferric::target::Pending::Sweeping {
+        items: Vec::new(),
+        ids: Vec::new(),
+        held: Some("private path and system error".to_owned()),
+        causes: vec!["name_taken".to_owned(), "unknown cause".to_owned()],
+    });
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+
+    let prefix = format!(
+        "state trimming; held: name_taken; recovery leaves it; to clear it, run `ferric targets \
+         forget {}`",
+        entry.target.display()
+    );
+    let check = |reason: &serde_json::Value| {
+        let text = reason.as_str().unwrap();
+        assert!(text.starts_with(&prefix), "{text}");
+        assert!(
+            !text.contains("private path") && !text.contains("unknown cause"),
+            "{text}"
+        );
+    };
+    for args in [&[][..], &["--incremental"][..]] {
+        let mut pruner = prune_cli(&lab, "live", args, &[]);
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+        check(&report["plans"][0]["action"]["reason"]);
+    }
+    let events = event_lines(&lab, "prune.incremental_plan");
+    let event: serde_json::Value = serde_json::from_str(events.last().unwrap()).unwrap();
+    check(&event["action"]["reason"]);
 }
 
 #[test]
