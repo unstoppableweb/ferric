@@ -1909,7 +1909,8 @@ fn a_target_replaced_during_the_deep_check_is_left_alone() {
     );
     assert!(reached(&pauses, "prune.managed-walk"));
     fs::rename(&t, lab.sb.root.join("replaced-target")).unwrap();
-    fs::create_dir(&t).unwrap();
+    // The replacement holds a checkout. The plan still reports the change.
+    fs::create_dir_all(t.join("debug/.git")).unwrap();
     go(&pauses, "prune.managed-walk");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let out = prune_out(&lab);

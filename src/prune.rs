@@ -544,10 +544,10 @@ fn managed(
     let owned_target = || {
         crate::fsat::Dir::open(&w)
             .and_then(|dir| dir.child_owned(std::ffi::OsStr::new("target")))
-            .and_then(|target| target.self_stat())
-            .map(|stat| stat.ids)
+            .and_then(|target| target.self_stat().map(|stat| (target, stat.ids)))
     };
-    let owned_ids = owned_target().map_err(|_| "target-not-an-owned-directory".to_owned())?;
+    let (owned_dir, owned_ids) =
+        owned_target().map_err(|_| "target-not-an-owned-directory".to_owned())?;
     // 3a. No source at its top.
     if exists_no_follow(&t.join("Cargo.toml")) || exists_no_follow(&t.join(".git")) {
         return Err("source".to_owned());
@@ -577,16 +577,16 @@ fn managed(
         && entry.state == "active"
         && !matches!(evidence, Evidence::Hints(State::Busy | State::Failed))
     {
-        walk_for_git(t)?;
+        crate::fault::pause("prune.managed-walk");
+        walk_dir_for_git(&owned_dir, t)?;
         // The mount list also finds bind mounts on the same device. It is
         // read last, so a mount that appeared during the walk is seen.
         if let Some(why) = mount_reason(t) {
             return Err(why);
         }
-        crate::fault::pause("prune.managed-walk");
-        // The walk went through the path: the target is still the directory
-        // that was checked and found owned.
-        if owned_target().ok() != Some(owned_ids) {
+        // The walk went through the checked directory: the target is still
+        // that directory.
+        if owned_target().ok().map(|(_, ids)| ids) != Some(owned_ids) {
             return Err("target-changed-during-the-check".to_owned());
         }
     }
@@ -597,42 +597,85 @@ fn managed(
 /// completed (an unreadable directory, too many entries): fail closed.
 /// Never follows a symlink.
 fn walk_for_git(t: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let dev = fs::symlink_metadata(t)
-        .map_err(|e| format!("walk {}: {e}", t.display()))?
-        .dev();
-    let mut stack = vec![t.to_path_buf()];
-    let mut seen = 0usize;
-    while let Some(dir) = stack.pop() {
-        // `.git` looked up through the file system, in every directory: on
-        // a case-insensitive volume this also finds `.GIT`. Only a clear
-        // "not found" passes. Any other error fails closed.
+    let root = crate::fsat::Dir::open(t).map_err(|e| format!("walk {}: {e}", t.display()))?;
+    walk_dir_for_git(&root, t)
+}
+
+/// [`walk_for_git`] through the open directory `root` (`shown` is its path
+/// for messages): every directory below it is opened through its parent's
+/// descriptor, never by path. Only the directories on the current path stay
+/// open.
+fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String> {
+    struct Frame {
+        dir: Option<crate::fsat::Dir>,
+        names: std::vec::IntoIter<std::ffi::OsString>,
+        path: PathBuf,
+    }
+    // `.git` looked up through the file system, in every directory: on a
+    // case-insensitive volume this also finds `.GIT`. Only a clear "not
+    // found" passes. Any other error fails closed. Then the entries.
+    fn enter(dir: &crate::fsat::Dir, path: &Path) -> Result<Vec<std::ffi::OsString>, String> {
         let lookup = if crate::fault::active("git-lookup-error") {
             Err(io::Error::other("injected lookup error"))
         } else {
-            fs::symlink_metadata(dir.join(".git"))
+            dir.stat(std::ffi::OsStr::new(".git"))
         };
         match lookup {
-            Ok(_) => return Err("source".to_owned()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("walk {}: {e}", dir.display())),
+            Ok(Some(_)) => return Err("source".to_owned()),
+            Ok(None) => {}
+            Err(e) => return Err(format!("walk {}: {e}", path.display())),
         }
-        let entries = fs::read_dir(&dir).map_err(|e| format!("walk {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("walk {}: {e}", dir.display()))?;
-            seen += 1;
-            if seen > WALK_LIMIT || crate::fault::active("walk-too-large") {
-                return Err("walk-too-large".to_owned());
+        let mut names = Vec::new();
+        dir.visit_limited(u64::MAX, &mut |name, _| {
+            names.push(name.to_owned());
+            Ok(())
+        })
+        .map_err(|e| format!("walk {}: {e}", path.display()))?;
+        Ok(names)
+    }
+    let dev = root
+        .self_stat()
+        .map_err(|e| format!("walk {}: {e}", shown.display()))?
+        .ids
+        .0;
+    let mut seen = 0usize;
+    let mut stack = vec![Frame {
+        dir: None,
+        names: enter(root, shown)?.into_iter(),
+        path: shown.to_path_buf(),
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(name) = frame.names.next() else {
+            stack.pop();
+            continue;
+        };
+        seen += 1;
+        if seen > WALK_LIMIT || crate::fault::active("walk-too-large") {
+            return Err("walk-too-large".to_owned());
+        }
+        let dir = frame.dir.as_ref().unwrap_or(root);
+        let child_path = frame.path.join(&name);
+        let st = dir
+            .stat(&name)
+            .map_err(|e| format!("walk {}: {e}", child_path.display()))?
+            .ok_or_else(|| format!("walk {}: it vanished", child_path.display()))?;
+        // Another file system (a disk image, a share) inside T.
+        if st.ids.0 != dev {
+            return Err("mount-point".to_owned());
+        }
+        if st.is_dir && !st.is_link {
+            let child = dir
+                .child(&name)
+                .map_err(|e| format!("walk {}: {e}", child_path.display()))?;
+            if child.self_stat().map(|s| s.ids).ok() != Some(st.ids) {
+                return Err(format!("walk {}: it changed", child_path.display()));
             }
-            let meta = fs::symlink_metadata(entry.path())
-                .map_err(|e| format!("walk {}: {e}", entry.path().display()))?;
-            // Another file system (a disk image, a share) inside T.
-            if meta.dev() != dev {
-                return Err("mount-point".to_owned());
-            }
-            if meta.is_dir() {
-                stack.push(entry.path());
-            }
+            let names = enter(&child, &child_path)?.into_iter();
+            stack.push(Frame {
+                dir: Some(child),
+                names,
+                path: child_path,
+            });
         }
     }
     Ok(())

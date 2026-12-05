@@ -131,15 +131,6 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
         Ok(None) => return,
         Err(_) => return failed(home, "reserve"),
     };
-    // A reservation that ran out while this shim was held up starts nothing.
-    match Dir::open(home.root())
-        .map_err(anyhow::Error::from)
-        .and_then(|root| Ok(recent(&root)?))
-    {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(_) => return failed(home, "reserve"),
-    }
     let mut command = Command::new(exe);
     command
         .arg0("ferric")
@@ -164,9 +155,22 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
             Ok(())
         });
     }
+    // A reservation that ran out while this shim was held up starts nothing.
+    // The last check before the spawn.
+    let root = match Dir::open(home.root()) {
+        Ok(root) if recent(&root).unwrap_or(false) => root,
+        Ok(_) => return,
+        Err(_) => return failed(home, "reserve"),
+    };
     match command.spawn() {
         // Not waited on: it outlives this process and is reparented.
-        Ok(_) => crate::events::emit(home, "prune.sweep_started", serde_json::json!({})),
+        Ok(_) => {
+            // The hour counts from the spawn.
+            if let Ok(stamp_file) = root.open_file(OsStr::new(STAMP), libc::O_WRONLY) {
+                let _ = stamp_file.set_modified(std::time::SystemTime::now());
+            }
+            crate::events::emit(home, "prune.sweep_started", serde_json::json!({}));
+        }
         Err(_) => failed(home, "spawn"),
     }
 }
@@ -245,19 +249,45 @@ fn read_small(root: &Dir, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Whether this worker is the first to run for the stamp it was started for
-/// (`reserved`, from [`STAMP_ENV`]). A worker for an older stamp, or a second
-/// worker for the same stamp, does not sweep. A debug build also runs a
-/// worker that was started by hand, without a stamp. The caller holds the
-/// sweep lock.
+enum Verdict {
+    /// Not this worker's start: it does not sweep.
+    No,
+    /// A worker started by hand, without a stamp (debug builds).
+    Free,
+    /// The current, unclaimed stamp.
+    Stamp(Vec<u8>),
+}
+
+fn verdict(root: &Dir, reserved: Option<&OsStr>) -> anyhow::Result<Verdict> {
+    // A start whose hour has run out is over.
+    if reserved.is_some() && !recent(root)? {
+        return Ok(Verdict::No);
+    }
+    let stamp = read_small(root, STAMP)?;
+    match (reserved, &stamp) {
+        (Some(reserved), Some(stamp)) if reserved.as_encoded_bytes() == stamp.as_slice() => {}
+        (Some(_), _) => return Ok(Verdict::No),
+        (None, _) if !cfg!(debug_assertions) => return Ok(Verdict::No),
+        (None, _) => {}
+    }
+    let Some(stamp) = stamp else {
+        return Ok(Verdict::Free);
+    };
+    if read_small(root, CLAIMED)?.is_some_and(|claimed| claimed == stamp) {
+        return Ok(Verdict::No);
+    }
+    Ok(Verdict::Stamp(stamp))
+}
+
+/// Whether this worker's start is still the current one and is not claimed.
+/// The worker asks before it takes the sweep lock, so a worker for an old
+/// start never holds that lock. It waits at most 2 s for the stamp lock.
 ///
 /// # Errors
 ///
-/// The stamp or the claim can't be read, or the claim can't be written.
-pub fn claim(home: &Home, reserved: Option<&OsStr>) -> anyhow::Result<bool> {
+/// The stamp or the claim can't be read.
+pub fn current(home: &Home, reserved: Option<&OsStr>) -> anyhow::Result<bool> {
     let root = Dir::open(home.root())?;
-    // No shim reserves a start while the stamp is read and the claim is
-    // written. A shim holds the lock only until it has started the worker.
     let mut held = None;
     for _ in 0..40 {
         held = lock_file(&root, STAMP_LOCK)?;
@@ -269,24 +299,29 @@ pub fn claim(home: &Home, reserved: Option<&OsStr>) -> anyhow::Result<bool> {
     let Some(_stamp_lock) = held else {
         return Ok(false);
     };
-    // A start whose hour has run out is over.
-    if reserved.is_some() && !recent(&root)? {
+    Ok(!matches!(verdict(&root, reserved)?, Verdict::No))
+}
+
+/// Whether this worker is the first to run for the stamp it was started for
+/// (`reserved`, from [`STAMP_ENV`]), and records its claim. A worker for an
+/// older stamp, or a second worker for the same stamp, does not sweep. The
+/// caller holds the sweep lock, so this does not wait for the stamp lock.
+///
+/// # Errors
+///
+/// The stamp or the claim can't be read, or the claim can't be written.
+pub fn claim(home: &Home, reserved: Option<&OsStr>) -> anyhow::Result<bool> {
+    let root = Dir::open(home.root())?;
+    let Some(_stamp_lock) = lock_file(&root, STAMP_LOCK)? else {
         return Ok(false);
-    }
-    let stamp = read_small(&root, STAMP)?;
-    match (reserved, &stamp) {
-        (Some(reserved), Some(stamp)) if reserved.as_encoded_bytes() == stamp.as_slice() => {}
-        (Some(_), _) => return Ok(false),
-        (None, _) if !cfg!(debug_assertions) => return Ok(false),
-        (None, _) => {}
-    }
-    let Some(stamp) = stamp else {
-        return Ok(true);
     };
-    if read_small(&root, CLAIMED)?.is_some_and(|claimed| claimed == stamp) {
-        return Ok(false);
+    match verdict(&root, reserved)? {
+        Verdict::No => Ok(false),
+        Verdict::Free => Ok(true),
+        Verdict::Stamp(stamp) => {
+            root.write_atomic(OsStr::new(CLAIMED), &stamp, false)
+                .with_context(|| format!("write {CLAIMED}"))?;
+            Ok(true)
+        }
     }
-    root.write_atomic(OsStr::new(CLAIMED), &stamp, false)
-        .with_context(|| format!("write {CLAIMED}"))?;
-    Ok(true)
 }

@@ -254,6 +254,35 @@ fn a_worker_does_not_claim_while_a_shim_holds_the_reservation() {
 }
 
 #[test]
+fn a_worker_for_an_old_start_never_holds_the_sweep_lock() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "8").unwrap();
+    let reservation = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.root().join("prune-sweep.stamp.lock"))
+        .unwrap();
+    reservation.try_lock().unwrap();
+    // The worker is for another start, and it waits for the stamp lock.
+    let mut worker = sb
+        .command(FERRIC)
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(ferric::sweep::STAMP_ENV, "7")
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    // The sweep lock is free meanwhile: a worker for the current start can
+    // take it.
+    assert!(ferric::sweep::lock(&home).unwrap().is_some());
+    drop(reservation);
+    assert!(worker.wait().unwrap().success());
+}
+
+#[test]
 fn a_build_with_unverified_nesting_never_starts_a_sweep() {
     // The outer build holds a slot. Its nested cargo can't verify the outer
     // holder (injected), so it may take the free slot, but it never starts a

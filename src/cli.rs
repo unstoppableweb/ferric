@@ -678,11 +678,15 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 return Ok(ExitCode::SUCCESS);
             }
             let _ = crate::launch::make_children_waitable();
+            // A worker for an old start never takes the sweep lock.
+            let reserved = std::env::var_os(crate::sweep::STAMP_ENV);
+            if !crate::sweep::current(home, reserved.as_deref())? {
+                return Ok(ExitCode::SUCCESS);
+            }
             // The shim has recorded the attempt. Only one worker can run.
             let Some(_lock) = crate::sweep::lock(home)? else {
                 return Ok(ExitCode::SUCCESS);
             };
-            let reserved = std::env::var_os(crate::sweep::STAMP_ENV);
             if !crate::sweep::claim(home, reserved.as_deref())? {
                 return Ok(ExitCode::SUCCESS);
             }
