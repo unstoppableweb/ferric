@@ -2191,6 +2191,8 @@ fn a_failed_replacement_leaves_the_stopped_holder_with_the_lease() {
         1,
         "the replacement didn't fail"
     );
+    // No release is reported for a holder that did not end cleanly.
+    assert_eq!(events(&lab, "slot.released"), 0);
     let lease_events: Vec<String> = fs::read_to_string(lab.sb.home().events_path())
         .unwrap_or_default()
         .lines()
