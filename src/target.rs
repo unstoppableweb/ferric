@@ -47,7 +47,7 @@ pub struct Entry {
     pub main_worktree: bool,
     /// `W` is a linked worktree by git's metadata (see the phase file).
     pub linked_worktree: bool,
-    /// `T` is exactly `canonical(W)/target` and not a symlink.
+    /// `T` is `<workspace>/target`, and the raw path is not a symlink.
     pub standard: bool,
     /// First time ferric served it.
     pub first_seen_ms: u64,
@@ -208,7 +208,7 @@ pub struct Checked {
     pub id: String,
     /// The registry lookup confirmed that no registration exists.
     pub(crate) registration_absent: bool,
-    /// `T` is exactly `canonical(W)/target` and not a symlink.
+    /// `T` is `<workspace>/target`, and the raw path is not a symlink.
     pub standard: bool,
     /// `W/.git` is a directory.
     pub main_worktree: bool,
@@ -301,7 +301,7 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     Ok(Checked {
         id,
         registration_absent,
-        standard: layout.target == layout.worktree.join("target") && !raw_is_symlink(&layout.raw),
+        standard: layout.target == layout.workspace.join("target") && !raw_is_symlink(&layout.raw),
         main_worktree,
         linked_worktree,
         repo,
