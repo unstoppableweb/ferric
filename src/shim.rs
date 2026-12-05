@@ -973,7 +973,6 @@ fn own_exe() -> Option<PathBuf> {
 #[derive(Debug, Default)]
 struct Locks {
     files: Vec<(File, PathBuf)>,
-    release_events: ReleaseEvents,
     /// The target's lease (phase 05), held shared: the holder keeps it with
     /// the slots, but it has no slot record to publish.
     lease: Option<File>,
@@ -988,6 +987,9 @@ struct Locks {
     /// (it may be under an ancestor that holds a slot), as it never waits
     /// for a slot.
     nesting_unknown: bool,
+    /// Declared last, so that it drops last: a release event is written
+    /// after the slots and the lease are given back.
+    release_events: ReleaseEvents,
 }
 
 #[derive(Debug)]
@@ -1003,10 +1005,15 @@ struct SlotAcquisition {
 struct ReleaseEvents {
     home: Option<Home>,
     items: Vec<Option<SlotAcquisition>>,
+    /// Set when the slot holder did not end cleanly: no release is reported.
+    unclean: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 impl Drop for ReleaseEvents {
     fn drop(&mut self) {
+        if self.unclean.get() {
+            return;
+        }
         if let Some(home) = &self.home {
             // One time for every release of this launch: a write for one
             // slot doesn't add to the hold time of the next.
@@ -1429,6 +1436,7 @@ fn nest_or_admit(
                 release_events: ReleaseEvents {
                     home: None,
                     items: vec![None],
+                    unclean: std::rc::Rc::default(),
                 },
                 seed_window: None,
                 lease: None,
@@ -1871,9 +1879,10 @@ fn acquire(
             match decided {
                 slots::Admit::Owned(owned) => {
                     let slot = owned.slot;
-                    // Taken before the write: the hold time doesn't depend on
-                    // how long the event log takes.
-                    let since = std::time::Instant::now();
+                    // `since` was taken before the admission, which holds the
+                    // slot's lock while it publishes its record, and before the
+                    // write: the hold time doesn't depend on how long the event
+                    // log takes.
                     events::emit(
                         home,
                         "slot.acquired",
@@ -1984,7 +1993,7 @@ fn hand_off_lease(
     lock_count: usize,
     index: usize,
     survivors: &[(i32, u64)],
-) {
+) -> bool {
     let pid = keeper.process_id();
     events::emit(
         home,
@@ -1993,7 +2002,10 @@ fn hand_off_lease(
     );
     crate::fault::pause("linger.before-send");
     match keeper.linger(lock_count, index, survivors) {
-        Ok(()) => drop(keeper.disconnect()),
+        Ok(()) => {
+            drop(keeper.disconnect());
+            true
+        }
         Err(error) => {
             say(format_args!(
                 "the slot holder {pid} didn't take the lease hand-off ({error}); starting a replacement"
@@ -2036,6 +2048,7 @@ fn hand_off_lease(
                     if let Err(error) = keeper.abandon() {
                         say(format_args!("the slot holder {pid} wasn't ended: {error}"));
                     }
+                    true
                 }
                 Err(error) => {
                     // The old holder stays: stopped or slow, it still holds
@@ -2051,6 +2064,7 @@ fn hand_off_lease(
                         serde_json::json!({ "holder": pid, "error": error.to_string() }),
                     );
                     drop(keeper.disconnect());
+                    false
                 }
             }
         }
@@ -2061,7 +2075,7 @@ fn hand_off_lease(
 /// `holder.release_failed` event. The holder may then still keep its locks
 /// (one that didn't exit after SIGKILL keeps them until it does), so an
 /// operator must be able to see it.
-fn release_holder(home: &Home, keeper: holder::Holder) {
+fn release_holder(home: &Home, keeper: holder::Holder) -> bool {
     let pid = keeper.process_id();
     if let Err(error) = keeper.release() {
         say(format_args!(
@@ -2072,7 +2086,9 @@ fn release_holder(home: &Home, keeper: holder::Holder) {
             "holder.release_failed",
             serde_json::json!({ "holder": pid, "error": error.to_string() }),
         );
+        return false;
     }
+    true
 }
 
 /// Starts the holder (when there are locks), forks the next hop blocked,
@@ -2152,6 +2168,7 @@ fn launch_and_wait(
 ) -> Result<Exit, (u8, anyhow::Error)> {
     let internal = |e: std::io::Error| (exit::INTERNAL, anyhow::Error::from(e));
     let release_events = locks.release_events;
+    let unclean = release_events.unclean.clone();
     let lease = locks.lease;
     let (mut locks, mut pools): (Vec<File>, Vec<PathBuf>) = locks.files.into_iter().unzip();
     let me = own_exe();
@@ -2251,17 +2268,20 @@ fn launch_and_wait(
                     survivors.push((pid, start));
                 }
             }
-            match (lease_index, lease.as_ref(), root_start.get()) {
+            let ended = match (lease_index, lease.as_ref(), root_start.get()) {
                 (Some(index), Some(lease_file), Some(since)) => {
                     let holder = i32::try_from(keeper.process_id()).unwrap_or(0);
                     if survivors.is_empty() && !crate::procinfo::group_has_younger(since, &[holder])
                     {
-                        release_holder(home, keeper);
+                        release_holder(home, keeper)
                     } else {
-                        hand_off_lease(home, keeper, lease_file, lock_count, index, &survivors);
+                        hand_off_lease(home, keeper, lease_file, lock_count, index, &survivors)
                     }
                 }
                 _ => release_holder(home, keeper),
+            };
+            if !ended {
+                unclean.set(true);
             }
         }
     };
@@ -2643,6 +2663,9 @@ fn launch_and_wait(
         }
         release(keeper);
         drop(locks);
+        // After the slots and the lease: nothing stays held while the event
+        // is written.
+        drop(lease);
         drop(release_events);
         return match (launched, status) {
             // A forwarded signal can kill the child before it execs.
