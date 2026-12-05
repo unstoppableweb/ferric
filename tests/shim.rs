@@ -55,6 +55,520 @@ exit 0"#,
 }
 
 #[test]
+fn only_a_top_level_build_can_start_a_sweep() {
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ]; then
+    echo "pass $INNER" >> "$LOG"
+    if [ -z "$INNER" ]; then INNER=1 FERRIC_PRUNE_SWEEP=1 cargo build; fi
+fi"#,
+    );
+    let build = sb
+        .command(sb.home().shim_path())
+        .arg("build")
+        .env("FERRIC_TEST_FAULT", "prune-any-os")
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    assert_eq!(sb.log_lines(), ["pass ", "pass 1"]);
+    let log = fs::read_to_string(sb.home().events_path()).unwrap();
+    assert!(log.contains("slot.nested"), "{log}");
+    assert!(!log.contains("prune.sweep_started"), "{log}");
+    assert!(!sb.home().root().join("prune-sweep.last").exists());
+}
+
+#[test]
+fn a_cancelled_build_does_not_start_a_sweep() {
+    // The build is cancelled the way a person cancels it: the shim gets
+    // SIGTERM while the build runs.
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ]; then
+  echo started >> "$LOG"
+  trap 'exit 0' TERM
+  sleep 30 &
+  wait
+fi"#,
+    );
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("FERRIC_PRUNE_SWEEP", "1"),
+            ("FERRIC_TEST_FAULT", "prune-any-os"),
+        ],
+    );
+    assert!(wait_until(Duration::from_secs(15), || {
+        sb.log_lines() == ["started"]
+    }));
+    run.signal(libc::SIGTERM);
+    // The build exits 0 on SIGTERM: only the shim's own record of the cancel
+    // keeps the sweep from starting.
+    assert!(run.wait().is_some(), "{}", run.stderr());
+    let log = fs::read_to_string(sb.home().events_path()).unwrap_or_default();
+    assert!(!log.contains("prune.sweep_started"), "{log}");
+    assert!(!sb.home().root().join("prune-sweep.last").exists());
+}
+
+#[test]
+fn a_failed_worker_counts_toward_the_hourly_limit() {
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ] && [ "$INVALID_CONFIG" = 1 ]; then
+printf '[' > "$FERRIC_HOME/config.toml"
+fi"#,
+    );
+    let build = |invalid| {
+        let out = sb
+            .command(sb.home().shim_path())
+            .arg("build")
+            .env("FERRIC_PRUNE_SWEEP", "1")
+            .env("FERRIC_TEST_FAULT", "prune-any-os")
+            .env("INVALID_CONFIG", invalid)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    build("1");
+    let home = sb.home();
+    assert!(home.root().join("prune-sweep.last").is_file());
+    let log = || fs::read_to_string(home.events_path()).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || {
+        log().contains("\"kind\":\"prune.sweep_failed\"")
+    }));
+    assert!(log().contains("\"stage\":\"worker\""));
+    assert!(!log().contains("prune.sweep_claimed"));
+    sb.config("");
+    build("0");
+    assert_eq!(log().matches("\"kind\":\"prune.sweep_started\"").count(), 1);
+}
+
+#[test]
+fn only_the_lock_holder_reports_a_sweep_claim() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    let run_worker = || {
+        let out = sb
+            .command(FERRIC)
+            .arg("prune-sweep")
+            .env("FERRIC_PRUNE_SWEEP", "1")
+            .env(ferric::sweep::WORKER_ENV, "1")
+            .env("FERRIC_TEST_FAULT", "prune-any-os")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let log = || fs::read_to_string(home.events_path()).unwrap_or_default();
+    let lock = ferric::sweep::lock(&home).unwrap().unwrap();
+    run_worker();
+    assert!(!log().contains("prune.sweep_claimed"));
+    drop(lock);
+    run_worker();
+    assert_eq!(log().matches("prune.sweep_claimed").count(), 1);
+    assert!(!log().contains("prune.sweep_started"));
+}
+
+#[test]
+fn a_second_worker_for_one_reservation_does_not_sweep() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "1").unwrap();
+    let trace = sb.root.join("trace");
+    let run_worker = |reserved: Option<&str>| {
+        let mut command = sb.command(FERRIC);
+        command
+            .arg("prune-sweep")
+            .env("FERRIC_PRUNE_SWEEP", "1")
+            .env(ferric::sweep::WORKER_ENV, "1")
+            .env("FERRIC_TEST_FAULT", "prune-any-os")
+            .env("FERRIC_TEST_TRACE", &trace);
+        if let Some(reserved) = reserved {
+            command.env(ferric::sweep::STAMP_ENV, reserved);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let sweeps = || {
+        fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .matches("sweep.throttled")
+            .count()
+    };
+    // A worker for an older stamp does not sweep.
+    run_worker(Some("0"));
+    assert_eq!(sweeps(), 0);
+    // The first worker for the current stamp does, and a second does not.
+    run_worker(Some("1"));
+    assert_eq!(sweeps(), 1);
+    run_worker(Some("1"));
+    run_worker(None);
+    assert_eq!(sweeps(), 1);
+    let log = fs::read_to_string(home.events_path()).unwrap_or_default();
+    assert_eq!(log.matches("prune.sweep_claimed").count(), 1, "{log}");
+}
+
+fn run_sweep_worker(sb: &Sandbox, reserved: &str, trace: &std::path::Path) {
+    let out = sb
+        .command(FERRIC)
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(ferric::sweep::STAMP_ENV, reserved)
+        .env("FERRIC_TEST_FAULT", "prune-any-os")
+        .env("FERRIC_TEST_TRACE", trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn a_worker_for_a_start_that_ran_out_does_not_sweep() {
+    let sb = Sandbox::new(1, "exit 0");
+    let stamp = sb.home().root().join("prune-sweep.last");
+    fs::write(&stamp, "7").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+        .unwrap();
+    let trace = sb.root.join("trace");
+    run_sweep_worker(&sb, "7", &trace);
+    assert!(!trace.exists());
+    // Control: the same stamp, made now, sweeps.
+    fs::write(&stamp, "7").unwrap();
+    run_sweep_worker(&sb, "7", &trace);
+    assert!(
+        fs::read_to_string(&trace)
+            .unwrap()
+            .contains("sweep.throttled")
+    );
+}
+
+#[test]
+fn a_worker_does_not_claim_while_a_shim_holds_the_reservation() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let reservation = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.root().join("prune-sweep.stamp.lock"))
+        .unwrap();
+    reservation.try_lock().unwrap();
+    let trace = sb.root.join("trace");
+    run_sweep_worker(&sb, "7", &trace);
+    assert!(
+        !fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .contains("sweep.throttled")
+    );
+    drop(reservation);
+    run_sweep_worker(&sb, "7", &trace);
+    assert!(
+        fs::read_to_string(&trace)
+            .unwrap()
+            .contains("sweep.throttled")
+    );
+}
+
+#[test]
+fn a_worker_for_an_old_start_never_holds_the_sweep_lock() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "8").unwrap();
+    let reservation = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.root().join("prune-sweep.stamp.lock"))
+        .unwrap();
+    reservation.try_lock().unwrap();
+    let trace = sb.root.join("trace");
+    // The worker is for another start, and it waits for the stamp lock.
+    let mut worker = sb
+        .command(FERRIC)
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(ferric::sweep::STAMP_ENV, "7")
+        .env("FERRIC_TEST_FAULT", "prune-any-os")
+        .env("FERRIC_TEST_TRACE", &trace)
+        .spawn()
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            fs::read_to_string(&trace).is_ok_and(|text| text.contains("sweep.stamp-lock-wait"))
+        }),
+        "the worker did not wait for the stamp lock"
+    );
+    // The sweep lock is free meanwhile: a worker for the current start can
+    // take it.
+    assert!(ferric::sweep::lock(&home).unwrap().is_some());
+    drop(reservation);
+    assert!(worker.wait().unwrap().success());
+}
+
+#[test]
+fn a_worker_waits_a_short_time_for_the_sweep_lock() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let held = ferric::sweep::lock(&home).unwrap().unwrap();
+    let trace = sb.root.join("trace");
+    let mut worker = sb
+        .command(FERRIC)
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(ferric::sweep::STAMP_ENV, "7")
+        .env("FERRIC_TEST_FAULT", "prune-any-os")
+        .env("FERRIC_TEST_TRACE", &trace)
+        .spawn()
+        .unwrap();
+    // The worker has tried the sweep lock and found it held.
+    assert!(wait_until(Duration::from_secs(15), || {
+        fs::read_to_string(&trace).is_ok_and(|text| text.contains("sweep.sweep-lock-busy"))
+    }));
+    drop(held);
+    assert!(worker.wait().unwrap().success());
+    // The lock came free within the wait: the worker took it and swept.
+    let text = fs::read_to_string(&trace).unwrap();
+    assert!(text.contains("sweep.sweep-lock-taken"), "{text}");
+    assert!(text.contains("sweep.throttled"), "{text}");
+}
+
+fn worker_command(
+    sb: &Sandbox,
+    reserved: &str,
+    trace: &std::path::Path,
+    fault: &str,
+) -> std::process::Command {
+    let mut command = sb.command(FERRIC);
+    command
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(ferric::sweep::STAMP_ENV, reserved)
+        .env("FERRIC_TEST_FAULT", format!("prune-any-os{fault}"))
+        .env("FERRIC_TEST_TRACE", trace);
+    command
+}
+
+#[test]
+fn a_start_that_became_old_while_the_sweep_lock_was_busy_never_sweeps() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    let stamp = home.root().join("prune-sweep.last");
+    fs::write(&stamp, "7").unwrap();
+    let held = ferric::sweep::lock(&home).unwrap().unwrap();
+    let trace = sb.root.join("trace");
+    let mut worker = worker_command(&sb, "7", &trace, "").spawn().unwrap();
+    assert!(wait_until(Duration::from_secs(15), || {
+        fs::read_to_string(&trace).is_ok_and(|text| text.contains("sweep.sweep-lock-busy"))
+    }));
+    // Another shim reserves a new start meanwhile.
+    let reservation = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.root().join("prune-sweep.stamp.lock"))
+        .unwrap();
+    reservation.try_lock().unwrap();
+    fs::write(&stamp, "8").unwrap();
+    drop(reservation);
+    drop(held);
+    assert!(worker.wait().unwrap().success());
+    let text = fs::read_to_string(&trace).unwrap();
+    assert!(!text.contains("sweep.throttled"), "{text}");
+    // The worker for the old start never took the sweep lock.
+    assert!(!text.contains("sweep.sweep-lock-taken"), "{text}");
+    assert!(!home.root().join("prune-sweep.claimed").exists());
+}
+
+#[test]
+fn a_stamp_that_ages_while_the_locks_are_taken_never_sweeps() {
+    // The start is current when the worker looks, and an hour old when it
+    // holds both locks: it does not claim, and it does not sweep.
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let trace = sb.root.join("trace");
+    let out = worker_command(&sb, "7", &trace, ",sweep-stamp-ages")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = fs::read_to_string(&trace).unwrap_or_default();
+    assert!(!text.contains("sweep.throttled"), "{text}");
+    assert!(!home.root().join("prune-sweep.claimed").exists());
+}
+
+#[test]
+fn a_second_lock_granted_after_the_deadline_is_not_used() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let trace = sb.root.join("trace");
+    let out = worker_command(&sb, "7", &trace, ",sweep-late-sweep-lock")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = fs::read_to_string(&trace).unwrap_or_default();
+    assert!(!text.contains("sweep.throttled"), "{text}");
+    assert!(!home.root().join("prune-sweep.claimed").exists());
+}
+
+#[test]
+fn the_hour_is_measured_from_the_spawn() {
+    // The sync of the stamp takes a while (injected). The stamp's time is
+    // set after it, so it is not older than the start of the worker.
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    let out = sb
+        .command(home.shim_path())
+        .arg("build")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env("FERRIC_TEST_FAULT", "prune-any-os,stamp-sync-delay")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(home.events_path()).unwrap();
+    let started = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["kind"] == "prune.sweep_started")
+        .expect("the worker was not started");
+    let started_ms = started["ts_ms"].as_u64().unwrap();
+    let stamp_ms = fs::metadata(home.root().join("prune-sweep.last"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        stamp_ms + 500 >= started_ms,
+        "the stamp is {} ms older than the start",
+        started_ms.saturating_sub(stamp_ms)
+    );
+}
+
+#[test]
+fn a_claim_that_cannot_be_synced_means_no_sweep() {
+    // The worker fails (its start counts as a failed worker), and it does
+    // not sweep.
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let trace = sb.root.join("trace");
+    let out = worker_command(&sb, "7", &trace, ",claim-sync-error")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let text = fs::read_to_string(&trace).unwrap_or_default();
+    assert!(!text.contains("sweep.throttled"), "{text}");
+    // The write was made before the sync failed.
+    assert!(home.root().join("prune-sweep.claimed").exists());
+}
+
+#[test]
+fn a_lock_granted_after_the_deadline_is_not_used() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let trace = sb.root.join("trace");
+    let out = worker_command(&sb, "7", &trace, ",sweep-late-lock")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = fs::read_to_string(&trace).unwrap_or_default();
+    assert!(!text.contains("sweep.throttled"), "{text}");
+}
+
+#[test]
+fn a_stamp_that_cannot_be_synced_starts_no_worker() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    let out = sb
+        .command(home.shim_path())
+        .arg("build")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env("FERRIC_TEST_FAULT", "prune-any-os,stamp-sync-error")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(home.events_path()).unwrap_or_default();
+    assert!(!log.contains("prune.sweep_started"), "{log}");
+    assert!(log.contains("\"stage\":\"reserve\""), "{log}");
+}
+
+#[test]
+fn a_build_whose_slot_scan_was_uncertain_never_starts_a_sweep() {
+    // Admission found no uncertainty when it decided about nesting, but the
+    // scan that granted the slot did: the build may be nested.
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    let out = sb
+        .command(home.shim_path())
+        .arg("build")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(
+            "FERRIC_TEST_FAULT",
+            "prune-any-os,admit-unknown-when-taking",
+        )
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(home.events_path()).unwrap_or_default();
+    assert!(!log.contains("prune.sweep_"), "{log}");
+    assert!(!home.root().join("prune-sweep.last").exists());
+}
+
+#[test]
+fn a_build_with_unverified_nesting_never_starts_a_sweep() {
+    // The outer build holds a slot. Its nested cargo can't verify the outer
+    // holder (injected), so it may take the free slot, but it never starts a
+    // sweep: only the nested cargo has the sweep on.
+    let sb = Sandbox::new(
+        2,
+        r#"if [ -n "$NESTED" ]; then echo "nested ran" >> "$LOG"; exit 0; fi
+FERRIC_PRUNE_SWEEP=1 FERRIC_TEST_FAULT="holder-verify,prune-any-os" NESTED=1 cargo build
+echo "rc $?" >> "$LOG""#,
+    );
+    let home = sb.home();
+    let mut run = sb.cargo(&["build"], &[("FERRIC_PRUNE_SWEEP", "0")]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(sb.log_lines(), vec!["nested ran", "rc 0"]);
+    let log = fs::read_to_string(home.events_path()).unwrap_or_default();
+    assert!(!log.contains("prune.sweep_"), "{log}");
+    assert!(!home.root().join("prune-sweep.last").exists());
+}
+
+#[test]
+fn a_shim_does_not_start_a_worker_while_another_holds_the_reservation() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    let reservation = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.root().join("prune-sweep.stamp.lock"))
+        .unwrap();
+    reservation.try_lock().unwrap();
+    let out = sb
+        .command(home.shim_path())
+        .arg("build")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env("FERRIC_TEST_FAULT", "prune-any-os")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(home.events_path()).unwrap_or_default();
+    assert!(!log.contains("prune.sweep_"), "{log}");
+    assert!(!home.root().join("prune-sweep.last").exists());
+}
+
+#[test]
 fn forged_or_stale_slot_held_takes_a_slot() {
     let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
     for forged in ["1", "0", "999999:1", &format!("{}:1", std::process::id())] {

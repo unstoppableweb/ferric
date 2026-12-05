@@ -1958,6 +1958,166 @@ fn an_unreadable_mount_list_fails_closed() {
 }
 
 #[test]
+fn a_target_replaced_during_the_deep_check_is_left_alone() {
+    // The plan leaves a target that changed during the check.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-walk");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.managed-walk:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &[],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.managed-walk"));
+    fs::rename(&t, lab.sb.root.join("replaced-target")).unwrap();
+    // The replacement holds a checkout. The plan still reports the change.
+    fs::create_dir_all(t.join("debug/.git")).unwrap();
+    go(&pauses, "prune.managed-walk");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("target-changed-during-the-check"), "{out}");
+}
+
+#[test]
+fn the_deep_walk_stops_at_a_depth_it_can_hold() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let mut deep = t.join("debug/deep");
+    for _ in 0..170 {
+        deep.push("d");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let report = sweep_cli(&lab, &[]);
+    assert!(report.contains("walk-too-deep"), "{report}");
+    assert!(t.join("debug").is_dir(), "{report}");
+}
+
+#[test]
+fn the_deep_walk_budget_counts_the_entries_that_are_listed() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // Ten levels of three entries: the pending names of every level on the
+    // path count at once.
+    let mut level = t.join("debug/wide");
+    for _ in 0..10 {
+        fs::create_dir_all(level.join("next")).unwrap();
+        fs::write(level.join("a"), b"").unwrap();
+        fs::write(level.join("b"), b"").unwrap();
+        level.push("next");
+    }
+    let report = sweep_cli(&lab, &[("FERRIC_TEST_WALK_LIMIT", "25")]);
+    assert!(report.contains("walk-too-large"), "{report}");
+    assert!(t.join("debug").is_dir(), "{report}");
+}
+
+#[test]
+fn the_checks_of_the_target_top_go_through_the_owned_directory() {
+    // The target is swapped for a directory with a source file: the plan
+    // reads the directory that it checked, and reports the change.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-owned");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.managed-owned:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &[],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.managed-owned"));
+    fs::rename(&t, lab.sb.root.join("replaced-target")).unwrap();
+    fs::create_dir(&t).unwrap();
+    fs::write(t.join("Cargo.toml"), b"").unwrap();
+    go(&pauses, "prune.managed-owned");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("target-changed-during-the-check"), "{out}");
+    assert!(!out.contains("\"source\""), "{out}");
+}
+
+#[test]
+fn the_marker_is_read_once_through_the_owned_directory() {
+    // The marker changes after the target was opened, and before it is
+    // read: the plan reads what is there then, and leaves the target.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-marker");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.managed-owned:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &[],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.managed-owned"));
+    let marker = t.join(ferric::target::MARKER);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    value["target"] = serde_json::json!("/elsewhere");
+    fs::write(&marker, serde_json::to_vec(&value).unwrap()).unwrap();
+    go(&pauses, "prune.managed-owned");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("marker-mismatch"), "{out}");
+}
+
+#[test]
+fn an_oversized_marker_is_refused() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let marker = t.join(ferric::target::MARKER);
+    let mut text = fs::read_to_string(&marker).unwrap();
+    // Still valid JSON, followed by a lot of white space.
+    text.push_str(&" ".repeat(200_000));
+    fs::write(&marker, text).unwrap();
+    let mut pruner = prune_cli(&lab, "surplus", &[], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("too large"), "{out}");
+}
+
+#[test]
+fn the_mount_list_is_read_after_the_walk_for_a_checkout() {
+    // A checkout inside the target stops the plan at the walk. The mount
+    // list, which is read after the walk, is not asked.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::create_dir_all(t.join("debug/nested/.git")).unwrap();
+    let faults = "procscan-skip-uninspectable,mount-list-error";
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", faults)],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("source"), "{out}");
+    assert!(!out.contains("mount list can't be read"), "{out}");
+    assert!(t.join("debug").is_dir(), "{out}");
+}
+
+#[test]
 fn a_failed_git_lookup_fails_closed() {
     let lab = lab(1);
     lab.build(0);
@@ -3281,6 +3441,32 @@ fn the_incremental_dry_run_deletes_nothing_and_says_why() {
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
     );
+}
+
+#[test]
+fn the_worker_rejects_unmanaged_targets_before_walking_them() {
+    let lab = lab(1);
+    let build = lab
+        .sb
+        .command(lab.sb.home().shim_path())
+        .arg("build")
+        .current_dir(&lab.worktrees[0])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let worker = lab
+        .sb
+        .command(common::FERRIC)
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env("FERRIC_TEST_FAULT", "prune-any-os,git-lookup-error")
+        .output()
+        .unwrap();
+    assert!(worker.status.success(), "{worker:?}");
+    let log = fs::read_to_string(lab.sb.home().events_path()).unwrap();
+    assert!(log.contains("unmanaged (no-ownership-evidence)"), "{log}");
+    assert!(!log.contains("injected lookup error"), "{log}");
 }
 
 #[test]

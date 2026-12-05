@@ -862,6 +862,8 @@ pub fn run_with(
         let cwd = cwd_now.as_deref().ok_or("no current directory")?;
         layout::workspace_metadata(cwd, &args, &|key| std::env::var_os(key), &real, &probe_env)
     };
+    let nested = locks.nested;
+    let nesting_unknown = locks.nesting_unknown;
     let code = launch_and_wait(
         &home,
         daemon,
@@ -933,6 +935,8 @@ pub fn run_with(
         || matches!(code, Ok(Exit::Signal(_)))
         || matches!(code, Ok(Exit::Code(c)) if c > 128);
     if heavy(&args).is_some()
+        && !nested
+        && !nesting_unknown
         && !stopped
         && let Some(me) = own_exe()
     {
@@ -1681,7 +1685,7 @@ fn admit_classes(
         if still {
             seed.class = Some(class);
             let mut held = held;
-            held.nesting_unknown = unknown.is_some();
+            held.nesting_unknown |= unknown.is_some();
             return Ok(held);
         }
         drop(held);
@@ -1886,6 +1890,9 @@ fn acquire(
             };
             match decided {
                 slots::Admit::Owned(owned) => {
+                    // The scan that granted this slot carries its own
+                    // uncertainty about nesting.
+                    held.nesting_unknown |= owned.unknown.is_some();
                     let slot = owned.slot;
                     // `since` was taken before the admission, which holds the
                     // slot's lock while it publishes its record, and before the

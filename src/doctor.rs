@@ -108,6 +108,26 @@ pub fn checks(home: &Home, cfg: &Config) -> Vec<Check> {
     check_kache_init_traces(&mut checks);
     check_login_files(&mut checks, home);
     check_supervision(&mut checks);
+    match open_events(&home.events_path()).and_then(|file| file.metadata()) {
+        Ok(meta) if meta.is_file() => {
+            let bytes = meta.len();
+            let status = if bytes > 256 * 1024 * 1024 {
+                "warn"
+            } else {
+                "ok"
+            };
+            push(
+                &mut checks,
+                "events.jsonl",
+                status,
+                format!("{bytes} bytes"),
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            push(&mut checks, "events.jsonl", "ok", "0 bytes");
+        }
+        _ => push(&mut checks, "events.jsonl", "warn", "size unavailable"),
+    }
     if cfg!(debug_assertions) {
         push(
             &mut checks,
@@ -302,6 +322,16 @@ fn check_kache_init_traces(checks: &mut Vec<Check>) {
     } else {
         push(checks, "kache-init-traces", "warn", traces.join("; "));
     }
+}
+
+/// Opens the event log for reading, without blocking and never through a
+/// symlink.
+fn open_events(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(path)
 }
 
 fn check_login_files(checks: &mut Vec<Check>, home: &Home) {

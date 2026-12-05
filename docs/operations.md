@@ -123,6 +123,8 @@ ferric does not use another guard's slot pools. If both guards admit builds, bot
 | `ferric hints [--json]` | Shows worktree lifecycle hints and their source. If there are no hints, it shows why. |
 | `ferric kache stats\|gc\|daemon start\|stop\|status\|explain\|--version` | Runs the configured Kache binary with ferric's environment. ferric refuses other commands, such as `init` and `clean`. |
 
+The Cargo shim, the background sweep, `ferric prune`, `ferric prewarm`, and `ferric report --refresh` append to `events.jsonl`. The file only grows: a small event uses about 140 bytes. `ferric doctor` reports its size and warns above 256 MiB.
+
 ## Development
 
 See [Contributing](../CONTRIBUTING.md) and [the repo rules](../AGENTS.md). The repo includes tests only for critical contracts: `tests/slots.rs`, `tests/holder.rs`, `tests/guard.rs`, `tests/shim.rs`, `tests/cancel.rs`, `tests/seed.rs`, and `tests/prune.rs`. These tests use the harness in `tests/common/`.
