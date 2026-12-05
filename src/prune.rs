@@ -8,13 +8,15 @@
 //!   and Kache's `target-use.lock`, both taken exclusive and non-blocking.
 //!   A whole delete renames `T` aside, checks the aside copy, and only then
 //!   deletes it, after it has recorded the decision in the registry and
-//!   released both locks.
+//!   released the locks.
 //! - [`finish_leftovers`] finishes what a pruner that died left, **only
 //!   from the registry's durable record**: never a directory that merely
 //!   has a matching name.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -579,7 +581,6 @@ fn managed(
 /// completed (an unreadable directory, too many entries): fail closed.
 /// Never follows a symlink.
 fn walk_for_git(t: &Path) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt as _;
     let dev = fs::symlink_metadata(t)
         .map_err(|e| format!("walk {}: {e}", t.display()))?
         .dev();
@@ -1336,7 +1337,8 @@ pub fn walk_sweep_allowed_kept(t: &Path, paths: &[PathBuf], limit: u64) -> (bool
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub fn walk_cargo_lock_held(root: &Path, limit: u64) -> io::Result<bool> {
-    cargo_lock_held_charged(root, &mut Work::new(limit))
+    cargo_lock_held_charged(&crate::fsat::Dir::open(root)?, &mut Work::new(limit))
+        .map(|locks| locks.is_none())
 }
 
 /// A strict walk of `path` that fails closed past `limit` entries, for the
@@ -3040,48 +3042,105 @@ fn kache_lock(home: &Home) -> io::Result<Option<File>> {
     Ok(None)
 }
 
-/// Whether a profile's `.cargo-lock` under `root` is held (a cargo builds
-/// there). It looks in every real directory at depths 1 to 3 (`T/<p>`,
-/// `T/<x>/<p>`, and `T/<lane>/<triple>/<p>`, as rust-analyzer or Kache's
-/// `check` lane with a target triple use), bounded. A lock that isn't
-/// there is not held. One that can't be opened as a regular file, without
-/// blocking and never through a symlink, is an error: the caller then
-/// treats the target as in use.
-/// The dirs are read through descriptors (no link), streamed, and each
-/// listing is charged to `work`. A dir that can't be read, or the limit, is an
-/// error: the caller leaves the target (a read error is never "no lock").
-fn cargo_lock_held_charged(root: &Path, work: &mut Work) -> io::Result<bool> {
-    for rel in cargo_lock_dirs(root, work)? {
-        let Some(file) = open_regular(&root.join(&rel).join(".cargo-lock"))? else {
-            continue;
-        };
+type CargoLock = (PathBuf, File);
+type CargoLockPath = (PathBuf, (u64, u64));
+
+fn cargo_lock_root(root: &Path, ids: Option<(u64, u64)>) -> io::Result<crate::fsat::Dir> {
+    let dir = crate::fsat::Dir::open(root)?;
+    if Some(dir.self_stat()?.ids) != ids {
+        return Err(io::Error::other("the target directory changed"));
+    }
+    Ok(dir)
+}
+
+/// Takes the profile locks without waiting. `Ok(None)` means Cargo holds a lock.
+fn cargo_lock_held_charged(
+    root: &crate::fsat::Dir,
+    work: &mut Work,
+) -> io::Result<Option<Vec<CargoLock>>> {
+    let mut locks = Vec::new();
+    for (rel, ids) in cargo_lock_paths(root, work)? {
+        let file = cargo_lock_dir(root, &rel)?
+            .open_existing(OsStr::new(".cargo-lock"), false)?
+            .ok_or_else(cargo_lock_changed)?;
+        if cargo_lock_ids(&file)? != ids {
+            return Err(cargo_lock_changed());
+        }
         match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Ok(true),
+            Ok(()) => locks.push((rel, file)),
+            Err(TryLockError::WouldBlock) => return Ok(None),
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
-    Ok(false)
+    Ok(Some(locks))
 }
 
-/// The dirs (relative to `root`) that a profile's `.cargo-lock` can be in:
-/// every real dir at depths 1 to 3, read through descriptors (no link) and
-/// charged to `work`, sorted. A dir that can't be read, or the limit, is an
-/// error.
-fn cargo_lock_dirs(root: &Path, work: &mut Work) -> io::Result<Vec<PathBuf>> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
+fn cargo_lock_changed() -> io::Error {
+    io::Error::other("the .cargo-lock files changed after the scan")
+}
+
+fn cargo_lock_ids(file: &File) -> io::Result<(u64, u64)> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+fn verify_cargo_locks(
+    aside: &crate::fsat::Dir,
+    work: &mut Work,
+    held: &[CargoLock],
+) -> io::Result<()> {
+    let seen = cargo_lock_paths(aside, work)?;
+    if seen.len() != held.len() {
+        return Err(cargo_lock_changed());
+    }
+    for ((rel, ids), (held_rel, file)) in seen.iter().zip(held) {
+        if rel != held_rel || *ids != cargo_lock_ids(file)? {
+            return Err(cargo_lock_changed());
+        }
+    }
+    Ok(())
+}
+
+fn cargo_lock_dir(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat::Dir> {
+    let mut parts = rel.iter();
+    let first = parts
+        .next()
+        .ok_or_else(|| io::Error::other("expected a directory below the target"))?;
+    parts.try_fold(root.child(first)?, |dir, name| dir.child(name))
+}
+
+/// Finds the lock names and identities at depths 1 to 3. Check the cap
+/// before opening the lock files. Charge directory listings to `work`.
+fn cargo_lock_paths(root: &crate::fsat::Dir, work: &mut Work) -> io::Result<Vec<CargoLockPath>> {
+    let mut locks = Vec::new();
+    let mut dirs = 0;
     let mut level: Vec<PathBuf> = vec![PathBuf::new()];
-    for _ in 0..3 {
+    for depth in 0..=3 {
         let mut next = Vec::new();
-        for rel in &level {
-            let dir = crate::fsat::Dir::open_under(root, rel)?;
+        for rel in level {
+            let child;
+            let dir = if depth == 0 {
+                root
+            } else {
+                child = cargo_lock_dir(root, &rel)?;
+                if let Some(stat) = child.stat(OsStr::new(".cargo-lock"))? {
+                    if locks.len() == 256 {
+                        return Err(io::Error::other("too many locks to hold"));
+                    }
+                    locks.push((rel.clone(), stat.ids));
+                }
+                &child
+            };
+            if depth == 3 {
+                continue;
+            }
             // Streamed: each entry is checked as it is read, and only the
             // dirs are kept.
             #[cfg(debug_assertions)]
             let fail_read = crate::fault::active("lock-scan-readdir-error");
             #[cfg(not(debug_assertions))]
             let fail_read = false;
-            work.visit_checked(&dir, fail_read, &mut |name| {
+            work.visit_checked(dir, fail_read, &mut |name| {
                 // (Debug builds, the contract tests: an error from the
                 // visitor after a good open.)
                 #[cfg(debug_assertions)]
@@ -3095,14 +3154,14 @@ fn cargo_lock_dirs(root: &Path, work: &mut Work) -> io::Result<Vec<PathBuf>> {
                 Ok(())
             })?;
         }
-        if dirs.len() + next.len() > 50_000 {
+        dirs += next.len();
+        if dirs > 50_000 {
             return Err(io::Error::other("too many directories to check"));
         }
-        dirs.extend(next.iter().cloned());
         level = next;
     }
-    dirs.sort();
-    Ok(dirs)
+    locks.sort_unstable();
+    Ok(locks)
 }
 
 /// Opens `path` for reading without blocking (`O_NONBLOCK`: a FIFO with no
@@ -3862,17 +3921,25 @@ fn aside_in_use(
     ids: (u64, u64),
     in_use: InUse<'_>,
     work: &mut Work,
+    held: Option<&[CargoLock]>,
 ) -> Option<String> {
     if exists_no_follow(&aside.join("Cargo.toml")) || exists_no_follow(&aside.join(".git")) {
         return Some("source appeared in it".to_owned());
     }
-    if target::ids(aside) != Some(ids) {
-        return Some("it isn't the renamed directory".to_owned());
-    }
-    match cargo_lock_held_charged(aside, work) {
-        Ok(false) => {}
-        Ok(true) => return Some("a cargo holds its .cargo-lock".to_owned()),
-        Err(error) => return Some(format!("its .cargo-lock can't be checked: {error}")),
+    let dir = match cargo_lock_root(aside, Some(ids)) {
+        Ok(dir) => dir,
+        Err(error) => return Some(format!("it isn't the renamed directory: {error}")),
+    };
+    let locks = match held {
+        Some(held) => verify_cargo_locks(&dir, work, held),
+        None => match cargo_lock_held_charged(&dir, work) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => return Some("a cargo holds its .cargo-lock".to_owned()),
+            Err(error) => Err(error),
+        },
+    };
+    if let Err(error) = locks {
+        return Some(format!("its .cargo-lock can't be checked: {error}"));
     }
     match in_use(&[aside], true) {
         Ok(None) => None,
@@ -3914,18 +3981,24 @@ fn delete(
             reason: "W/target isn't the planned directory".to_owned(),
         };
     }
-    // A `.cargo-lock` scan that can't list its dirs (a dir it can't read, or
-    // more entries than the limit) leaves the target as it is, before any
-    // record or rename. (The scan after the rename decides whether a cargo
-    // holds a lock.)
     // One budget for both scans of the delete (before and after the rename):
     // the first must leave room for the second.
     let mut work = Work::new(locked_work_limit());
-    if let Err(error) = cargo_lock_dirs(&plan.target, &mut work) {
-        return Outcome::Skipped {
-            reason: format!("a .cargo-lock can't be checked: {error}"),
-        };
-    }
+    let cargo_locks = match cargo_lock_root(&plan.target, Some(ids))
+        .and_then(|root| cargo_lock_held_charged(&root, &mut work))
+    {
+        Ok(Some(locks)) => locks,
+        Ok(None) => {
+            return Outcome::Skipped {
+                reason: "a cargo holds a .cargo-lock".to_owned(),
+            };
+        }
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("a .cargo-lock can't be checked: {error}"),
+            };
+        }
+    };
     if !work.fits_again() {
         return Outcome::Skipped {
             reason: format!(
@@ -4019,7 +4092,7 @@ fn delete(
     // 4.3 and 4.4: the aside copy is in use: rename it back (still holding
     // the lease, so a waiting builder never sees a half-state), or, if T
     // exists again, leave it for a person as a durable conflict.
-    if let Some(why) = aside_in_use(&aside, ids, in_use, &mut work) {
+    if let Some(why) = aside_in_use(&aside, ids, in_use, &mut work, Some(&cargo_locks)) {
         if matches!(w.ids(t_name), Ok(None)) && w.rename_new(&aside_name, t_name).is_ok() {
             // The rename back reaches the disk before the record goes: a
             // crash can't leave the record cleared and T still aside.
@@ -4053,15 +4126,14 @@ fn delete(
         return outcome;
     }
     // 4.5: unused: record `deleted` (the aside record stays until the copy
-    // is gone), and only then release both locks and delete the copy.
+    // is gone), and only then release the locks and delete the copy.
     entry.state = "deleted".to_owned();
     if let Err(error) = target::write_atomic_json(&registry, entry) {
         return Outcome::Failed {
             error: format!("record the deletion: {error}"),
         };
     }
-    drop(kache);
-    drop(lease);
+    drop((cargo_locks, kache, lease));
     // A checkout that appeared in T since the plan's deep walk (a `git
     // worktree add` or a clone into it) went aside with it: keep the copy
     // for a person. No build can reach the copy by name, so this walk
@@ -4856,13 +4928,13 @@ fn trim(
     pacer: &mut Pacer<'_>,
     work: &mut Work,
 ) -> Outcome {
-    // The target's lease, Kache's lock, and the leases of the targets that
-    // overlap the items: all released together, before the deletes.
     let (lease, kache, overlap) = locks;
     // 4.T1: no cargo builds there, and no process runs from a trimmed path.
-    match cargo_lock_held_charged(&plan.target, work) {
-        Ok(false) => {}
-        Ok(true) => {
+    let cargo_locks = match cargo_lock_root(&plan.target, plan.seen.ids)
+        .and_then(|root| cargo_lock_held_charged(&root, work))
+    {
+        Ok(Some(locks)) => locks,
+        Ok(None) => {
             return Outcome::Skipped {
                 reason: "a cargo holds a .cargo-lock".to_owned(),
             };
@@ -4872,7 +4944,7 @@ fn trim(
                 reason: format!("a .cargo-lock can't be checked: {error}"),
             };
         }
-    }
+    };
     let paths = scan_roots(items.iter().map(|i| i.path.as_path()));
     match in_use(&paths, false) {
         Ok(None) => {}
@@ -5226,11 +5298,9 @@ fn trim(
         }
     }
     crate::fault::pause("prune.trim-promoted");
-    // 4.T4: release both locks, delete the asides (each still the planned
+    // 4.T4: release the locks, delete the asides (each still the planned
     // entry, through its directory's descriptor), clear `trimming`.
-    drop(overlap);
-    drop(kache);
-    drop(lease);
+    drop((cargo_locks, overlap, kache, lease));
     let mut done: Vec<&Item> = Vec::new();
     // Items whose delete started but failed: part of each may be gone.
     let mut maybe_freed = 0u64;
@@ -5690,9 +5760,13 @@ fn finish_one(
                     reason: format!("{} doesn't match its record: unmanaged", aside.display()),
                 };
             }
-            if let Some(why) =
-                aside_in_use(aside, recorded, in_use, &mut Work::new(locked_work_limit()))
-            {
+            if let Some(why) = aside_in_use(
+                aside,
+                recorded,
+                in_use,
+                &mut Work::new(locked_work_limit()),
+                None,
+            ) {
                 return Outcome::Skipped { reason: why };
             }
             if let Some(why) = mount_reason(aside) {

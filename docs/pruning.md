@@ -134,6 +134,8 @@ The shim does not wait for the worker. The worker sends no signals. ferric does 
 
 ### Delete limits
 
+Only a person may run `ferric prune --apply`; agents must never run it.
+
 A large delete can break macOS FSEvents. On 2026-11-17, a 423 GiB delete broke some watch streams until a restart of `fseventsd`. `prune --incremental --apply` and the background sweep use these limits:
 
 - At most `[prune] incremental_batch_gib` (20) per batch. ferric counts each file as it deletes it.
