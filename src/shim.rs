@@ -862,6 +862,7 @@ pub fn run_with(
         let cwd = cwd_now.as_deref().ok_or("no current directory")?;
         layout::workspace_metadata(cwd, &args, &|key| std::env::var_os(key), &real, &probe_env)
     };
+    let nested = locks.nested;
     let code = launch_and_wait(
         &home,
         daemon,
@@ -933,6 +934,7 @@ pub fn run_with(
         || matches!(code, Ok(Exit::Signal(_)))
         || matches!(code, Ok(Exit::Code(c)) if c > 128);
     if heavy(&args).is_some()
+        && !nested
         && !stopped
         && let Some(me) = own_exe()
     {
@@ -2413,6 +2415,7 @@ fn launch_and_wait(
         // a watchdog or Kache retry replaces the status: a later clean
         // attempt must not hide that a signal stopped the build.
         if cancelled
+            || crate::fault::active("build-cancel-observed")
             || matches!(&status, Ok(Exit::Signal(_)))
             || matches!(&status, Ok(Exit::Code(code)) if *code > 128)
         {

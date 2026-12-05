@@ -108,6 +108,26 @@ pub fn checks(home: &Home, cfg: &Config) -> Vec<Check> {
     check_kache_init_traces(&mut checks);
     check_login_files(&mut checks, home);
     check_supervision(&mut checks);
+    match fs::symlink_metadata(home.events_path()) {
+        Ok(meta) if meta.is_file() => {
+            let bytes = meta.len();
+            let status = if bytes > 256 * 1024 * 1024 {
+                "warn"
+            } else {
+                "ok"
+            };
+            push(
+                &mut checks,
+                "events.jsonl",
+                status,
+                format!("{bytes} bytes"),
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            push(&mut checks, "events.jsonl", "ok", "0 bytes");
+        }
+        _ => push(&mut checks, "events.jsonl", "warn", "size unavailable"),
+    }
     if cfg!(debug_assertions) {
         push(
             &mut checks,

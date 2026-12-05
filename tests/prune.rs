@@ -3173,6 +3173,32 @@ fn the_incremental_dry_run_deletes_nothing_and_says_why() {
 }
 
 #[test]
+fn the_worker_rejects_unmanaged_targets_before_walking_them() {
+    let lab = lab(1);
+    let build = lab
+        .sb
+        .command(lab.sb.home().shim_path())
+        .arg("build")
+        .current_dir(&lab.worktrees[0])
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{build:?}");
+    let worker = lab
+        .sb
+        .command(common::FERRIC)
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env("FERRIC_TEST_FAULT", "prune-any-os,git-lookup-error")
+        .output()
+        .unwrap();
+    assert!(worker.status.success(), "{worker:?}");
+    let log = fs::read_to_string(lab.sb.home().events_path()).unwrap();
+    assert!(log.contains("unmanaged (no-ownership-evidence)"), "{log}");
+    assert!(!log.contains("injected lookup error"), "{log}");
+}
+
+#[test]
 fn a_build_starts_the_background_sweep_at_most_once_an_hour() {
     // w1's target is idle (the limit is 0 h); a build in w0 starts the
     // sweep, which sweeps every target ferric knows, w1's included.
