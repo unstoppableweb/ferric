@@ -991,6 +991,65 @@ struct Locks {
     /// (it may be under an ancestor that holds a slot), as it never waits
     /// for a slot.
     nesting_unknown: bool,
+    /// Declared last, so that it drops last: a release event is written
+    /// after the slots and the lease are given back.
+    release_events: ReleaseEvents,
+}
+
+#[derive(Debug)]
+struct SlotAcquisition {
+    pool: Pool,
+    slot: usize,
+    command: String,
+    class: &'static str,
+    since: std::time::Instant,
+}
+
+#[derive(Debug, Default)]
+struct ReleaseEvents {
+    home: Option<Home>,
+    items: Vec<Option<SlotAcquisition>>,
+    /// Set when the slot holder did not end cleanly: no release is reported.
+    unclean: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Drop for ReleaseEvents {
+    fn drop(&mut self) {
+        if self.unclean.get() {
+            return;
+        }
+        if let Some(home) = &self.home {
+            // One time for every release of this launch: a write for one
+            // slot doesn't add to the hold time of the next.
+            let released = std::time::Instant::now();
+            // One wait bound for all the events of the launch.
+            let deadline = released + std::time::Duration::from_millis(250);
+            for acquired in self.items.iter_mut().filter_map(Option::take) {
+                emit_slot_released(home, acquired, released, deadline);
+            }
+        }
+    }
+}
+
+fn emit_slot_released(
+    home: &Home,
+    acquired: SlotAcquisition,
+    released: std::time::Instant,
+    deadline: std::time::Instant,
+) {
+    events::emit_within(
+        home,
+        "slot.released",
+        serde_json::json!({
+            "pool": acquired.pool.name(),
+            "slot": acquired.slot,
+            "command": acquired.command,
+            "class": acquired.class,
+            "held_ms": u64::try_from(released.duration_since(acquired.since).as_millis())
+                .unwrap_or(u64::MAX),
+        }),
+        deadline.saturating_duration_since(std::time::Instant::now()),
+    );
 }
 
 /// Why a heavy command can't be admitted.
@@ -1386,6 +1445,11 @@ fn nest_or_admit(
             seed.eligible = None;
             return Ok(Locks {
                 files: vec![(claim.file, build)],
+                release_events: ReleaseEvents {
+                    home: None,
+                    items: vec![None],
+                    unclean: std::rc::Rc::default(),
+                },
                 seed_window: None,
                 lease: None,
                 nested: true,
@@ -1784,6 +1848,7 @@ fn acquire(
             && !seed.force_prewarm;
         let mut ledger_busy = false;
         let mut unknown_retry = UnknownRetry::default();
+        let mut acquisition = None;
         let file = loop {
             let since = std::time::Instant::now();
             let admitted = if budgeted {
@@ -1828,11 +1893,27 @@ fn acquire(
                     // The scan that granted this slot carries its own
                     // uncertainty about nesting.
                     held.nesting_unknown |= owned.unknown.is_some();
+                    let slot = owned.slot;
+                    // `since` was taken before the admission, which holds the
+                    // slot's lock while it publishes its record, and before the
+                    // write: the hold time doesn't depend on how long the event
+                    // log takes.
                     events::emit(
                         home,
                         "slot.acquired",
-                        serde_json::json!({ "pool": pool.name(), "slot": owned.slot, "capacity": capacity, "command": command, "class": class.name() }),
+                        serde_json::json!({ "pool": pool.name(), "slot": slot, "capacity": capacity, "command": command, "class": class.name() }),
                     );
+                    held.release_events.home.get_or_insert_with(|| home.clone());
+                    // The `seed` slot has no release event: the holder closes
+                    // its copy when the seed window ends, and the shim
+                    // can't see when.
+                    acquisition = (pool != Pool::Seed).then(|| SlotAcquisition {
+                        pool,
+                        slot,
+                        command: command.to_owned(),
+                        class: class.name(),
+                        since,
+                    });
                     break owned.file;
                 }
                 slots::Admit::Nested(claim) => {
@@ -1908,6 +1989,7 @@ fn acquire(
         if pool == Pool::Seed && class == Class::Seeded {
             held.seed_window = Some(held.files.len());
         }
+        held.release_events.items.push(acquisition);
         held.files.push((file, dir));
     }
     Ok(held)
@@ -1926,7 +2008,7 @@ fn hand_off_lease(
     lock_count: usize,
     index: usize,
     survivors: &[(i32, u64)],
-) {
+) -> bool {
     let pid = keeper.process_id();
     events::emit(
         home,
@@ -1935,7 +2017,10 @@ fn hand_off_lease(
     );
     crate::fault::pause("linger.before-send");
     match keeper.linger(lock_count, index, survivors) {
-        Ok(()) => drop(keeper.disconnect()),
+        Ok(()) => {
+            drop(keeper.disconnect());
+            true
+        }
         Err(error) => {
             say(format_args!(
                 "the slot holder {pid} didn't take the lease hand-off ({error}); starting a replacement"
@@ -1977,7 +2062,9 @@ fn hand_off_lease(
                     // Only now, with the lease held by the replacement.
                     if let Err(error) = keeper.abandon() {
                         say(format_args!("the slot holder {pid} wasn't ended: {error}"));
+                        return false;
                     }
+                    true
                 }
                 Err(error) => {
                     // The old holder stays: stopped or slow, it still holds
@@ -1993,6 +2080,7 @@ fn hand_off_lease(
                         serde_json::json!({ "holder": pid, "error": error.to_string() }),
                     );
                     drop(keeper.disconnect());
+                    false
                 }
             }
         }
@@ -2003,7 +2091,7 @@ fn hand_off_lease(
 /// `holder.release_failed` event. The holder may then still keep its locks
 /// (one that didn't exit after SIGKILL keeps them until it does), so an
 /// operator must be able to see it.
-fn release_holder(home: &Home, keeper: holder::Holder) {
+fn release_holder(home: &Home, keeper: holder::Holder) -> bool {
     let pid = keeper.process_id();
     if let Err(error) = keeper.release() {
         say(format_args!(
@@ -2014,7 +2102,9 @@ fn release_holder(home: &Home, keeper: holder::Holder) {
             "holder.release_failed",
             serde_json::json!({ "holder": pid, "error": error.to_string() }),
         );
+        return false;
     }
+    true
 }
 
 /// Starts the holder (when there are locks), forks the next hop blocked,
@@ -2093,6 +2183,8 @@ fn launch_and_wait(
     metadata: &dyn Fn() -> Result<serde_json::Value, String>,
 ) -> Result<Exit, (u8, anyhow::Error)> {
     let internal = |e: std::io::Error| (exit::INTERNAL, anyhow::Error::from(e));
+    let release_events = locks.release_events;
+    let unclean = release_events.unclean.clone();
     let lease = locks.lease;
     let (mut locks, mut pools): (Vec<File>, Vec<PathBuf>) = locks.files.into_iter().unzip();
     let me = own_exe();
@@ -2109,7 +2201,11 @@ fn launch_and_wait(
         // The lease goes last, after the slots: the seed window's index
         // counts slots only.
         let refs: Vec<&File> = locks.iter().chain(lease.as_ref()).collect();
-        Some(holder::spawn(me, &refs).map_err(internal)?)
+        // A holder that did not start cleanly is not reported as released.
+        Some(holder::spawn(me, &refs).map_err(|error| {
+            unclean.set(true);
+            internal(error)
+        })?)
     };
     let holder_pid = keeper
         .as_ref()
@@ -2119,8 +2215,10 @@ fn launch_and_wait(
     let forwarder = match signals::install(home, daemon) {
         Ok(forwarder) => forwarder,
         Err(error) => {
-            if let Some(keeper) = keeper {
-                release_holder(home, keeper);
+            if let Some(keeper) = keeper
+                && !release_holder(home, keeper)
+            {
+                unclean.set(true);
             }
             return Err((
                 exit::INTERNAL,
@@ -2192,17 +2290,20 @@ fn launch_and_wait(
                     survivors.push((pid, start));
                 }
             }
-            match (lease_index, lease.as_ref(), root_start.get()) {
+            let ended = match (lease_index, lease.as_ref(), root_start.get()) {
                 (Some(index), Some(lease_file), Some(since)) => {
                     let holder = i32::try_from(keeper.process_id()).unwrap_or(0);
                     if survivors.is_empty() && !crate::procinfo::group_has_younger(since, &[holder])
                     {
-                        release_holder(home, keeper);
+                        release_holder(home, keeper)
                     } else {
-                        hand_off_lease(home, keeper, lease_file, lock_count, index, &survivors);
+                        hand_off_lease(home, keeper, lease_file, lock_count, index, &survivors)
                     }
                 }
                 _ => release_holder(home, keeper),
+            };
+            if !ended {
+                unclean.set(true);
             }
         }
     };
@@ -2584,6 +2685,10 @@ fn launch_and_wait(
         }
         release(keeper);
         drop(locks);
+        // After the slots and the lease: nothing stays held while the event
+        // is written.
+        drop(lease);
+        drop(release_events);
         return match (launched, status) {
             // A forwarded signal can kill the child before it execs.
             (Err(launch::GoError::Exec(_) | launch::GoError::Pipe(_)), Ok(Exit::Signal(sig))) => {

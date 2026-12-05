@@ -840,25 +840,14 @@ impl Work {
 
     /// The entries of `dir`, counted. An error past the limit.
     fn list(&mut self, dir: &crate::fsat::Dir) -> io::Result<Vec<(std::ffi::OsString, u64)>> {
-        if self.exhausted {
-            return Err(io::Error::other(format!("more than {} entries", self.max)));
-        }
-        if self.max == 0 {
-            let names = dir.entries()?;
-            self.used += names.len() as u64;
-            return Ok(names);
-        }
-        let (names, over) = dir.entries_limited(self.max.saturating_sub(self.used))?;
-        self.used += names.len() as u64;
-        if over {
-            self.exhausted = true;
-            return Err(io::Error::other(format!("more than {} entries", self.max)));
-        }
+        let mut names = Vec::new();
+        self.visit_entries(dir, false, &mut |name, ino| {
+            names.push((name.to_owned(), ino));
+            Ok(())
+        })?;
         Ok(names)
     }
-}
 
-impl Work {
     /// [`Work::list`], without keeping the names: `visit` gets each entry as
     /// it is read (a wide dir is never held in memory). The same limit, and
     /// the same sticky error past it.
@@ -878,20 +867,26 @@ impl Work {
         fail_read: bool,
         visit: &mut dyn FnMut(&std::ffi::OsStr) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.visit_entries(dir, fail_read, &mut |name, _| visit(name))
+    }
+
+    fn visit_entries(
+        &mut self,
+        dir: &crate::fsat::Dir,
+        fail_read: bool,
+        visit: &mut dyn FnMut(&std::ffi::OsStr, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.exhausted {
             return Err(io::Error::other(format!("more than {} entries", self.max)));
         }
-        let remaining = if self.max == 0 {
-            u64::MAX
-        } else {
-            self.max.saturating_sub(self.used)
-        };
-        let (count, over) = dir.visit_with(remaining, fail_read, &mut |name, _| visit(name))?;
-        self.used += count;
-        if over {
-            self.exhausted = true;
-            return Err(io::Error::other(format!("more than {} entries", self.max)));
-        }
+        dir.visit_with(u64::MAX, fail_read, &mut |name, ino| {
+            self.used += 1;
+            if self.max != 0 && self.used > self.max {
+                self.exhausted = true;
+                return Err(io::Error::other(format!("more than {} entries", self.max)));
+            }
+            visit(name, ino)
+        })?;
         Ok(())
     }
 
@@ -3368,6 +3363,7 @@ impl<'w> Pass<'w> {
                 name,
                 &at,
                 self.sweep,
+                None,
                 &mut self.clean,
                 &mut *self.work,
             )?;
@@ -3418,6 +3414,7 @@ impl<'w> Pass<'w> {
         name: &std::ffi::OsStr,
         at: &Path,
         sweep: bool,
+        expected: Option<(u64, u64)>,
         clean: &mut Vec<((u64, u64), SystemTime)>,
         work: &mut Work,
     ) -> Result<crate::fsat::Dir, String> {
@@ -3435,13 +3432,22 @@ impl<'w> Pass<'w> {
         if own.ids != st.ids {
             return Err(format!("{} changed while it was opened", at.display()));
         }
+        if expected.is_some_and(|ids| own.ids != ids) {
+            return Err(format!("{} is not the dir that was checked", at.display()));
+        }
         if sweep && !clean.contains(&(own.ids, own.mtime)) {
-            let entries = work
-                .list(&child)
-                .map_err(|e| format!("{} can't be listed: {e}", at.display()))?;
-            if entries.iter().any(|(entry, _)| is_marker_name(entry)) {
+            let mut marker = false;
+            let listed = work.visit(&child, &mut |entry| {
+                if is_marker_name(entry) {
+                    marker = true;
+                    return Err(io::Error::other("a ferric target marker"));
+                }
+                Ok(())
+            });
+            if marker {
                 return Err(format!("a ferric target marker is in {}", at.display()));
             }
+            listed.map_err(|error| format!("{} can't be listed: {error}", at.display()))?;
             // Still the same dir at its name after the read.
             match base.stat(name) {
                 Ok(Some(now)) if now.ids == st.ids && now.mtime == own.mtime => {}
@@ -3481,14 +3487,22 @@ impl<'w> Pass<'w> {
             for held in &self.parents {
                 let mut owned: Option<crate::fsat::Dir> = None;
                 let mut at = self.target.clone();
-                for part in held.rel.components() {
+                for (index, part) in held.rel.components().enumerate() {
                     let std::path::Component::Normal(name) = part else {
                         return Err("not below the target".to_owned());
                     };
                     at.push(name);
                     let base = owned.as_ref().unwrap_or(&self.root);
-                    let child =
-                        Pass::step(base, name, &at, true, &mut self.clean, &mut *self.work)?;
+                    let expected = held.chain.get(index).ok_or("no saved ancestor identity")?;
+                    let child = Pass::step(
+                        base,
+                        name,
+                        &at,
+                        true,
+                        Some(*expected),
+                        &mut self.clean,
+                        &mut *self.work,
+                    )?;
                     owned = Some(child);
                 }
                 // The chain that was read ends at the kept parent.
@@ -3884,33 +3898,59 @@ pub fn apply_paced(
         // root is inside the dir, or the dir is inside its root) has its own
         // lease and `.cargo-lock`: take each lease too (exclusive, never
         // waited for) and hold it through the renames, or leave the target.
-        for other in target::list(home) {
-            let overlaps = plan
-                .items
-                .iter()
-                .any(|i| other.target.starts_with(&i.path) || i.path.starts_with(&other.target));
-            if other.id == plan.id || !overlaps {
-                continue;
-            }
-            match crate::lease::try_exclusive_briefly(home, &other.id) {
-                Ok(Some(held)) => overlap.push(held),
-                Ok(None) => {
-                    return Outcome::Skipped {
-                        reason: format!(
-                            "a build holds the lease of an overlapping target: {}",
-                            other.target.display()
-                        ),
-                    };
+        let mut overlapping: Vec<(PathBuf, String)> = Vec::new();
+        let scan = target::registry(home)
+            .and_then(|dir| {
+                work.visit(&dir, &mut |name| {
+                    if Path::new(name).extension().is_none_or(|ext| ext != "json") {
+                        return Ok(());
+                    }
+                    let other: Entry = dir
+                        .read_text(name)
+                        .and_then(|text| {
+                            let text =
+                                text.ok_or_else(|| io::Error::other("the record is gone"))?;
+                            serde_json::from_str(&text).map_err(io::Error::other)
+                        })
+                        .map_err(|error| {
+                            io::Error::other(format!("{}: {error}", name.to_string_lossy()))
+                        })?;
+                    let overlaps = plan.items.iter().any(|item| {
+                        other.target.starts_with(&item.path) || item.path.starts_with(&other.target)
+                    });
+                    if other.id != plan.id && overlaps {
+                        overlapping.push((other.target, other.id));
+                    }
+                    Ok(())
+                })
+            })
+            .and_then(|()| {
+                // The scan is complete: the leases are taken in target path
+                // order, and none is held while the registry is read.
+                overlapping.sort();
+                for (path, id) in &overlapping {
+                    match crate::lease::try_exclusive_briefly(home, id) {
+                        Ok(Some(held)) => overlap.push(held),
+                        Ok(None) => {
+                            return Err(io::Error::other(format!(
+                                "a build holds the lease of an overlapping target: {}",
+                                path.display()
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(io::Error::other(format!(
+                                "the lease of an overlapping target {}: {error}",
+                                path.display()
+                            )));
+                        }
+                    }
                 }
-                Err(error) => {
-                    return Outcome::Skipped {
-                        reason: format!(
-                            "the lease of an overlapping target {}: {error}",
-                            other.target.display()
-                        ),
-                    };
-                }
-            }
+                Ok(())
+            });
+        if let Err(error) = scan {
+            return Outcome::Skipped {
+                reason: format!("the overlap registry can't be checked: {error}"),
+            };
         }
         // (A ferric marker inside a candidate or in an ancestor dir, one not
         // registered yet, is checked by the pass in `trim`: one walk.)
@@ -4068,30 +4108,13 @@ fn delete(
     // 4.2: rename T aside, if W/target still is the planned directory (a swap
     // after the record is never moved; the record is undone).
     if !matches!(w.ids(t_name), Ok(Some((now, true))) if now == ids) {
-        entry.state = "active".to_owned();
-        entry.pending = None;
-        // (Debug builds, the contract tests: the write fails before it
-        // replaces the record, or its directory sync fails after it did.)
-        #[cfg(debug_assertions)]
-        let undone = if crate::fault::active("delete-undo-write-error") {
-            Err(io::Error::other("injected write error"))
-        } else if crate::fault::active("delete-undo-sync-error") {
-            // The writer itself fails at its directory sync, after the
-            // replacement: its error must reach this outcome.
-            crate::fsat::FAIL_NEXT_DIR_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
-            target::write_atomic_json(&registry, entry)
-        } else {
-            target::write_atomic_json(&registry, entry)
-        };
-        #[cfg(not(debug_assertions))]
-        let undone = target::write_atomic_json(&registry, entry);
         // An undo that cannot be made durable is a failure with its cause,
         // never a clean skip. The record on disk is then either the deleting
         // one (the write failed before the replacement) or the active one
         // (the replacement happened and its directory sync failed): both fit a
         // target that was never moved. A full fix, a deleting record that
         // stays authoritative until the undo is durable, is a separate change.
-        if let Err(error) = undone {
+        if let Err(error) = undo_delete(&registry, entry) {
             return Outcome::Failed {
                 error: format!(
                     "W/target isn't the planned directory at the rename, and the undo of the \
@@ -4105,9 +4128,13 @@ fn delete(
         };
     }
     if let Err(error) = w.rename_new(t_name, &aside_name) {
-        entry.state = "active".to_owned();
-        entry.pending = None;
-        let _ = target::write_atomic_json(&registry, entry);
+        if let Err(undo) = undo_delete(&registry, entry) {
+            return Outcome::Failed {
+                error: format!(
+                    "rename aside: {error}; the delete record could not be undone: {undo}"
+                ),
+            };
+        }
         return Outcome::Failed {
             error: format!("rename aside: {error}"),
         };
@@ -4133,9 +4160,14 @@ fn delete(
                     error: format!("sync the rename back: {error}"),
                 };
             }
-            entry.state = "active".to_owned();
-            entry.pending = None;
-            let _ = target::write_atomic_json(&registry, entry);
+            if let Err(error) = undo_delete(&registry, entry) {
+                return Outcome::Failed {
+                    error: format!(
+                        "the target was renamed back, but the delete record could not be \
+                         undone: {error}"
+                    ),
+                };
+            }
             let outcome = Outcome::RenamedBack { reason: why };
             emit_action(home, plan, "delete", &plan.target, 0, &outcome);
             return outcome;
@@ -4205,6 +4237,21 @@ fn delete(
     };
     emit_action(home, plan, "delete", &plan.target, plan.bytes, &outcome);
     outcome
+}
+
+fn undo_delete(registry: &Path, entry: &mut Entry) -> io::Result<()> {
+    entry.state = "active".to_owned();
+    entry.pending = None;
+    #[cfg(debug_assertions)]
+    {
+        if crate::fault::active("delete-undo-write-error") {
+            return Err(io::Error::other("injected write error"));
+        }
+        if crate::fault::active("delete-undo-sync-error") {
+            crate::fsat::FAIL_NEXT_DIR_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    target::write_atomic_json(registry, entry)
 }
 
 /// The suffix of an aside name: the pid, the time and 16 random hex digits,
@@ -6304,7 +6351,64 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{ClearFailure, Pending};
+    use super::{ClearFailure, Pass, Pending, Work};
+    use crate::fsat::Dir;
+    use std::ffi::OsStr;
+    use std::fs;
+
+    #[test]
+    fn completed_reads_count_even_when_a_listing_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for name in ["first", "second"] {
+            fs::write(root.join(name), b"").unwrap();
+        }
+        let dir = Dir::open(&root).unwrap();
+        let mut work = Work::new(2);
+        let error = work.visit_checked(&dir, true, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        work.list(&dir).expect_err("the first read used one entry");
+        let used = work.used;
+        work.visit(&dir, &mut |_| panic!("the budget is exhausted"))
+            .unwrap_err();
+        // No further entry is read or charged once the budget is spent.
+        work.list(&dir).unwrap_err();
+        assert_eq!(work.used, used);
+    }
+
+    #[test]
+    fn an_ancestor_listing_stops_at_the_first_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let base = Dir::open(&root).unwrap();
+        let marker = crate::target::MARKER;
+        let path = root.join("profile");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(marker), b"").unwrap();
+        let dir = base.child(OsStr::new("profile")).unwrap();
+        // The listing order depends on the file system: add entries until
+        // at least one is listed after the marker.
+        let reads = (0..512)
+            .find_map(|index| {
+                fs::write(path.join(format!("tail-{index}")), b"").unwrap();
+                let entries = dir.entries().unwrap();
+                let reads = entries
+                    .iter()
+                    .position(|(name, _)| name.as_os_str() == OsStr::new(marker))
+                    .unwrap()
+                    + 1;
+                (reads < entries.len()).then_some(reads)
+            })
+            .expect("an entry is listed after the marker");
+        let mut work = Work::new(reads as u64);
+        let ids = base.self_stat().unwrap().ids;
+        let mut pass = Pass::new(&root, &mut work, true, Some(ids)).unwrap();
+        let error = pass
+            .parent_of(&path.join("candidate"))
+            .expect_err("a marker vetoes the ancestor");
+        assert!(error.contains("a ferric target marker"), "{error}");
+        assert_eq!(work.used, reads as u64);
+    }
 
     #[test]
     fn lease_clear_notes_name_recovery_by_record_kind() {
