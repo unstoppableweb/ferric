@@ -275,14 +275,16 @@ pub fn run() -> ExitCode {
             Err(error) => return report_error(error),
         },
     };
-    let cfg = match Config::load(&home) {
-        Ok(cfg) => cfg,
-        Err(error) => return report_error(error),
-    };
-
-    match execute(&home, &cfg, cli.command) {
+    let sweep_worker = matches!(cli.command, Command::PruneSweep)
+        && std::env::var_os(crate::sweep::WORKER_ENV).is_some_and(|v| v == "1");
+    match Config::load(&home).and_then(|cfg| execute(&home, &cfg, cli.command)) {
         Ok(code) => code,
-        Err(error) => report_error(error),
+        Err(error) => {
+            if sweep_worker {
+                crate::sweep::failed(&home, "worker");
+            }
+            report_error(error)
+        }
     }
 }
 
@@ -676,11 +678,11 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 return Ok(ExitCode::SUCCESS);
             }
             let _ = crate::launch::make_children_waitable();
-            // One sweep at a time machine-wide, at most once an hour: else
-            // there is nothing to do.
-            let Some(_lock) = crate::sweep::claim(home)? else {
+            // The shim has recorded the attempt. Only one worker can run.
+            let Some(_lock) = crate::sweep::lock(home)? else {
                 return Ok(ExitCode::SUCCESS);
             };
+            crate::events::emit(home, "prune.sweep_claimed", serde_json::json!({}));
             // Deletion is opt-in ([prune] incremental_delete, off by
             // default): without it the worker only plans and reports.
             let apply = cfg.prune.incremental_delete;

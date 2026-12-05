@@ -9,7 +9,7 @@
 //!
 //! - **When:** `[prune] incremental_sweep` (default on, off with
 //!   `FERRIC_PRUNE_SWEEP=0`), on macOS only (where `prune --apply` runs),
-//!   and at most once an hour: the last sweep's start is recorded in
+//!   and at most once an hour: the shim records each attempt in
 //!   `$FERRIC_HOME/prune-sweep.last`.
 //! - **One at a time machine-wide:** the worker takes
 //!   `$FERRIC_HOME/prune-sweep.lock` without waiting; another sweep holds it,
@@ -30,6 +30,8 @@
 //!   (`crate::pace`; each batch is logged, event `prune.batch`). The pauses
 //!   run after the target's locks are released.
 
+use std::ffi::OsStr;
+use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -38,6 +40,7 @@ use std::time::Duration;
 use anyhow::Context as _;
 
 use crate::config::Config;
+use crate::fsat::Dir;
 use crate::home::Home;
 
 /// The hidden subcommand the shim starts.
@@ -95,22 +98,27 @@ pub fn throttle_disk_io() {
     }
 }
 
-/// Whether the last sweep started less than [`EVERY`] ago.
-fn recent(home: &Home) -> bool {
-    std::fs::symlink_metadata(home.root().join(STAMP))
-        .and_then(|m| m.modified())
-        // A stamp in the future (a clock set back) counts as recent.
-        .is_ok_and(|at| match at.elapsed() {
-            Ok(age) => age < EVERY,
-            Err(_) => true,
-        })
+fn recent(root: &Dir) -> io::Result<bool> {
+    match root.open_file(OsStr::new(STAMP), libc::O_RDONLY) {
+        Ok(stamp) => {
+            let age = stamp.metadata()?.modified()?.elapsed();
+            Ok(!age.is_ok_and(|age| age >= EVERY))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Starts the sweep worker detached, unless the sweep is off or one started
 /// less than an hour ago. Errors are reported, never fatal to the build.
 pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
-    if !enabled(cfg) || recent(home) {
+    if !enabled(cfg) {
         return;
+    }
+    match reserve(home) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(_) => return failed(home, "reserve"),
     }
     let mut command = Command::new(exe);
     command
@@ -137,17 +145,17 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
     }
     match command.spawn() {
         // Not waited on: it outlives this process and is reparented.
-        Ok(child) => crate::events::emit(
-            home,
-            "prune.sweep_started",
-            serde_json::json!({ "pid": child.id() }),
-        ),
-        Err(error) => crate::events::emit(
-            home,
-            "prune.sweep_failed",
-            serde_json::json!({ "error": error.to_string() }),
-        ),
+        Ok(_) => crate::events::emit(home, "prune.sweep_started", serde_json::json!({})),
+        Err(_) => failed(home, "spawn"),
     }
+}
+
+pub(crate) fn failed(home: &Home, stage: &'static str) {
+    crate::events::emit(
+        home,
+        "prune.sweep_failed",
+        serde_json::json!({ "stage": stage }),
+    );
 }
 
 /// The machine-wide sweep lock, taken without waiting: `None` when another
@@ -159,10 +167,13 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
 ///
 /// The lock can't be opened or taken.
 pub fn lock(home: &Home) -> anyhow::Result<Option<std::fs::File>> {
-    let root = crate::fsat::Dir::open(home.root())
-        .with_context(|| format!("open {}", home.root().display()))?;
+    let root = Dir::open(home.root()).with_context(|| format!("open {}", home.root().display()))?;
+    lock_in(&root)
+}
+
+fn lock_in(root: &Dir) -> anyhow::Result<Option<std::fs::File>> {
     let lock = root
-        .open_file(std::ffi::OsStr::new(LOCK), libc::O_RDWR | libc::O_CREAT)
+        .open_file(OsStr::new(LOCK), libc::O_RDWR | libc::O_CREAT)
         .with_context(|| format!("open {LOCK}"))?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
@@ -173,29 +184,22 @@ pub fn lock(home: &Home) -> anyhow::Result<Option<std::fs::File>> {
     }
 }
 
-/// What the worker should do now: sweep, or exit (another sweep holds the
-/// lock, or one started less than an hour ago). With the lock held, the
-/// start is recorded before the sweep runs.
-///
-/// # Errors
-///
-/// The lock or the stamp can't be opened or written.
-pub fn claim(home: &Home) -> anyhow::Result<Option<std::fs::File>> {
-    let Some(lock) = lock(home)? else {
-        return Ok(None);
-    };
-    // Checked again under the lock: two shims that both found it due start
-    // two workers, and only the first sweeps.
-    if recent(home) {
-        return Ok(None);
+fn reserve(home: &Home) -> anyhow::Result<bool> {
+    let root = Dir::open(home.root())?;
+    if recent(&root)? {
+        return Ok(false);
     }
-    let root = crate::fsat::Dir::open(home.root())
-        .with_context(|| format!("open {}", home.root().display()))?;
+    let Some(_lock) = lock_in(&root)? else {
+        return Ok(false);
+    };
+    if recent(&root)? {
+        return Ok(false);
+    }
     root.write_atomic(
-        std::ffi::OsStr::new(STAMP),
+        OsStr::new(STAMP),
         crate::events::now_ms().to_string().as_bytes(),
         false,
     )
     .with_context(|| format!("write {STAMP}"))?;
-    Ok(Some(lock))
+    Ok(true)
 }

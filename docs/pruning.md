@@ -125,12 +125,12 @@ After a heavy build, the shim starts the hidden `ferric prune-sweep` command in 
 
 The sweep does not run the live hints provider (`fleet wt hints`). It uses only `managed_roots` evidence. Leases still protect every target. The detached worker does not wait for or stop a child process of its own. It runs under these limits:
 
-- At most once an hour (`$FERRIC_HOME/prune-sweep.last`).
+- At most one attempt an hour, even if the attempt fails (`$FERRIC_HOME/prune-sweep.last`).
 - One at a time across the machine. The worker does not wait for `prune-sweep.lock`.
 - In its own session at nice 10, with no input or output. The plan-only sweep throttles disk I/O on macOS.
-- Never after a signal stops a build or a cancel ends it.
+- Never from a nested build or after a signal stops a build or a cancel ends it.
 
-The shim does not wait for the worker. The worker sends no signals. ferric does not install a LaunchAgent or another service to start it. The background sweep and `--apply` run only on macOS. To disable the sweep, set `[prune] incremental_sweep = false` or `FERRIC_PRUNE_SWEEP=0`. `prune.sweep_started` and `prune.sweep_failed` report the result of each start.
+The shim does not wait for the worker. The worker sends no signals. ferric does not install a LaunchAgent or another service to start it. The background sweep and `--apply` run only on macOS. To disable the sweep, set `[prune] incremental_sweep = false` or `FERRIC_PRUNE_SWEEP=0`. `prune.sweep_started` records a spawn. `prune.sweep_claimed` records a worker that took the lock. `prune.sweep_failed` names the stage that failed.
 
 ### Delete limits
 

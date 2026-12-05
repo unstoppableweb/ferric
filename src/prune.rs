@@ -532,26 +532,21 @@ fn managed(
     if !linked {
         return Err("not-a-linked-worktree".to_owned());
     }
-    // 3. T is exactly canonical(W)/target, a real directory (lstat). The
+    // 3. T is exactly canonical(W)/target, a directory this user owns. The
     //    incremental sweep too: a custom root (`CARGO_TARGET_DIR`) is never
     //    swept, so the sweep never reaches outside a real target root.
     if *t != w.join("target") {
         return Err("nonstandard-target".to_owned());
     }
-    if !is_real_dir(&w.join("target")) {
+    if !is_real_dir(t) {
         return Err("target-not-a-real-directory".to_owned());
     }
-    // 3a. No source at its top, and (deep) no `.git` anywhere in it.
+    crate::fsat::Dir::open(&w)
+        .and_then(|dir| dir.child_owned(std::ffi::OsStr::new("target")))
+        .map_err(|_| "target-not-an-owned-directory".to_owned())?;
+    // 3a. No source at its top.
     if exists_no_follow(&t.join("Cargo.toml")) || exists_no_follow(&t.join(".git")) {
         return Err("source".to_owned());
-    }
-    if deep {
-        walk_for_git(t)?;
-        // A bind mount on the same device escapes the walk's device check:
-        // the kernel's mount list catches it.
-        if let Some(why) = mount_reason(t) {
-            return Err(why);
-        }
     }
     // 4. Protected roots win: neither W nor T under one, and none inside T.
     for root in &cfg.protected_roots {
@@ -561,18 +556,30 @@ fn managed(
         }
     }
     // 5. Ownership evidence.
-    if let Some(hints) = hints.filter(|h| h.complete && h.fresh(now_ms()))
+    let evidence = if let Some(hints) = hints.filter(|h| h.complete && h.fresh(now_ms()))
         && let Some(listed) = hints.find(&w)
     {
-        return Ok(Evidence::Hints(listed.state));
-    }
-    if cfg.managed_roots.iter().any(|root| {
+        Evidence::Hints(listed.state)
+    } else if cfg.managed_roots.iter().any(|root| {
         let root = root.canonicalize().unwrap_or_else(|_| root.clone());
         w.starts_with(&root)
     }) {
-        return Ok(Evidence::ManagedRoots);
+        Evidence::ManagedRoots
+    } else {
+        return Err("no-ownership-evidence".to_owned());
+    };
+    if deep
+        && entry.pending.is_none()
+        && entry.state == "active"
+        && !matches!(evidence, Evidence::Hints(State::Busy | State::Failed))
+    {
+        // The mount list also finds bind mounts on the same device.
+        if let Some(why) = mount_reason(t) {
+            return Err(why);
+        }
+        walk_for_git(t)?;
     }
-    Err("no-ownership-evidence".to_owned())
+    Ok(evidence)
 }
 
 /// Fails if a `.git` exists anywhere under `t`, or if the walk can't be
