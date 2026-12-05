@@ -1728,9 +1728,9 @@ fn check_target(
             Ok(checked) => {
                 if report && !checked.standard {
                     say(format_args!(
-                        "target {} is not {}/target (one target per worktree)",
+                        "target {} is not the workspace target {}/target",
                         found.target.display(),
-                        found.worktree.display()
+                        found.workspace.display()
                     ));
                     events::emit(
                         home,

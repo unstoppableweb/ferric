@@ -25,12 +25,13 @@ use ferric::slots;
 /// outlives it: cwd `/`, executable `/bin/sleep`, and a target file open.
 /// Its survivors ignore SIGHUP: a stopped holder makes the kernel send
 /// SIGHUP to the whole build group once the shim's exit orphans it.
-const CARGO: &str = r#"if case " $* " in *" metadata "*) true ;; *) false ;; esac; then
-  echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$PWD/target\",\"build_directory\":\"$PWD/target\"}"; exit 0
+const CARGO: &str = r#"target=${CARGO_TARGET_DIR:-"$PWD/target"}
+if case " $* " in *" metadata "*) true ;; *) false ;; esac; then
+  echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$target\",\"build_directory\":\"$target\"}"; exit 0
 fi
 name=$(basename "$PWD")
 echo "start $name" >> "$LOG"
-mkdir -p "$PWD/target/debug/deps" "$PWD/target/debug/incremental"
+mkdir -p "$target/debug/deps" "$target/debug/incremental"
 if [ -n "$LINGER" ]; then
   T="$PWD/target"; touch "$T/debug/held"
   (cd / && trap '' HUP && exec sleep 30 3<"$T/debug/held") &
@@ -916,6 +917,73 @@ fn register(lab: &Lab, w: &Path, t: &Path) {
         serde_json::to_vec(&entry).unwrap(),
     )
     .unwrap();
+}
+
+#[test]
+fn workspace_target_status_does_not_set_prune_eligibility() {
+    for (envs, path, standard) in [
+        (&[][..], "crate/target", Some(true)),
+        (
+            &[("CARGO_TARGET_DIR", "../target")][..],
+            "target",
+            Some(false),
+        ),
+        (
+            &[("CARGO_TARGET_DIR", "linked-target")][..],
+            "crate/target",
+            None,
+        ),
+    ] {
+        let lab = lab(1);
+        let worktree = &lab.worktrees[0];
+        let workspace = worktree.join("crate");
+        crate_dir(&workspace);
+        let target = worktree.join(path);
+        if standard.is_none() {
+            fs::create_dir(&target).unwrap();
+            std::os::unix::fs::symlink(&target, workspace.join("linked-target")).unwrap();
+        }
+
+        let mut run = lab.build_in(&workspace, envs);
+        let exit = run.wait();
+        let stderr = run.stderr();
+        let Some(standard) = standard else {
+            assert_eq!(exit, Some(87), "{stderr}");
+            assert!(stderr.contains("the target path is a symlink"), "{stderr}");
+            assert!(ferric::target::list(&lab.sb.home()).is_empty());
+            continue;
+        };
+        assert_eq!(exit, Some(0), "{stderr}");
+        assert_eq!(events(&lab, "target.nonstandard") != 0, !standard, "{path}");
+        let out = lab
+            .sb
+            .command(common::FERRIC)
+            .arg("targets")
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let listing = String::from_utf8(out.stdout).unwrap();
+        let row = listing
+            .lines()
+            .find(|line| line.starts_with(target.to_str().unwrap()))
+            .unwrap_or_else(|| panic!("target is missing from the list: {listing}"));
+        assert_eq!(row.ends_with("nonstandard"), !standard, "{row}");
+
+        if standard {
+            let plan = lab.plan_for(&lab.cfg(), None, &target);
+            assert_eq!(
+                plan.action,
+                Action::Nothing {
+                    reason: "unmanaged (nonstandard-target)".to_owned(),
+                }
+            );
+        }
+    }
 }
 
 #[test]
