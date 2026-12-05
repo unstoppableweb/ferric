@@ -7929,7 +7929,6 @@ fn a_registry_error_is_reported_before_any_overlap_lease_is_taken() {
     // the one that is reported.
     let home = lab.sb.home();
     let registry = ferric::fsat::Dir::open_last(&home.targets_dir()).unwrap();
-    // Several, so that the order of the directory listing does not matter.
     let mut held = Vec::new();
     for index in 0..8 {
         let mut other = ferric::target::entry(&home, &lab.id(&target)).unwrap();
@@ -7942,13 +7941,23 @@ fn a_registry_error_is_reported_before_any_overlap_lease_is_taken() {
                 false,
             )
             .unwrap();
-        held.push(ferric::lease::shared(&home, &other.id, || {}).unwrap());
+        held.push((
+            other.id.clone(),
+            ferric::lease::shared(&home, &other.id, || {}).unwrap(),
+        ));
     }
-    registry
-        .write_atomic("zz-malformed.json".as_ref(), b"{}", false)
-        .unwrap();
+    // The last record in the listing order becomes the malformed one, in
+    // place: every overlapping target before it is read first.
+    let order: Vec<String> = fs::read_dir(home.targets_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("overlapping-target-") && name.ends_with(".json"))
+        .collect();
+    let last = order.last().unwrap().clone();
+    fs::write(home.targets_dir().join(&last), b"{}").unwrap();
     let report = sweep_cli(&lab, &[]);
-    assert!(report.contains("zz-malformed.json"), "{report}");
+    assert!(report.contains(&last), "{report}");
     assert!(!report.contains("a build holds the lease"), "{report}");
     assert_sweep_left_whole(&lab, &target, &all, &report);
 }

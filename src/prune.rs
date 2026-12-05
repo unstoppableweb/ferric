@@ -6263,8 +6263,12 @@ mod tests {
         let error = work.visit_checked(&dir, true, &mut |_| Ok(())).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EIO));
         work.list(&dir).expect_err("the first read used one entry");
+        let used = work.used;
         work.visit(&dir, &mut |_| panic!("the budget is exhausted"))
             .unwrap_err();
+        // No further entry is read or charged once the budget is spent.
+        work.list(&dir).unwrap_err();
+        assert_eq!(work.used, used);
     }
 
     #[test]
