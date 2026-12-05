@@ -437,7 +437,7 @@ fn a_target_whose_lease_a_build_holds_is_skipped() {
 }
 
 #[test]
-fn a_held_cargo_lock_is_skipped_and_renamed_back() {
+fn a_held_cargo_lock_stops_the_whole_target_rename() {
     let lab = lab(1);
     lab.build(0);
     let t = lab.target(0);
@@ -454,7 +454,7 @@ fn a_held_cargo_lock_is_skipped_and_renamed_back() {
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
     assert!(
-        matches!(outcome, Outcome::RenamedBack { .. }),
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
         "{outcome:?}"
     );
     assert!(
@@ -2723,7 +2723,7 @@ fn a_checkout_that_appears_in_the_copy_after_the_locks_is_kept() {
 }
 
 #[test]
-fn a_held_cargo_lock_at_depth_three_is_renamed_back() {
+fn a_held_cargo_lock_at_depth_three_stops_the_whole_target_rename() {
     // A cargo outside ferric builds a lane with a target triple:
     // `T/<lane>/<triple>/<profile>/.cargo-lock`. The prune must see it.
     let lab = lab(1);
@@ -2743,7 +2743,7 @@ fn a_held_cargo_lock_at_depth_three_is_renamed_back() {
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
     assert!(
-        matches!(outcome, Outcome::RenamedBack { .. }),
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
         "{outcome:?}"
     );
     assert!(t.join("debug").is_dir(), "deleted under a depth-3 cargo");
@@ -2772,7 +2772,7 @@ fn a_fifo_cargo_lock_never_hangs_the_pruner() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the pruner hung on a FIFO");
     assert!(
-        matches!(outcome, Outcome::RenamedBack { .. }),
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains(".cargo-lock can't be checked")),
         "{outcome:?}"
     );
     assert!(t.join("debug").is_dir());
@@ -3083,12 +3083,33 @@ fn the_sweep_skips_a_target_a_build_holds() {
     // A build holds the target's lease: skipped, nothing deleted.
     let held = ferric::lease::shared(&home, &lab.id(&t), || {}).unwrap();
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason == "a build holds the target's lease"),
+        "{outcome:?}"
+    );
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
     );
     drop(held);
+    fs::create_dir_all(home.kache_store()).unwrap();
+    let kache = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.kache_store().join("target-use.lock"))
+        .unwrap();
+    kache.lock().unwrap();
+    let outcome = sweep_apply(&lab, &cfg, &plan);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason == "a Kache build holds target-use.lock"),
+        "{outcome:?}"
+    );
+    assert!(
+        t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
+            .is_file()
+    );
+    drop(kache);
     // A cargo holds a `.cargo-lock` in the target: skipped too.
     let lock = fs::OpenOptions::new()
         .create(true)
@@ -3099,11 +3120,98 @@ fn the_sweep_skips_a_target_a_build_holds() {
     lock.lock().unwrap();
     let plan = sweep_plan(&lab, &cfg, &t);
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason == "a cargo holds a .cargo-lock"),
+        "{outcome:?}"
+    );
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
     );
+}
+
+#[test]
+fn the_sweep_leaves_a_candidate_with_a_running_executable() {
+    use std::process::Stdio;
+
+    let lab = lab(1);
+    lab.build(0);
+    let candidate = pass_target(&lab.target(0), &["debug"], 1).remove(0);
+    // A copy of this test binary: a copy of a system binary may not run.
+    let executable = candidate.join("holder");
+    fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+    let ready = lab.sb.root.join("executable-ready");
+    let mut process = lab
+        .sb
+        .command(&executable)
+        .args(["--exact", "running_executable_holder"])
+        .env("FERRIC_TEST_RUNNING_READY", &ready)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(
+        common::wait_until(Duration::from_secs(30), || ready.exists()),
+        "the copy did not start"
+    );
+    let report = sweep_cli(&lab, &[]);
+    let reason = format!("process {} runs {}", process.id(), executable.display());
+    drop(process.stdin.take());
+    assert!(process.wait().unwrap().success());
+    assert!(report.contains(&reason), "{report}");
+    assert!(executable.is_file(), "{report}");
+}
+
+#[test]
+fn running_executable_holder() {
+    let Some(ready) = std::env::var_os("FERRIC_TEST_RUNNING_READY") else {
+        return;
+    };
+    fs::write(ready, "ready").unwrap();
+    std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+}
+
+#[test]
+fn the_background_sweep_never_deletes_a_whole_target() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let whole = lab.target(0);
+    let ids = ferric::target::ids(&whole).unwrap();
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus"), (&lab.worktrees[1], "live")]);
+    assert_eq!(
+        lab.plan_for(&lab.cfg(), Some(&hints), &whole).action,
+        Action::Delete
+    );
+    let candidate = pass_target(&lab.target(1), &["debug"], 1).remove(0);
+    write_sweep_config(&lab, 0);
+    let trace = lab.sb.root.join("trace");
+    let out = lab
+        .sb
+        .command(common::FERRIC)
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(ferric::hints::FILE_ENV, write_hints(&lab, &hints))
+        .env(
+            "FERRIC_TEST_FAULT",
+            "prune-any-os,procscan-skip-uninspectable",
+        )
+        .env("FERRIC_TEST_TRACE", &trace)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !candidate.exists(),
+        "the sweep did not delete its candidate"
+    );
+    let trace = fs::read_to_string(trace).unwrap();
+    assert_eq!(ferric::target::ids(&whole), Some(ids), "{trace}");
+    assert!(!trace.contains("prune.aside-renamed"), "{trace}");
 }
 
 #[test]
@@ -6114,6 +6222,171 @@ fn a_whole_target_delete_needs_room_for_both_lock_scans() {
     // A limit for two: the delete goes on.
     let (report, _) = delete_with_limit(&lab, one * 2);
     assert!(!t.exists(), "not deleted with room for both: {report}");
+}
+
+#[test]
+fn the_sweep_checks_the_mount_table_for_each_candidate_before_renaming() {
+    let lab = lab(1);
+    lab.build(0);
+    let candidates = pass_target(&lab.target(0), &["debug"], 2);
+    let report = sweep_cli(
+        &lab,
+        &[("FERRIC_TEST_FAULT", "mount-list-error,mount-list-ok#2")],
+    );
+    assert!(candidates.iter().all(|path| path.is_dir()), "{report}");
+    assert!(report.contains("mount list can't be read"), "{report}");
+    assert!(report.contains("left alone:"), "{report}");
+}
+
+fn at_cargo_lock_pause(
+    whole: bool,
+    point: &str,
+    check: impl FnOnce(&Lab, &Path, &Path, &mut Supervised),
+) {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let candidate = pass_target(&target, &["debug"], 1).remove(0);
+    write_sweep_config(&lab, 0);
+    let lock = target.join("debug/.cargo-lock");
+    fs::write(&lock, []).unwrap();
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("{point}:{}", pauses.display());
+    let trace = lab.sb.root.join("trace");
+    let (state, args): (_, &[&str]) = if whole {
+        ("surplus", &["--apply"])
+    } else {
+        ("live", &["--incremental", "--apply"])
+    };
+    let mut prune = prune_cli(
+        &lab,
+        state,
+        args,
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+        ],
+    );
+    assert!(reached(&pauses, point), "{point}: {}", prune_out(&lab));
+    check(&lab, &lock, &pauses, &mut prune);
+    let removed = if whole { &target } else { &candidate };
+    assert!(!removed.exists(), "{}", prune_out(&lab));
+}
+
+fn assert_cargo_lock_is_held(whole: bool, point: &str) {
+    at_cargo_lock_pause(whole, point, |lab, lock, pauses, prune| {
+        let held = fs::File::open(lock).unwrap().try_lock();
+        go(pauses, point);
+        assert_eq!(prune.wait(), Some(0), "{}", prune.stderr());
+        assert!(
+            matches!(&held, Err(fs::TryLockError::WouldBlock)),
+            "{held:?}"
+        );
+        if !whole {
+            assert!(
+                fs::File::open(lock).unwrap().try_lock().is_ok(),
+                "{}",
+                prune_out(lab)
+            );
+        }
+    });
+}
+
+#[test]
+fn the_trim_holds_cargo_locks_at_the_rename() {
+    assert_cargo_lock_is_held(false, "prune.trim-renaming");
+}
+
+#[test]
+fn the_whole_target_delete_holds_cargo_locks_at_the_rename() {
+    assert_cargo_lock_is_held(true, "prune.delete-recorded");
+}
+
+#[test]
+fn cargo_lock_holder() {
+    let Some(path) = std::env::var_os("FERRIC_TEST_CARGO_LOCK_PATH") else {
+        return;
+    };
+    let ready = std::env::var_os("FERRIC_TEST_CARGO_LOCK_READY").unwrap();
+    let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+    match file.try_lock() {
+        Ok(()) => {
+            fs::write(ready, "held").unwrap();
+            std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink()).unwrap();
+        }
+        Err(fs::TryLockError::WouldBlock) => fs::write(ready, "busy").unwrap(),
+        Err(error) => panic!("cannot lock: {error}"),
+    }
+}
+
+fn assert_no_rename_under_late_cargo(whole: bool, point: &str, marker: &str) {
+    use std::process::Stdio;
+
+    at_cargo_lock_pause(whole, point, |lab, lock, pauses, prune| {
+        let ready = lab.sb.root.join("cargo-ready");
+        let mut cargo = lab
+            .sb
+            .command(std::env::current_exe().unwrap())
+            .args(["--exact", "cargo_lock_holder"])
+            .env("FERRIC_TEST_CARGO_LOCK_PATH", lock)
+            .env("FERRIC_TEST_CARGO_LOCK_READY", &ready)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready_to_check = common::wait_until(Duration::from_secs(5), || {
+            fs::metadata(&ready).is_ok_and(|meta| meta.len() > 0)
+        });
+        let state = fs::read_to_string(ready).unwrap_or_default();
+        go(pauses, point);
+        let status = prune.wait();
+        drop(cargo.stdin.take());
+        assert!(cargo.wait().unwrap().success());
+        assert!(ready_to_check, "the cargo process did not try the lock");
+        assert_eq!(status, Some(0), "{}", prune.stderr());
+        let trace = fs::read_to_string(lab.sb.root.join("trace")).unwrap();
+        assert!(state != "held" || !trace.contains(marker), "{trace}");
+        assert_eq!(state, "busy");
+    });
+}
+
+#[test]
+fn the_trim_never_renames_under_a_late_cargo_holder() {
+    assert_no_rename_under_late_cargo(false, "prune.pass-done", "prune.trim-renamed");
+}
+
+#[test]
+fn the_whole_target_delete_never_renames_under_a_late_cargo_holder() {
+    assert_no_rename_under_late_cargo(true, "prune.delete-recorded", "prune.aside-renamed");
+}
+
+#[test]
+fn a_target_with_too_many_cargo_locks_is_not_renamed() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let candidate = pass_target(&target, &["debug"], 1).remove(0);
+    for index in 0..257 {
+        let profile = target.join(format!("profile-{index}"));
+        fs::create_dir(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), []).unwrap();
+    }
+    let trace = lab.sb.root.join("trace");
+    let envs = [("FERRIC_TEST_TRACE", trace.to_str().unwrap())];
+    let report = sweep_cli(&lab, &envs);
+    assert!(candidate.is_dir(), "{report}");
+    assert!(report.contains("too many locks to hold"), "{report}");
+    let mut prune = prune_cli(&lab, "surplus", &["--apply"], &envs);
+    assert_eq!(prune.wait(), Some(0), "{}", prune.stderr());
+    let report = prune_out(&lab);
+    assert!(candidate.is_dir(), "{report}");
+    assert!(report.contains("too many locks to hold"), "{report}");
+    let trace = fs::read_to_string(trace).unwrap_or_default();
+    assert!(
+        !trace.contains("prune.trim-renamed") && !trace.contains("prune.aside-renamed"),
+        "{trace}"
+    );
 }
 
 #[test]

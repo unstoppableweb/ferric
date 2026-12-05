@@ -997,7 +997,7 @@ fn errno() -> *mut libc::c_int {
 pub fn mount_points() -> io::Result<Vec<std::path::PathBuf>> {
     // Debug builds only: a mount list that can't be read (prune fails
     // closed).
-    if crate::fault::active("mount-list-error") {
+    if crate::fault::active("mount-list-error") && !crate::fault::active("mount-list-ok") {
         return Err(io::Error::other("injected mount-list error"));
     }
     #[cfg(target_os = "macos")]
