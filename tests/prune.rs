@@ -1982,6 +1982,52 @@ fn the_checks_of_the_target_top_go_through_the_owned_directory() {
 }
 
 #[test]
+fn the_marker_is_read_once_through_the_owned_directory() {
+    // The marker changes after the target was opened, and before it is
+    // read: the plan reads what is there then, and leaves the target.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-marker");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.managed-owned:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &[],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.managed-owned"));
+    let marker = t.join(ferric::target::MARKER);
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    value["target"] = serde_json::json!("/elsewhere");
+    fs::write(&marker, serde_json::to_vec(&value).unwrap()).unwrap();
+    go(&pauses, "prune.managed-owned");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("marker-mismatch"), "{out}");
+}
+
+#[test]
+fn an_oversized_marker_is_refused() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let marker = t.join(ferric::target::MARKER);
+    let mut text = fs::read_to_string(&marker).unwrap();
+    // Still valid JSON, followed by a lot of white space.
+    text.push_str(&" ".repeat(200_000));
+    fs::write(&marker, text).unwrap();
+    let mut pruner = prune_cli(&lab, "surplus", &[], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("too large"), "{out}");
+}
+
+#[test]
 fn the_mount_list_is_read_after_the_walk_for_a_checkout() {
     // A checkout inside the target stops the plan at the walk. The mount
     // list, which is read after the walk, is not asked.

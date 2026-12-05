@@ -85,7 +85,7 @@ fn a_cancelled_build_does_not_start_a_sweep() {
         1,
         r#"if [ "$1" = build ]; then
   echo started >> "$LOG"
-  trap 'exit 143' TERM
+  trap 'exit 0' TERM
   sleep 30 &
   wait
 fi"#,
@@ -101,7 +101,9 @@ fi"#,
         sb.log_lines() == ["started"]
     }));
     run.signal(libc::SIGTERM);
-    assert_eq!(run.wait(), Some(143), "{}", run.stderr());
+    // The build exits 0 on SIGTERM: only the shim's own record of the cancel
+    // keeps the sweep from starting.
+    assert!(run.wait().is_some(), "{}", run.stderr());
     let log = fs::read_to_string(sb.home().events_path()).unwrap_or_default();
     assert!(!log.contains("prune.sweep_started"), "{log}");
     assert!(!sb.home().root().join("prune-sweep.last").exists());
@@ -330,12 +332,10 @@ fn a_worker_waits_a_short_time_for_the_sweep_lock() {
     }));
     drop(held);
     assert!(worker.wait().unwrap().success());
-    // The lock came free within the wait: the worker swept.
-    assert!(
-        fs::read_to_string(&trace)
-            .unwrap()
-            .contains("sweep.throttled")
-    );
+    // The lock came free within the wait: the worker took it and swept.
+    let text = fs::read_to_string(&trace).unwrap();
+    assert!(text.contains("sweep.sweep-lock-taken"), "{text}");
+    assert!(text.contains("sweep.throttled"), "{text}");
 }
 
 fn worker_command(
@@ -381,7 +381,76 @@ fn a_start_that_became_old_while_the_sweep_lock_was_busy_never_sweeps() {
     assert!(worker.wait().unwrap().success());
     let text = fs::read_to_string(&trace).unwrap();
     assert!(!text.contains("sweep.throttled"), "{text}");
+    // The worker for the old start never took the sweep lock.
+    assert!(!text.contains("sweep.sweep-lock-taken"), "{text}");
     assert!(!home.root().join("prune-sweep.claimed").exists());
+}
+
+#[test]
+fn a_stamp_that_ages_while_the_locks_are_taken_never_sweeps() {
+    // The start is current when the worker looks, and an hour old when it
+    // holds both locks: it does not claim, and it does not sweep.
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let trace = sb.root.join("trace");
+    let out = worker_command(&sb, "7", &trace, ",sweep-stamp-ages")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = fs::read_to_string(&trace).unwrap_or_default();
+    assert!(!text.contains("sweep.throttled"), "{text}");
+    assert!(!home.root().join("prune-sweep.claimed").exists());
+}
+
+#[test]
+fn a_second_lock_granted_after_the_deadline_is_not_used() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let trace = sb.root.join("trace");
+    let out = worker_command(&sb, "7", &trace, ",sweep-late-sweep-lock")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = fs::read_to_string(&trace).unwrap_or_default();
+    assert!(!text.contains("sweep.throttled"), "{text}");
+    assert!(!home.root().join("prune-sweep.claimed").exists());
+}
+
+#[test]
+fn the_hour_is_measured_from_the_spawn() {
+    // The sync of the stamp takes a while (injected). The stamp's time is
+    // set after it, so it is not older than the start of the worker.
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    let out = sb
+        .command(home.shim_path())
+        .arg("build")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env("FERRIC_TEST_FAULT", "prune-any-os,stamp-sync-delay")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(home.events_path()).unwrap();
+    let started = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["kind"] == "prune.sweep_started")
+        .expect("the worker was not started");
+    let started_ms = started["ts_ms"].as_u64().unwrap();
+    let stamp_ms = fs::metadata(home.root().join("prune-sweep.last"))
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(
+        stamp_ms + 500 >= started_ms,
+        "the stamp is {} ms older than the start",
+        started_ms.saturating_sub(stamp_ms)
+    );
 }
 
 #[test]
@@ -398,6 +467,8 @@ fn a_claim_that_cannot_be_synced_means_no_sweep() {
     assert!(!out.status.success(), "{out:?}");
     let text = fs::read_to_string(&trace).unwrap_or_default();
     assert!(!text.contains("sweep.throttled"), "{text}");
+    // The write was made before the sync failed.
+    assert!(home.root().join("prune-sweep.claimed").exists());
 }
 
 #[test]

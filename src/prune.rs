@@ -499,6 +499,24 @@ fn exists_no_follow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// The most bytes of a marker that are read.
+const MARKER_LIMIT: u64 = 64 * 1024;
+
+/// The text of the marker in the open target `dir` (`Ok(None)`: none), never
+/// through a symlink, and at most [`MARKER_LIMIT`] bytes: more is an error.
+fn read_marker_bounded(dir: &crate::fsat::Dir) -> io::Result<Option<String>> {
+    use std::io::Read as _;
+    let Some(file) = dir.open_existing(std::ffi::OsStr::new(target::MARKER), false)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.take(MARKER_LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MARKER_LIMIT {
+        return Err(io::Error::other("the marker is too large"));
+    }
+    Ok(Some(text))
+}
+
 /// The managed predicate (see the phase file). `deep`: also walk `T` for a
 /// `.git` anywhere (bounded, fails closed). Plans walk, outside any lock.
 /// Apply only re-checks the cheap parts.
@@ -509,13 +527,8 @@ fn managed(
     deep: bool,
 ) -> Result<Evidence, String> {
     let t = &entry.target;
-    // 1. Registered (this entry), and the marker matches canonical T.
-    match target::read_marker(t) {
-        Ok(Some(marker)) if &marker.target == t => {}
-        Ok(Some(_)) => return Err("marker-mismatch".to_owned()),
-        Ok(None) => return Err("no-marker".to_owned()),
-        Err(error) => return Err(format!("marker: {error}")),
-    }
+    // 1. Registered (this entry). (The marker is read once, below, through
+    //    the directory that was found owned.)
     if t.canonicalize().ok().as_ref() != Some(t) {
         return Err("not-canonical".to_owned());
     }
@@ -551,7 +564,7 @@ fn managed(
     crate::fault::pause("prune.managed-owned");
     // 3a. The marker, and no source at its top: read through the directory
     //     that was found owned, the one the walk below goes through.
-    match owned_dir.read_text(std::ffi::OsStr::new(target::MARKER)) {
+    match read_marker_bounded(&owned_dir) {
         Ok(Some(text)) => match serde_json::from_str::<target::Marker>(&text) {
             Ok(marker) if &marker.target == t => {}
             Ok(_) => return Err("marker-mismatch".to_owned()),
@@ -625,7 +638,7 @@ fn walk_limit() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
     {
-        return limit;
+        return limit.min(WALK_LIMIT);
     }
     WALK_LIMIT
 }

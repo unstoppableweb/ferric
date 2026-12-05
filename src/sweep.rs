@@ -173,21 +173,26 @@ fn start(home: &Home, exe: &Path) -> Result<bool, &'static str> {
     if !recent(&root).map_err(|_| "reserve")? {
         return Ok(false);
     }
-    // The hour counts from the spawn: the time of the stamp is renewed, and
-    // written to disk, before it. A stamp that can't be renewed starts
-    // nothing.
+    // The hour counts from the spawn: the stamp is written to disk, and then
+    // its time is set, just before the spawn. A stamp that can't be renewed
+    // starts nothing.
     renew(&root).map_err(|_| "reserve")?;
     // Not waited on: it outlives this process and is reparented.
     command.spawn().map(|_| true).map_err(|_| "spawn")
 }
 
 fn renew(root: &Dir) -> io::Result<()> {
+    let stamp = root.open_file(OsStr::new(STAMP), libc::O_WRONLY)?;
+    stamp.sync_all()?;
+    // Debug builds only: after the sync, the sync is slow or fails.
+    if crate::fault::active("stamp-sync-delay") {
+        std::thread::sleep(Duration::from_millis(1500));
+    }
     if crate::fault::active("stamp-sync-error") {
         return Err(io::Error::other("injected sync error"));
     }
-    let stamp = root.open_file(OsStr::new(STAMP), libc::O_WRONLY)?;
-    stamp.set_modified(std::time::SystemTime::now())?;
-    stamp.sync_all()
+    // The time is set last, and the spawn follows at once.
+    stamp.set_modified(std::time::SystemTime::now())
 }
 
 pub(crate) fn failed(home: &Home, stage: &'static str) {
@@ -319,6 +324,7 @@ pub fn decide(
         if std::time::Instant::now() >= deadline {
             return Ok(None);
         }
+        let mut sweep_busy = false;
         if let Some(stamp_lock) = lock_file(&root, STAMP_LOCK)? {
             // Debug builds only: the stamp lock is granted after the deadline.
             if crate::fault::active("sweep-late-lock") {
@@ -335,29 +341,59 @@ pub fn decide(
                 return Ok(None);
             }
             if let Some(sweep_lock) = lock_in(&root)? {
+                // Debug builds only: the sweep lock is granted after the
+                // deadline, or the stamp is an hour old by now.
+                if crate::fault::active("sweep-late-sweep-lock") {
+                    std::thread::sleep(
+                        deadline.saturating_duration_since(std::time::Instant::now())
+                            + Duration::from_millis(30),
+                    );
+                }
+                if crate::fault::active("sweep-stamp-ages") {
+                    age_stamp(&root)?;
+                }
                 if std::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                // With both locks held, the start must still be current.
+                if reserved.is_some() && !recent(&root)? {
                     return Ok(None);
                 }
                 if let Verdict::Stamp(stamp) = verdict {
                     write_claim(&root, &stamp)?;
                 }
                 drop(stamp_lock);
+                // Debug builds only: the sweep lock is held.
+                crate::fault::trace("sweep.sweep-lock-taken");
                 return Ok(Some(sweep_lock));
             }
-            // Debug builds only: the sweep lock is busy.
-            crate::fault::trace("sweep.sweep-lock-busy");
+            sweep_busy = true;
         } else {
             // Debug builds only: the stamp lock is busy.
             crate::fault::trace("sweep.stamp-lock-wait");
+        }
+        if sweep_busy {
+            // Debug builds only: the sweep lock is busy (the stamp lock was
+            // let go first).
+            crate::fault::trace("sweep.sweep-lock-busy");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
 
+/// Debug builds only: the stamp becomes two hours old.
+fn age_stamp(root: &Dir) -> anyhow::Result<()> {
+    let stamp = root.open_file(OsStr::new(STAMP), libc::O_WRONLY)?;
+    stamp.set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))?;
+    Ok(())
+}
+
 fn write_claim(root: &Dir, stamp: &[u8]) -> anyhow::Result<()> {
+    root.write_atomic(OsStr::new(CLAIMED), stamp, true)
+        .with_context(|| format!("write {CLAIMED}"))?;
+    // Debug builds only: the sync fails after it was made.
     if crate::fault::active("claim-sync-error") {
         anyhow::bail!("injected sync error");
     }
-    root.write_atomic(OsStr::new(CLAIMED), stamp, true)
-        .with_context(|| format!("write {CLAIMED}"))
+    Ok(())
 }
