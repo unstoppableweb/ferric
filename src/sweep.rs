@@ -56,6 +56,12 @@ pub const EVERY: Duration = Duration::from_secs(3600);
 
 const STAMP: &str = "prune-sweep.last";
 const LOCK: &str = "prune-sweep.lock";
+/// Held while a shim reserves a start and spawns the worker. A different file
+/// from [`LOCK`]: a second shim that looks at the stamp can't make the worker
+/// find its own lock taken.
+const STAMP_LOCK: &str = "prune-sweep.stamp.lock";
+/// The stamp that the last worker ran for.
+const CLAIMED: &str = "prune-sweep.claimed";
 
 /// Whether the sweep is on: `[prune] incremental_sweep`, unless
 /// `FERRIC_PRUNE_SWEEP=0` turns it off.
@@ -115,11 +121,12 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
     if !enabled(cfg) {
         return;
     }
-    match reserve(home) {
-        Ok(true) => {}
-        Ok(false) => return,
+    // Held until the worker is spawned: no other shim reserves meanwhile.
+    let _reservation = match reserve(home) {
+        Ok(Some(held)) => held,
+        Ok(None) => return,
         Err(_) => return failed(home, "reserve"),
-    }
+    };
     let mut command = Command::new(exe);
     command
         .arg0("ferric")
@@ -172,34 +179,77 @@ pub fn lock(home: &Home) -> anyhow::Result<Option<std::fs::File>> {
 }
 
 fn lock_in(root: &Dir) -> anyhow::Result<Option<std::fs::File>> {
+    lock_file(root, LOCK)
+}
+
+fn lock_file(root: &Dir, name: &str) -> anyhow::Result<Option<std::fs::File>> {
     let lock = root
-        .open_file(OsStr::new(LOCK), libc::O_RDWR | libc::O_CREAT)
-        .with_context(|| format!("open {LOCK}"))?;
+        .open_file(OsStr::new(name), libc::O_RDWR | libc::O_CREAT)
+        .with_context(|| format!("open {name}"))?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(error)) => {
-            Err(error).with_context(|| format!("lock {LOCK}"))
+            Err(error).with_context(|| format!("lock {name}"))
         }
     }
 }
 
-fn reserve(home: &Home) -> anyhow::Result<bool> {
+/// Records a start, if none began in the last hour. The stamp is on disk
+/// before this returns, and the returned lock stays held until the caller
+/// has spawned the worker. `None`: a start is not due, or another shim holds
+/// the reservation.
+fn reserve(home: &Home) -> anyhow::Result<Option<std::fs::File>> {
     let root = Dir::open(home.root())?;
     if recent(&root)? {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(_lock) = lock_in(&root)? else {
-        return Ok(false);
+    let Some(held) = lock_file(&root, STAMP_LOCK)? else {
+        return Ok(None);
     };
     if recent(&root)? {
-        return Ok(false);
+        return Ok(None);
     }
     root.write_atomic(
         OsStr::new(STAMP),
         crate::events::now_ms().to_string().as_bytes(),
-        false,
+        true,
     )
     .with_context(|| format!("write {STAMP}"))?;
+    Ok(Some(held))
+}
+
+fn read_small(root: &Dir, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+    match root.open_file(OsStr::new(name), libc::O_RDONLY) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(64)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("read {name}"))?;
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("open {name}")),
+    }
+}
+
+/// Whether this worker is the first to run for the current stamp. A second
+/// worker for the same stamp finds it claimed and does not sweep. The caller
+/// holds the sweep lock.
+///
+/// # Errors
+///
+/// The stamp or the claim can't be read, or the claim can't be written.
+pub fn claim(home: &Home) -> anyhow::Result<bool> {
+    let root = Dir::open(home.root())?;
+    let Some(stamp) = read_small(&root, STAMP)? else {
+        return Ok(true);
+    };
+    if read_small(&root, CLAIMED)?.is_some_and(|claimed| claimed == stamp) {
+        return Ok(false);
+    }
+    root.write_atomic(OsStr::new(CLAIMED), &stamp, false)
+        .with_context(|| format!("write {CLAIMED}"))?;
     Ok(true)
 }

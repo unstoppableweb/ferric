@@ -94,91 +94,131 @@ fn a_cancelled_build_does_not_start_a_sweep() {
     assert!(!sb.home().root().join("prune-sweep.last").exists());
 }
 
-#[cfg(test)]
-mod scratch {
-    use super::{FERRIC, Sandbox, fs, wait_until};
-    use std::time::Duration;
-
-    #[test]
-    fn a_failed_worker_counts_toward_the_hourly_limit() {
-        let sb = Sandbox::new(
-            1,
-            r#"if [ "$1" = build ] && [ "$INVALID_CONFIG" = 1 ]; then
-    printf '[' > "$FERRIC_HOME/config.toml"
+#[test]
+fn a_failed_worker_counts_toward_the_hourly_limit() {
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = build ] && [ "$INVALID_CONFIG" = 1 ]; then
+printf '[' > "$FERRIC_HOME/config.toml"
 fi"#,
-        );
-        let build = |invalid| {
-            let out = sb
-                .command(sb.home().shim_path())
-                .arg("build")
-                .env("FERRIC_PRUNE_SWEEP", "1")
-                .env("FERRIC_TEST_FAULT", "prune-any-os")
-                .env("INVALID_CONFIG", invalid)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-        };
-        build("1");
-        let home = sb.home();
-        assert!(home.root().join("prune-sweep.last").is_file());
-        let log = || fs::read_to_string(home.events_path()).unwrap();
-        assert!(wait_until(Duration::from_secs(10), || {
-            log().contains("\"kind\":\"prune.sweep_failed\"")
-        }));
-        assert!(log().contains("\"stage\":\"worker\""));
-        assert!(!log().contains("prune.sweep_claimed"));
-        sb.config("");
-        build("0");
-        assert_eq!(log().matches("\"kind\":\"prune.sweep_started\"").count(), 1);
-    }
+    );
+    let build = |invalid| {
+        let out = sb
+            .command(sb.home().shim_path())
+            .arg("build")
+            .env("FERRIC_PRUNE_SWEEP", "1")
+            .env("FERRIC_TEST_FAULT", "prune-any-os")
+            .env("INVALID_CONFIG", invalid)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    build("1");
+    let home = sb.home();
+    assert!(home.root().join("prune-sweep.last").is_file());
+    let log = || fs::read_to_string(home.events_path()).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || {
+        log().contains("\"kind\":\"prune.sweep_failed\"")
+    }));
+    assert!(log().contains("\"stage\":\"worker\""));
+    assert!(!log().contains("prune.sweep_claimed"));
+    sb.config("");
+    build("0");
+    assert_eq!(log().matches("\"kind\":\"prune.sweep_started\"").count(), 1);
+}
 
-    #[test]
-    fn only_the_lock_holder_reports_a_sweep_claim() {
-        let sb = Sandbox::new(1, "exit 0");
-        let home = sb.home();
-        let run_worker = || {
-            let out = sb
-                .command(FERRIC)
-                .arg("prune-sweep")
-                .env("FERRIC_PRUNE_SWEEP", "1")
-                .env(ferric::sweep::WORKER_ENV, "1")
-                .env("FERRIC_TEST_FAULT", "prune-any-os")
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-        };
-        let log = || fs::read_to_string(home.events_path()).unwrap_or_default();
-        let lock = ferric::sweep::lock(&home).unwrap().unwrap();
-        run_worker();
-        assert!(!log().contains("prune.sweep_claimed"));
-        drop(lock);
-        run_worker();
-        assert_eq!(log().matches("prune.sweep_claimed").count(), 1);
-        assert!(!log().contains("prune.sweep_started"));
-    }
+#[test]
+fn only_the_lock_holder_reports_a_sweep_claim() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    let run_worker = || {
+        let out = sb
+            .command(FERRIC)
+            .arg("prune-sweep")
+            .env("FERRIC_PRUNE_SWEEP", "1")
+            .env(ferric::sweep::WORKER_ENV, "1")
+            .env("FERRIC_TEST_FAULT", "prune-any-os")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    let log = || fs::read_to_string(home.events_path()).unwrap_or_default();
+    let lock = ferric::sweep::lock(&home).unwrap().unwrap();
+    run_worker();
+    assert!(!log().contains("prune.sweep_claimed"));
+    drop(lock);
+    run_worker();
+    assert_eq!(log().matches("prune.sweep_claimed").count(), 1);
+    assert!(!log().contains("prune.sweep_started"));
+}
 
-    #[test]
-    fn doctor_warns_when_the_event_log_exceeds_256_mib() {
-        let sb = Sandbox::new(1, "exit 0");
-        let file = fs::File::create(sb.home().events_path()).unwrap();
-        let limit = 256 * 1024 * 1024;
-        for (bytes, status) in [(limit, "ok"), (limit + 1, "warn")] {
-            file.set_len(bytes).unwrap();
-            let out = sb
-                .command(FERRIC)
-                .args(["doctor", "--json"])
-                .stdout(std::process::Stdio::piped())
-                .output()
-                .unwrap();
-            let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
-            let row = rows
-                .iter()
-                .find(|row| row["name"] == "events.jsonl")
-                .unwrap();
-            assert_eq!(row["status"], status);
-            assert_eq!(row["detail"], format!("{bytes} bytes"));
-        }
+#[test]
+fn doctor_warns_when_the_event_log_exceeds_256_mib() {
+    let sb = Sandbox::new(1, "exit 0");
+    let file = fs::File::create(sb.home().events_path()).unwrap();
+    let limit = 256 * 1024 * 1024;
+    for (bytes, status) in [(limit, "ok"), (limit + 1, "warn")] {
+        file.set_len(bytes).unwrap();
+        let out = sb
+            .command(FERRIC)
+            .args(["doctor", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row["name"] == "events.jsonl")
+            .unwrap();
+        assert_eq!(row["status"], status);
+        assert_eq!(row["detail"], format!("{bytes} bytes"));
     }
+}
+
+#[test]
+fn a_second_worker_for_one_reservation_does_not_sweep() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "1").unwrap();
+    let run_worker = || {
+        let out = sb
+            .command(FERRIC)
+            .arg("prune-sweep")
+            .env("FERRIC_PRUNE_SWEEP", "1")
+            .env(ferric::sweep::WORKER_ENV, "1")
+            .env("FERRIC_TEST_FAULT", "prune-any-os")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    run_worker();
+    run_worker();
+    let log = fs::read_to_string(home.events_path()).unwrap_or_default();
+    assert_eq!(log.matches("prune.sweep_claimed").count(), 1, "{log}");
+}
+
+#[test]
+fn a_shim_does_not_start_a_worker_while_another_holds_the_reservation() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    let reservation = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.root().join("prune-sweep.stamp.lock"))
+        .unwrap();
+    reservation.try_lock().unwrap();
+    let out = sb
+        .command(home.shim_path())
+        .arg("build")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env("FERRIC_TEST_FAULT", "prune-any-os")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = fs::read_to_string(home.events_path()).unwrap_or_default();
+    assert!(!log.contains("prune.sweep_"), "{log}");
+    assert!(!home.root().join("prune-sweep.last").exists());
 }
 
 #[test]

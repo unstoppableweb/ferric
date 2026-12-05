@@ -127,6 +127,7 @@ The sweep does not run the live hints provider (`fleet wt hints`). It uses only 
 
 - At most one attempt an hour, even if the attempt fails (`$FERRIC_HOME/prune-sweep.last`).
 - One at a time across the machine. The worker does not wait for `prune-sweep.lock`.
+- One worker for each hourly start. A second worker for the same start does not sweep.
 - In its own session at nice 10, with no input or output. The plan-only sweep throttles disk I/O on macOS.
 - Never from a nested build or after a signal stops a build or a cancel ends it.
 

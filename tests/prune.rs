@@ -1890,6 +1890,28 @@ fn an_unreadable_mount_list_fails_closed() {
 }
 
 #[test]
+fn the_mount_list_is_read_after_the_walk_for_a_checkout() {
+    // A checkout inside the target stops the plan at the walk. The mount
+    // list, which is read after the walk, is not asked.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::create_dir_all(t.join("debug/nested/.git")).unwrap();
+    let faults = "procscan-skip-uninspectable,mount-list-error";
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", faults)],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("source"), "{out}");
+    assert!(!out.contains("mount list can't be read"), "{out}");
+    assert!(t.join("debug").is_dir(), "{out}");
+}
+
+#[test]
 fn a_failed_git_lookup_fails_closed() {
     let lab = lab(1);
     lab.build(0);

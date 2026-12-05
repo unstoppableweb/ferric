@@ -573,11 +573,12 @@ fn managed(
         && entry.state == "active"
         && !matches!(evidence, Evidence::Hints(State::Busy | State::Failed))
     {
-        // The mount list also finds bind mounts on the same device.
+        walk_for_git(t)?;
+        // The mount list also finds bind mounts on the same device. It is
+        // read last, so a mount that appeared during the walk is seen.
         if let Some(why) = mount_reason(t) {
             return Err(why);
         }
-        walk_for_git(t)?;
     }
     Ok(evidence)
 }
