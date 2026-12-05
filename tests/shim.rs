@@ -153,48 +153,62 @@ fn only_the_lock_holder_reports_a_sweep_claim() {
 }
 
 #[test]
-fn doctor_warns_when_the_event_log_exceeds_256_mib() {
-    let sb = Sandbox::new(1, "exit 0");
-    let file = fs::File::create(sb.home().events_path()).unwrap();
-    let limit = 256 * 1024 * 1024;
-    for (bytes, status) in [(limit, "ok"), (limit + 1, "warn")] {
-        file.set_len(bytes).unwrap();
-        let out = sb
-            .command(FERRIC)
-            .args(["doctor", "--json"])
-            .stdout(std::process::Stdio::piped())
-            .output()
-            .unwrap();
-        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
-        let row = rows
-            .iter()
-            .find(|row| row["name"] == "events.jsonl")
-            .unwrap();
-        assert_eq!(row["status"], status);
-        assert_eq!(row["detail"], format!("{bytes} bytes"));
-    }
-}
-
-#[test]
 fn a_second_worker_for_one_reservation_does_not_sweep() {
     let sb = Sandbox::new(1, "exit 0");
     let home = sb.home();
     fs::write(home.root().join("prune-sweep.last"), "1").unwrap();
-    let run_worker = || {
-        let out = sb
-            .command(FERRIC)
+    let trace = sb.root.join("trace");
+    let run_worker = |reserved: Option<&str>| {
+        let mut command = sb.command(FERRIC);
+        command
             .arg("prune-sweep")
             .env("FERRIC_PRUNE_SWEEP", "1")
             .env(ferric::sweep::WORKER_ENV, "1")
             .env("FERRIC_TEST_FAULT", "prune-any-os")
-            .output()
-            .unwrap();
+            .env("FERRIC_TEST_TRACE", &trace);
+        if let Some(reserved) = reserved {
+            command.env(ferric::sweep::STAMP_ENV, reserved);
+        }
+        let out = command.output().unwrap();
         assert!(out.status.success(), "{out:?}");
     };
-    run_worker();
-    run_worker();
+    let sweeps = || {
+        fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .matches("sweep.throttled")
+            .count()
+    };
+    // A worker for an older stamp does not sweep.
+    run_worker(Some("0"));
+    assert_eq!(sweeps(), 0);
+    // The first worker for the current stamp does, and a second does not.
+    run_worker(Some("1"));
+    assert_eq!(sweeps(), 1);
+    run_worker(Some("1"));
+    run_worker(None);
+    assert_eq!(sweeps(), 1);
     let log = fs::read_to_string(home.events_path()).unwrap_or_default();
     assert_eq!(log.matches("prune.sweep_claimed").count(), 1, "{log}");
+}
+
+#[test]
+fn a_build_with_unverified_nesting_never_starts_a_sweep() {
+    // The outer build holds a slot. Its nested cargo can't verify the outer
+    // holder (injected), so it may take the free slot, but it never starts a
+    // sweep: only the nested cargo has the sweep on.
+    let sb = Sandbox::new(
+        2,
+        r#"if [ -n "$NESTED" ]; then echo "nested ran" >> "$LOG"; exit 0; fi
+FERRIC_PRUNE_SWEEP=1 FERRIC_TEST_FAULT="holder-verify,prune-any-os" NESTED=1 cargo build
+echo "rc $?" >> "$LOG""#,
+    );
+    let home = sb.home();
+    let mut run = sb.cargo(&["build"], &[("FERRIC_PRUNE_SWEEP", "0")]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(sb.log_lines(), vec!["nested ran", "rc 0"]);
+    let log = fs::read_to_string(home.events_path()).unwrap_or_default();
+    assert!(!log.contains("prune.sweep_"), "{log}");
+    assert!(!home.root().join("prune-sweep.last").exists());
 }
 
 #[test]

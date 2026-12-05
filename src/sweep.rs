@@ -51,6 +51,10 @@ pub const SUBCOMMAND: &str = "prune-sweep";
 /// sweep (a manual delete is `ferric prune --incremental --apply`).
 pub const WORKER_ENV: &str = "FERRIC_PRUNE_SWEEP_WORKER";
 
+/// The stamp that the shim wrote for the worker it starts: the worker runs
+/// only for that stamp.
+pub const STAMP_ENV: &str = "FERRIC_PRUNE_SWEEP_STAMP";
+
 /// The least time between two sweeps' starts.
 pub const EVERY: Duration = Duration::from_secs(3600);
 
@@ -122,11 +126,20 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
         return;
     }
     // Held until the worker is spawned: no other shim reserves meanwhile.
-    let _reservation = match reserve(home) {
-        Ok(Some(held)) => held,
+    let (_reservation, stamp) = match reserve(home) {
+        Ok(Some(reserved)) => reserved,
         Ok(None) => return,
         Err(_) => return failed(home, "reserve"),
     };
+    // A reservation that ran out while this shim was held up starts nothing.
+    match Dir::open(home.root())
+        .map_err(anyhow::Error::from)
+        .and_then(|root| Ok(recent(&root)?))
+    {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(_) => return failed(home, "reserve"),
+    }
     let mut command = Command::new(exe);
     command
         .arg0("ferric")
@@ -134,6 +147,7 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
         .arg(home.root())
         .arg(SUBCOMMAND)
         .env(WORKER_ENV, "1")
+        .env(STAMP_ENV, &stamp)
         .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -199,7 +213,7 @@ fn lock_file(root: &Dir, name: &str) -> anyhow::Result<Option<std::fs::File>> {
 /// before this returns, and the returned lock stays held until the caller
 /// has spawned the worker. `None`: a start is not due, or another shim holds
 /// the reservation.
-fn reserve(home: &Home) -> anyhow::Result<Option<std::fs::File>> {
+fn reserve(home: &Home) -> anyhow::Result<Option<(std::fs::File, String)>> {
     let root = Dir::open(home.root())?;
     if recent(&root)? {
         return Ok(None);
@@ -210,13 +224,10 @@ fn reserve(home: &Home) -> anyhow::Result<Option<std::fs::File>> {
     if recent(&root)? {
         return Ok(None);
     }
-    root.write_atomic(
-        OsStr::new(STAMP),
-        crate::events::now_ms().to_string().as_bytes(),
-        true,
-    )
-    .with_context(|| format!("write {STAMP}"))?;
-    Ok(Some(held))
+    let stamp = crate::events::now_ms().to_string();
+    root.write_atomic(OsStr::new(STAMP), stamp.as_bytes(), true)
+        .with_context(|| format!("write {STAMP}"))?;
+    Ok(Some((held, stamp)))
 }
 
 fn read_small(root: &Dir, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
@@ -234,16 +245,25 @@ fn read_small(root: &Dir, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Whether this worker is the first to run for the current stamp. A second
-/// worker for the same stamp finds it claimed and does not sweep. The caller
-/// holds the sweep lock.
+/// Whether this worker is the first to run for the stamp it was started for
+/// (`reserved`, from [`STAMP_ENV`]). A worker for an older stamp, or a second
+/// worker for the same stamp, does not sweep. A debug build also runs a
+/// worker that was started by hand, without a stamp. The caller holds the
+/// sweep lock.
 ///
 /// # Errors
 ///
 /// The stamp or the claim can't be read, or the claim can't be written.
-pub fn claim(home: &Home) -> anyhow::Result<bool> {
+pub fn claim(home: &Home, reserved: Option<&OsStr>) -> anyhow::Result<bool> {
     let root = Dir::open(home.root())?;
-    let Some(stamp) = read_small(&root, STAMP)? else {
+    let stamp = read_small(&root, STAMP)?;
+    match (reserved, &stamp) {
+        (Some(reserved), Some(stamp)) if reserved.as_encoded_bytes() == stamp.as_slice() => {}
+        (Some(_), _) => return Ok(false),
+        (None, _) if !cfg!(debug_assertions) => return Ok(false),
+        (None, _) => {}
+    }
+    let Some(stamp) = stamp else {
         return Ok(true);
     };
     if read_small(&root, CLAIMED)?.is_some_and(|claimed| claimed == stamp) {

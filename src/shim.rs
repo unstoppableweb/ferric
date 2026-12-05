@@ -863,6 +863,7 @@ pub fn run_with(
         layout::workspace_metadata(cwd, &args, &|key| std::env::var_os(key), &real, &probe_env)
     };
     let nested = locks.nested;
+    let nesting_unknown = locks.nesting_unknown;
     let code = launch_and_wait(
         &home,
         daemon,
@@ -935,6 +936,7 @@ pub fn run_with(
         || matches!(code, Ok(Exit::Code(c)) if c > 128);
     if heavy(&args).is_some()
         && !nested
+        && !nesting_unknown
         && !stopped
         && let Some(me) = own_exe()
     {

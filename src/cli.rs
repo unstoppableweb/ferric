@@ -682,7 +682,8 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             let Some(_lock) = crate::sweep::lock(home)? else {
                 return Ok(ExitCode::SUCCESS);
             };
-            if !crate::sweep::claim(home)? {
+            let reserved = std::env::var_os(crate::sweep::STAMP_ENV);
+            if !crate::sweep::claim(home, reserved.as_deref())? {
                 return Ok(ExitCode::SUCCESS);
             }
             crate::events::emit(home, "prune.sweep_claimed", serde_json::json!({}));
