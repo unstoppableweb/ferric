@@ -1918,6 +1918,70 @@ fn a_target_replaced_during_the_deep_check_is_left_alone() {
 }
 
 #[test]
+fn the_deep_walk_stops_at_a_depth_it_can_hold() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let mut deep = t.join("debug/deep");
+    for _ in 0..170 {
+        deep.push("d");
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let report = sweep_cli(&lab, &[]);
+    assert!(report.contains("walk-too-deep"), "{report}");
+    assert!(t.join("debug").is_dir(), "{report}");
+}
+
+#[test]
+fn the_deep_walk_budget_counts_the_entries_that_are_listed() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // Ten levels of three entries: the pending names of every level on the
+    // path count at once.
+    let mut level = t.join("debug/wide");
+    for _ in 0..10 {
+        fs::create_dir_all(level.join("next")).unwrap();
+        fs::write(level.join("a"), b"").unwrap();
+        fs::write(level.join("b"), b"").unwrap();
+        level.push("next");
+    }
+    let report = sweep_cli(&lab, &[("FERRIC_TEST_WALK_LIMIT", "25")]);
+    assert!(report.contains("walk-too-large"), "{report}");
+    assert!(t.join("debug").is_dir(), "{report}");
+}
+
+#[test]
+fn the_checks_of_the_target_top_go_through_the_owned_directory() {
+    // The target is swapped for a directory with a source file: the plan
+    // reads the directory that it checked, and reports the change.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-owned");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.managed-owned:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &[],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.managed-owned"));
+    fs::rename(&t, lab.sb.root.join("replaced-target")).unwrap();
+    fs::create_dir(&t).unwrap();
+    fs::write(t.join("Cargo.toml"), b"").unwrap();
+    go(&pauses, "prune.managed-owned");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("target-changed-during-the-check"), "{out}");
+    assert!(!out.contains("\"source\""), "{out}");
+}
+
+#[test]
 fn the_mount_list_is_read_after_the_walk_for_a_checkout() {
     // A checkout inside the target stops the plan at the walk. The mount
     // list, which is read after the walk, is not asked.

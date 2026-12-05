@@ -678,19 +678,13 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 return Ok(ExitCode::SUCCESS);
             }
             let _ = crate::launch::make_children_waitable();
-            // A worker for an old start never takes the sweep lock.
+            // One step: the start is current, and the sweep lock is held.
             let reserved = std::env::var_os(crate::sweep::STAMP_ENV);
-            if !crate::sweep::current(home, reserved.as_deref())? {
-                return Ok(ExitCode::SUCCESS);
-            }
-            // The shim has recorded the attempt. Only one worker can run.
-            let Some(_lock) = crate::sweep::lock_within(home, std::time::Duration::from_secs(2))?
+            let Some(_lock) =
+                crate::sweep::decide(home, reserved.as_deref(), std::time::Duration::from_secs(2))?
             else {
                 return Ok(ExitCode::SUCCESS);
             };
-            if !crate::sweep::claim(home, reserved.as_deref())? {
-                return Ok(ExitCode::SUCCESS);
-            }
             crate::events::emit(home, "prune.sweep_claimed", serde_json::json!({}));
             // Deletion is opt-in ([prune] incremental_delete, off by
             // default): without it the worker only plans and reports.

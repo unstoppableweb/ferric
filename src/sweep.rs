@@ -125,11 +125,23 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
     if !enabled(cfg) {
         return;
     }
-    // Held until the worker is spawned: no other shim reserves meanwhile.
-    let (reservation, stamp) = match reserve(home) {
+    // Everything that holds the stamp lock is in `start`: the lock is free
+    // before anything is logged.
+    match start(home, exe) {
+        Ok(true) => crate::events::emit(home, "prune.sweep_started", serde_json::json!({})),
+        Ok(false) => {}
+        Err(stage) => failed(home, stage),
+    }
+}
+
+/// Reserves a start and spawns the worker, with the stamp lock held from the
+/// reservation to the spawn. `Ok(false)`: no start is due. `Err`: the stage
+/// that failed.
+fn start(home: &Home, exe: &Path) -> Result<bool, &'static str> {
+    let (_reservation, stamp) = match reserve(home) {
         Ok(Some(reserved)) => reserved,
-        Ok(None) => return,
-        Err(_) => return failed(home, "reserve"),
+        Ok(None) => return Ok(false),
+        Err(_) => return Err("reserve"),
     };
     let mut command = Command::new(exe);
     command
@@ -157,27 +169,25 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
     }
     // A reservation that ran out while this shim was held up starts nothing.
     // The last check before the spawn.
-    let root = match Dir::open(home.root()) {
-        Ok(root) if recent(&root).unwrap_or(false) => root,
-        Ok(_) => return,
-        Err(_) => return failed(home, "reserve"),
-    };
-    // The hour counts from the spawn: the time of the stamp is renewed
-    // before it. A stamp that can't be renewed starts nothing.
-    let renewed = root
-        .open_file(OsStr::new(STAMP), libc::O_WRONLY)
-        .and_then(|stamp_file| stamp_file.set_modified(std::time::SystemTime::now()));
-    if renewed.is_err() {
-        return failed(home, "reserve");
+    let root = Dir::open(home.root()).map_err(|_| "reserve")?;
+    if !recent(&root).map_err(|_| "reserve")? {
+        return Ok(false);
     }
-    let spawned = command.spawn();
-    // The worker waits for this lock: it is free before anything is logged.
-    drop(reservation);
-    match spawned {
-        // Not waited on: it outlives this process and is reparented.
-        Ok(_) => crate::events::emit(home, "prune.sweep_started", serde_json::json!({})),
-        Err(_) => failed(home, "spawn"),
+    // The hour counts from the spawn: the time of the stamp is renewed, and
+    // written to disk, before it. A stamp that can't be renewed starts
+    // nothing.
+    renew(&root).map_err(|_| "reserve")?;
+    // Not waited on: it outlives this process and is reparented.
+    command.spawn().map(|_| true).map_err(|_| "spawn")
+}
+
+fn renew(root: &Dir) -> io::Result<()> {
+    if crate::fault::active("stamp-sync-error") {
+        return Err(io::Error::other("injected sync error"));
     }
+    let stamp = root.open_file(OsStr::new(STAMP), libc::O_WRONLY)?;
+    stamp.set_modified(std::time::SystemTime::now())?;
+    stamp.sync_all()
 }
 
 pub(crate) fn failed(home: &Home, stage: &'static str) {
@@ -199,27 +209,6 @@ pub(crate) fn failed(home: &Home, stage: &'static str) {
 pub fn lock(home: &Home) -> anyhow::Result<Option<std::fs::File>> {
     let root = Dir::open(home.root()).with_context(|| format!("open {}", home.root().display()))?;
     lock_in(&root)
-}
-
-/// [`lock`], waiting at most `wait` for the lock. The worker uses it so that
-/// a worker for an old start, which holds the lock only until it sees that
-/// its start is old, does not make the worker of the current start exit.
-///
-/// # Errors
-///
-/// The lock can't be opened or taken.
-pub fn lock_within(home: &Home, wait: Duration) -> anyhow::Result<Option<std::fs::File>> {
-    let root = Dir::open(home.root()).with_context(|| format!("open {}", home.root().display()))?;
-    let deadline = std::time::Instant::now() + wait;
-    loop {
-        if let Some(held) = lock_in(&root)? {
-            return Ok(Some(held));
-        }
-        if std::time::Instant::now() >= deadline {
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 fn lock_in(root: &Dir) -> anyhow::Result<Option<std::fs::File>> {
@@ -305,51 +294,70 @@ fn verdict(root: &Dir, reserved: Option<&OsStr>) -> anyhow::Result<Verdict> {
     Ok(Verdict::Stamp(stamp))
 }
 
-/// Whether this worker's start is still the current one and is not claimed.
-/// The worker asks before it takes the sweep lock, so a worker for an old
-/// start never holds that lock. It waits at most 2 s for the stamp lock.
+/// The worker's decision, in one step: whether it sweeps, and the sweep lock
+/// if it does. Within `wait` (one monotonic deadline), it takes the stamp
+/// lock, and holding only that, checks that its start is current (not older
+/// than an hour, not claimed) and tries the sweep lock without waiting. If
+/// the sweep lock is busy, it lets go of both, waits a little and tries
+/// again. With both, it writes its claim to disk, lets go of the stamp lock
+/// and returns the sweep lock. A worker for an old start never touches the
+/// sweep lock, and nothing waits while a lock is held. A lock that is
+/// granted after the deadline is not used.
 ///
 /// # Errors
 ///
-/// The stamp or the claim can't be read.
-pub fn current(home: &Home, reserved: Option<&OsStr>) -> anyhow::Result<bool> {
+/// A lock or the stamp can't be opened or read, or the claim can't be
+/// written.
+pub fn decide(
+    home: &Home,
+    reserved: Option<&OsStr>,
+    wait: Duration,
+) -> anyhow::Result<Option<std::fs::File>> {
     let root = Dir::open(home.root())?;
-    let mut held = None;
-    for _ in 0..40 {
-        held = lock_file(&root, STAMP_LOCK)?;
-        if held.is_some() {
-            break;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
         }
-        // Debug builds only: the worker waits for the stamp lock.
-        crate::fault::trace("sweep.stamp-lock-wait");
+        if let Some(stamp_lock) = lock_file(&root, STAMP_LOCK)? {
+            // Debug builds only: the stamp lock is granted after the deadline.
+            if crate::fault::active("sweep-late-lock") {
+                std::thread::sleep(
+                    deadline.saturating_duration_since(std::time::Instant::now())
+                        + Duration::from_millis(30),
+                );
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            let verdict = verdict(&root, reserved)?;
+            if matches!(verdict, Verdict::No) {
+                return Ok(None);
+            }
+            if let Some(sweep_lock) = lock_in(&root)? {
+                if std::time::Instant::now() >= deadline {
+                    return Ok(None);
+                }
+                if let Verdict::Stamp(stamp) = verdict {
+                    write_claim(&root, &stamp)?;
+                }
+                drop(stamp_lock);
+                return Ok(Some(sweep_lock));
+            }
+            // Debug builds only: the sweep lock is busy.
+            crate::fault::trace("sweep.sweep-lock-busy");
+        } else {
+            // Debug builds only: the stamp lock is busy.
+            crate::fault::trace("sweep.stamp-lock-wait");
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
-    let Some(_stamp_lock) = held else {
-        return Ok(false);
-    };
-    Ok(!matches!(verdict(&root, reserved)?, Verdict::No))
 }
 
-/// Whether this worker is the first to run for the stamp it was started for
-/// (`reserved`, from [`STAMP_ENV`]), and records its claim. A worker for an
-/// older stamp, or a second worker for the same stamp, does not sweep. The
-/// caller holds the sweep lock, so this does not wait for the stamp lock.
-///
-/// # Errors
-///
-/// The stamp or the claim can't be read, or the claim can't be written.
-pub fn claim(home: &Home, reserved: Option<&OsStr>) -> anyhow::Result<bool> {
-    let root = Dir::open(home.root())?;
-    let Some(_stamp_lock) = lock_file(&root, STAMP_LOCK)? else {
-        return Ok(false);
-    };
-    match verdict(&root, reserved)? {
-        Verdict::No => Ok(false),
-        Verdict::Free => Ok(true),
-        Verdict::Stamp(stamp) => {
-            root.write_atomic(OsStr::new(CLAIMED), &stamp, false)
-                .with_context(|| format!("write {CLAIMED}"))?;
-            Ok(true)
-        }
+fn write_claim(root: &Dir, stamp: &[u8]) -> anyhow::Result<()> {
+    if crate::fault::active("claim-sync-error") {
+        anyhow::bail!("injected sync error");
     }
+    root.write_atomic(OsStr::new(CLAIMED), stamp, true)
+        .with_context(|| format!("write {CLAIMED}"))
 }

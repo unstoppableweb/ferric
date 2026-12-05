@@ -548,9 +548,22 @@ fn managed(
     };
     let (owned_dir, owned_ids) =
         owned_target().map_err(|_| "target-not-an-owned-directory".to_owned())?;
-    // 3a. No source at its top.
-    if exists_no_follow(&t.join("Cargo.toml")) || exists_no_follow(&t.join(".git")) {
-        return Err("source".to_owned());
+    crate::fault::pause("prune.managed-owned");
+    // 3a. The marker, and no source at its top: read through the directory
+    //     that was found owned, the one the walk below goes through.
+    match owned_dir.read_text(std::ffi::OsStr::new(target::MARKER)) {
+        Ok(Some(text)) => match serde_json::from_str::<target::Marker>(&text) {
+            Ok(marker) if &marker.target == t => {}
+            Ok(_) => return Err("marker-mismatch".to_owned()),
+            Err(error) => return Err(format!("marker: {error}")),
+        },
+        Ok(None) => return Err("no-marker".to_owned()),
+        Err(error) => return Err(format!("marker: {error}")),
+    }
+    for name in ["Cargo.toml", ".git"] {
+        if !matches!(owned_dir.stat(std::ffi::OsStr::new(name)), Ok(None)) {
+            return Err("source".to_owned());
+        }
     }
     // 4. Protected roots win: neither W nor T under one, and none inside T.
     for root in &cfg.protected_roots {
@@ -601,10 +614,26 @@ fn walk_for_git(t: &Path) -> Result<(), String> {
     walk_dir_for_git(&root, t)
 }
 
+/// The most directories that the deep walk keeps open at once (its depth).
+const WALK_DEPTH: usize = 160;
+
+/// The walk's entry budget. (Debug builds, the contract tests:
+/// `FERRIC_TEST_WALK_LIMIT` makes it small.)
+fn walk_limit() -> usize {
+    #[cfg(debug_assertions)]
+    if let Some(limit) = std::env::var("FERRIC_TEST_WALK_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        return limit;
+    }
+    WALK_LIMIT
+}
+
 /// [`walk_for_git`] through the open directory `root` (`shown` is its path
 /// for messages): every directory below it is opened through its parent's
 /// descriptor, never by path. Only the directories on the current path stay
-/// open.
+/// open, and no more than [`WALK_DEPTH`] of them.
 fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String> {
     struct Frame {
         dir: Option<crate::fsat::Dir>,
@@ -613,11 +642,13 @@ fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String>
     }
     // `.git` looked up through the file system, in every directory: on a
     // case-insensitive volume this also finds `.GIT`. Only a clear "not
-    // found" passes. Any other error fails closed. Then the entries.
+    // found" passes. Any other error fails closed. Then the entries: they
+    // are charged to the shared budget when they are listed, all at once.
     fn enter(
         dir: &crate::fsat::Dir,
         path: &Path,
-        left: usize,
+        listed: &mut usize,
+        limit: usize,
     ) -> Result<Vec<std::ffi::OsString>, String> {
         let lookup = if crate::fault::active("git-lookup-error") {
             Err(io::Error::other("injected lookup error"))
@@ -629,15 +660,15 @@ fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String>
             Ok(None) => {}
             Err(e) => return Err(format!("walk {}: {e}", path.display())),
         }
-        // At most what is left of the walk's budget is read and kept.
         let mut names = Vec::new();
         let (_, over) = dir
-            .visit_limited(left as u64, &mut |name, _| {
+            .visit_limited(limit.saturating_sub(*listed) as u64, &mut |name, _| {
                 names.push(name.to_owned());
                 Ok(())
             })
             .map_err(|e| format!("walk {}: {e}", path.display()))?;
-        if over {
+        *listed += names.len();
+        if over || *listed > limit || crate::fault::active("walk-too-large") {
             return Err("walk-too-large".to_owned());
         }
         Ok(names)
@@ -647,21 +678,20 @@ fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String>
         .map_err(|e| format!("walk {}: {e}", shown.display()))?
         .ids
         .0;
-    let mut seen = 0usize;
+    let limit = walk_limit();
+    let mut listed = 0usize;
     let mut stack = vec![Frame {
         dir: None,
-        names: enter(root, shown, WALK_LIMIT)?.into_iter(),
+        names: enter(root, shown, &mut listed, limit)?.into_iter(),
         path: shown.to_path_buf(),
     }];
+    let mut depth = 1usize;
     while let Some(frame) = stack.last_mut() {
         let Some(name) = frame.names.next() else {
             stack.pop();
+            depth -= 1;
             continue;
         };
-        seen += 1;
-        if seen > WALK_LIMIT || crate::fault::active("walk-too-large") {
-            return Err("walk-too-large".to_owned());
-        }
         let dir = frame.dir.as_ref().unwrap_or(root);
         let child_path = frame.path.join(&name);
         let st = dir
@@ -673,13 +703,18 @@ fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String>
             return Err("mount-point".to_owned());
         }
         if st.is_dir && !st.is_link {
+            // Fails closed before the next descriptor is opened.
+            if depth >= WALK_DEPTH {
+                return Err("walk-too-deep".to_owned());
+            }
             let child = dir
                 .child(&name)
                 .map_err(|e| format!("walk {}: {e}", child_path.display()))?;
             if child.self_stat().map(|s| s.ids).ok() != Some(st.ids) {
                 return Err(format!("walk {}: it changed", child_path.display()));
             }
-            let names = enter(&child, &child_path, WALK_LIMIT.saturating_sub(seen))?.into_iter();
+            let names = enter(&child, &child_path, &mut listed, limit)?.into_iter();
+            depth += 1;
             stack.push(Frame {
                 dir: Some(child),
                 names,

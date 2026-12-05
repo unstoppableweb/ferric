@@ -1621,7 +1621,7 @@ fn admit_classes(
         if still {
             seed.class = Some(class);
             let mut held = held;
-            held.nesting_unknown = unknown.is_some();
+            held.nesting_unknown |= unknown.is_some();
             return Ok(held);
         }
         drop(held);
@@ -1825,6 +1825,9 @@ fn acquire(
             };
             match decided {
                 slots::Admit::Owned(owned) => {
+                    // The scan that granted this slot carries its own
+                    // uncertainty about nesting.
+                    held.nesting_unknown |= owned.unknown.is_some();
                     events::emit(
                         home,
                         "slot.acquired",
@@ -2417,7 +2420,6 @@ fn launch_and_wait(
         // a watchdog or Kache retry replaces the status: a later clean
         // attempt must not hide that a signal stopped the build.
         if cancelled
-            || crate::fault::active("build-cancel-observed")
             || matches!(&status, Ok(Exit::Signal(_)))
             || matches!(&status, Ok(Exit::Code(code)) if *code > 128)
         {
