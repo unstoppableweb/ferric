@@ -1016,7 +1016,7 @@ pub fn observe_for_tests(path: &Path, old: &Entry, new: &Entry) -> Observed {
 }
 
 /// The registry directory (`targets/`), opened as shared state.
-fn registry(home: &Home) -> io::Result<crate::fsat::Dir> {
+pub(crate) fn registry(home: &Home) -> io::Result<crate::fsat::Dir> {
     crate::fsat::Dir::open_last(&home.targets_dir())
 }
 
