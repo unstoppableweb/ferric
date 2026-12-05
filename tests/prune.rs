@@ -2928,6 +2928,47 @@ fn an_occupied_aside_name_stops_the_delete() {
 }
 
 #[test]
+fn a_delete_undo_write_failure_reports_the_error_and_keeps_the_record() {
+    for rename_back in [false, true] {
+        let lab = lab(1);
+        lab.build(0);
+        let target = lab.target(0);
+        let aside = lab.worktrees[0].join(".target.ferric-removing-fixed");
+        let pauses = lab.sb.root.join("pauses-undo");
+        fs::create_dir(&pauses).unwrap();
+        let spec = format!("prune.renamed:{}", pauses.display());
+        if !rename_back {
+            fs::create_dir(&aside).unwrap();
+        }
+        let mut pruner = prune_cli(
+            &lab,
+            "surplus",
+            &["--apply"],
+            &[
+                ("FERRIC_TEST_PAUSE", &spec),
+                (
+                    "FERRIC_TEST_FAULT",
+                    "procscan-skip-uninspectable,aside-fixed-name,delete-undo-write-error",
+                ),
+            ],
+        );
+        if rename_back {
+            assert!(reached(&pauses, "prune.renamed"));
+            fs::write(aside.join("Cargo.toml"), b"").unwrap();
+            go(&pauses, "prune.renamed");
+        }
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        let report = prune_out(&lab);
+        assert!(report.contains("\"failed\""), "{report}");
+        assert!(report.contains("injected write error"), "{report}");
+        assert!(target.join("debug").is_dir(), "{report}");
+        let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&target)).unwrap();
+        assert_eq!(entry.state, "deleting", "{report}");
+        assert!(entry.pending.is_some(), "{report}");
+    }
+}
+
+#[test]
 fn a_brief_hold_of_kaches_lock_doesnt_skip_the_prune() {
     // Kache's `target-use.lock` is held for a few milliseconds (a child that
     // a fork gave a copy of it, until it execs). That is no Kache build: the
@@ -5834,6 +5875,49 @@ fn a_parent_swapped_during_the_final_marker_reads_is_found_before_the_record() {
 }
 
 #[test]
+fn an_ancestor_must_match_while_its_markers_are_read() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let all = pass_target(&target, &["debug"], 1);
+    write_sweep_config(&lab, 0);
+    let pauses = lab.sb.root.join("pauses-ancestor");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!(
+        "prune.finish-candidates:{},prune.finish-reads:{}",
+        pauses.display(),
+        pauses.display()
+    );
+    let debug = target.join("debug");
+    let original = target.join("debug-original");
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--incremental", "--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(reached(&pauses, "prune.finish-candidates"));
+    fs::rename(&debug, &original).unwrap();
+    fs::create_dir(&debug).unwrap();
+    fs::rename(original.join("incremental"), debug.join("incremental")).unwrap();
+    go(&pauses, "prune.finish-candidates");
+    assert!(common::wait_until(Duration::from_secs(10), || {
+        pauses.join("prune.finish-reads.reached").exists() || pruner.exited().is_some()
+    }));
+    fs::rename(debug.join("incremental"), original.join("incremental")).unwrap();
+    fs::rename(&debug, target.join("debug-replacement")).unwrap();
+    fs::rename(&original, &debug).unwrap();
+    go(&pauses, "prune.finish-reads");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_sweep_left_whole(&lab, &target, &all, &report);
+    assert!(
+        report.contains("is not the dir that was checked"),
+        "{report}"
+    );
+}
+
+#[test]
 fn an_aged_regular_file_is_still_trimmed_after_the_final_marker_read() {
     let lab = lab(1);
     lab.build(0);
@@ -7799,6 +7883,30 @@ fn an_ancestor_target_with_a_held_lease_leaves_the_target() {
         "{:?}",
         again.action
     );
+}
+
+#[test]
+fn the_overlap_registry_walk_is_bounded_and_fails_closed() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let all = pass_target(&target, &["debug"], 1);
+    let registry = ferric::fsat::Dir::open_last(&lab.sb.home().targets_dir()).unwrap();
+    for index in 0..64 {
+        let name = format!("extra-{index}.use");
+        registry.write_atomic(name.as_ref(), b"", false).unwrap();
+    }
+    let report = sweep_cli(&lab, &[("FERRIC_TEST_WORK_LIMIT", "64")]);
+    assert!(report.contains("overlap"), "{report}");
+    assert!(report.contains("more than 64 entries"), "{report}");
+    assert_sweep_left_whole(&lab, &target, &all, &report);
+
+    registry
+        .write_atomic("unreadable.json".as_ref(), b"\xff", false)
+        .unwrap();
+    let report = sweep_cli(&lab, &[]);
+    assert!(report.contains("unreadable.json"), "{report}");
+    assert_sweep_left_whole(&lab, &target, &all, &report);
 }
 
 #[test]
