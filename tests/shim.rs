@@ -243,7 +243,11 @@ fn a_worker_does_not_claim_while_a_shim_holds_the_reservation() {
     reservation.try_lock().unwrap();
     let trace = sb.root.join("trace");
     run_sweep_worker(&sb, "7", &trace);
-    assert!(!trace.exists());
+    assert!(
+        !fs::read_to_string(&trace)
+            .unwrap_or_default()
+            .contains("sweep.throttled")
+    );
     drop(reservation);
     run_sweep_worker(&sb, "7", &trace);
     assert!(
@@ -265,6 +269,7 @@ fn a_worker_for_an_old_start_never_holds_the_sweep_lock() {
         .open(home.root().join("prune-sweep.stamp.lock"))
         .unwrap();
     reservation.try_lock().unwrap();
+    let trace = sb.root.join("trace");
     // The worker is for another start, and it waits for the stamp lock.
     let mut worker = sb
         .command(FERRIC)
@@ -272,14 +277,49 @@ fn a_worker_for_an_old_start_never_holds_the_sweep_lock() {
         .env("FERRIC_PRUNE_SWEEP", "1")
         .env(ferric::sweep::WORKER_ENV, "1")
         .env(ferric::sweep::STAMP_ENV, "7")
+        .env("FERRIC_TEST_FAULT", "prune-any-os")
+        .env("FERRIC_TEST_TRACE", &trace)
         .spawn()
         .unwrap();
-    std::thread::sleep(Duration::from_millis(600));
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            fs::read_to_string(&trace).is_ok_and(|text| text.contains("sweep.stamp-lock-wait"))
+        }),
+        "the worker did not wait for the stamp lock"
+    );
     // The sweep lock is free meanwhile: a worker for the current start can
     // take it.
     assert!(ferric::sweep::lock(&home).unwrap().is_some());
     drop(reservation);
     assert!(worker.wait().unwrap().success());
+}
+
+#[test]
+fn a_worker_waits_a_short_time_for_the_sweep_lock() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let held = ferric::sweep::lock(&home).unwrap().unwrap();
+    let trace = sb.root.join("trace");
+    let mut worker = sb
+        .command(FERRIC)
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(ferric::sweep::STAMP_ENV, "7")
+        .env("FERRIC_TEST_FAULT", "prune-any-os")
+        .env("FERRIC_TEST_TRACE", &trace)
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    drop(held);
+    assert!(worker.wait().unwrap().success());
+    // The lock came free within the wait: the worker swept.
+    assert!(
+        fs::read_to_string(&trace)
+            .unwrap()
+            .contains("sweep.throttled")
+    );
 }
 
 #[test]

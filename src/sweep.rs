@@ -126,7 +126,7 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
         return;
     }
     // Held until the worker is spawned: no other shim reserves meanwhile.
-    let (_reservation, stamp) = match reserve(home) {
+    let (reservation, stamp) = match reserve(home) {
         Ok(Some(reserved)) => reserved,
         Ok(None) => return,
         Err(_) => return failed(home, "reserve"),
@@ -162,15 +162,20 @@ pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
         Ok(_) => return,
         Err(_) => return failed(home, "reserve"),
     };
-    match command.spawn() {
+    // The hour counts from the spawn: the time of the stamp is renewed
+    // before it. A stamp that can't be renewed starts nothing.
+    let renewed = root
+        .open_file(OsStr::new(STAMP), libc::O_WRONLY)
+        .and_then(|stamp_file| stamp_file.set_modified(std::time::SystemTime::now()));
+    if renewed.is_err() {
+        return failed(home, "reserve");
+    }
+    let spawned = command.spawn();
+    // The worker waits for this lock: it is free before anything is logged.
+    drop(reservation);
+    match spawned {
         // Not waited on: it outlives this process and is reparented.
-        Ok(_) => {
-            // The hour counts from the spawn.
-            if let Ok(stamp_file) = root.open_file(OsStr::new(STAMP), libc::O_WRONLY) {
-                let _ = stamp_file.set_modified(std::time::SystemTime::now());
-            }
-            crate::events::emit(home, "prune.sweep_started", serde_json::json!({}));
-        }
+        Ok(_) => crate::events::emit(home, "prune.sweep_started", serde_json::json!({})),
         Err(_) => failed(home, "spawn"),
     }
 }
@@ -194,6 +199,27 @@ pub(crate) fn failed(home: &Home, stage: &'static str) {
 pub fn lock(home: &Home) -> anyhow::Result<Option<std::fs::File>> {
     let root = Dir::open(home.root()).with_context(|| format!("open {}", home.root().display()))?;
     lock_in(&root)
+}
+
+/// [`lock`], waiting at most `wait` for the lock. The worker uses it so that
+/// a worker for an old start, which holds the lock only until it sees that
+/// its start is old, does not make the worker of the current start exit.
+///
+/// # Errors
+///
+/// The lock can't be opened or taken.
+pub fn lock_within(home: &Home, wait: Duration) -> anyhow::Result<Option<std::fs::File>> {
+    let root = Dir::open(home.root()).with_context(|| format!("open {}", home.root().display()))?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if let Some(held) = lock_in(&root)? {
+            return Ok(Some(held));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn lock_in(root: &Dir) -> anyhow::Result<Option<std::fs::File>> {
@@ -294,6 +320,8 @@ pub fn current(home: &Home, reserved: Option<&OsStr>) -> anyhow::Result<bool> {
         if held.is_some() {
             break;
         }
+        // Debug builds only: the worker waits for the stamp lock.
+        crate::fault::trace("sweep.stamp-lock-wait");
         std::thread::sleep(Duration::from_millis(50));
     }
     let Some(_stamp_lock) = held else {

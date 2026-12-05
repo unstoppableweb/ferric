@@ -684,7 +684,8 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 return Ok(ExitCode::SUCCESS);
             }
             // The shim has recorded the attempt. Only one worker can run.
-            let Some(_lock) = crate::sweep::lock(home)? else {
+            let Some(_lock) = crate::sweep::lock_within(home, std::time::Duration::from_secs(2))?
+            else {
                 return Ok(ExitCode::SUCCESS);
             };
             if !crate::sweep::claim(home, reserved.as_deref())? {

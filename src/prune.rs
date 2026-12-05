@@ -614,7 +614,11 @@ fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String>
     // `.git` looked up through the file system, in every directory: on a
     // case-insensitive volume this also finds `.GIT`. Only a clear "not
     // found" passes. Any other error fails closed. Then the entries.
-    fn enter(dir: &crate::fsat::Dir, path: &Path) -> Result<Vec<std::ffi::OsString>, String> {
+    fn enter(
+        dir: &crate::fsat::Dir,
+        path: &Path,
+        left: usize,
+    ) -> Result<Vec<std::ffi::OsString>, String> {
         let lookup = if crate::fault::active("git-lookup-error") {
             Err(io::Error::other("injected lookup error"))
         } else {
@@ -625,12 +629,17 @@ fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String>
             Ok(None) => {}
             Err(e) => return Err(format!("walk {}: {e}", path.display())),
         }
+        // At most what is left of the walk's budget is read and kept.
         let mut names = Vec::new();
-        dir.visit_limited(u64::MAX, &mut |name, _| {
-            names.push(name.to_owned());
-            Ok(())
-        })
-        .map_err(|e| format!("walk {}: {e}", path.display()))?;
+        let (_, over) = dir
+            .visit_limited(left as u64, &mut |name, _| {
+                names.push(name.to_owned());
+                Ok(())
+            })
+            .map_err(|e| format!("walk {}: {e}", path.display()))?;
+        if over {
+            return Err("walk-too-large".to_owned());
+        }
         Ok(names)
     }
     let dev = root
@@ -641,7 +650,7 @@ fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String>
     let mut seen = 0usize;
     let mut stack = vec![Frame {
         dir: None,
-        names: enter(root, shown)?.into_iter(),
+        names: enter(root, shown, WALK_LIMIT)?.into_iter(),
         path: shown.to_path_buf(),
     }];
     while let Some(frame) = stack.last_mut() {
@@ -670,7 +679,7 @@ fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String>
             if child.self_stat().map(|s| s.ids).ok() != Some(st.ids) {
                 return Err(format!("walk {}: it changed", child_path.display()));
             }
-            let names = enter(&child, &child_path)?.into_iter();
+            let names = enter(&child, &child_path, WALK_LIMIT.saturating_sub(seen))?.into_iter();
             stack.push(Frame {
                 dir: Some(child),
                 names,
