@@ -1247,22 +1247,24 @@ fn an_event_log_that_is_a_symlink_is_not_written() {
 
 #[test]
 fn an_event_log_past_the_file_size_limit_is_not_written() {
-    // The log is already past the soft file size limit: nothing is written,
-    // and the build ends as usual.
+    // With a soft file size limit, no event is written, whatever the size of
+    // the log, and the build ends as usual.
     let sb = Sandbox::new(1, CARGO);
     new_checkout(&sb);
     let path = sb.home().events_path();
-    fs::write(&path, vec![b'\n'; 200_000]).unwrap();
     let target = sb.root.join("ws/target");
-    let out = sb
-        .command("/bin/sh")
-        .args(["-c", "ulimit -f 64 && exec \"$0\" build"])
-        .arg(sb.home().shim_path())
-        .env("CARGO_TARGET_DIR", &target)
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert_eq!(fs::metadata(&path).unwrap().len(), 200_000);
+    for (limit, size) in [("64", 200_000), ("4096", 0)] {
+        fs::write(&path, vec![b'\n'; size]).unwrap();
+        let out = sb
+            .command("/bin/sh")
+            .args(["-c", &format!("ulimit -f {limit} && exec \"$0\" build")])
+            .arg(sb.home().shim_path())
+            .env("CARGO_TARGET_DIR", &target)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(fs::metadata(&path).unwrap().len(), size as u64);
+    }
 }
 
 #[test]

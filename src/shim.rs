@@ -1026,7 +1026,7 @@ impl Drop for ReleaseEvents {
 }
 
 fn emit_slot_released(home: &Home, acquired: SlotAcquisition, released: std::time::Instant) {
-    events::emit(
+    events::emit_within(
         home,
         "slot.released",
         serde_json::json!({
@@ -1037,6 +1037,7 @@ fn emit_slot_released(home: &Home, acquired: SlotAcquisition, released: std::tim
             "held_ms": u64::try_from(released.duration_since(acquired.since).as_millis())
                 .unwrap_or(u64::MAX),
         }),
+        std::time::Duration::from_millis(250),
     );
 }
 
@@ -2047,6 +2048,7 @@ fn hand_off_lease(
                     // Only now, with the lease held by the replacement.
                     if let Err(error) = keeper.abandon() {
                         say(format_args!("the slot holder {pid} wasn't ended: {error}"));
+                        return false;
                     }
                     true
                 }
@@ -2195,8 +2197,10 @@ fn launch_and_wait(
     let forwarder = match signals::install(home, daemon) {
         Ok(forwarder) => forwarder,
         Err(error) => {
-            if let Some(keeper) = keeper {
-                release_holder(home, keeper);
+            if let Some(keeper) = keeper
+                && !release_holder(home, keeper)
+            {
+                unclean.set(true);
             }
             return Err((
                 exit::INTERNAL,
