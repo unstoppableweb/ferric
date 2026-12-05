@@ -174,6 +174,15 @@ fn events(sb: &Sandbox, kind: &str) -> usize {
         .count()
 }
 
+fn event_rows(sb: &Sandbox, kind: &str) -> Vec<serde_json::Value> {
+    fs::read_to_string(sb.home().events_path())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["kind"].as_str() == Some(kind))
+        .collect()
+}
+
 fn held(sb: &Sandbox, pool: Pool) -> usize {
     ferric::slots::usage(&sb.pool(pool)).map_or(0, |u| u.held.len())
 }
@@ -1131,6 +1140,109 @@ fn a_pass_through_build_reads_its_build_directory_when_it_is_given() {
     let mut build = run(&["build"], pairs(&envs(&template)));
     assert_eq!(build.wait(), Some(0), "{}", build.stderr());
     assert_eq!(sb.log_lines(), vec!["ran", "ran"]);
+}
+
+#[test]
+fn slot_released_records_a_normal_build_hold_time() {
+    let sb = Sandbox::new(
+        1,
+        r#"case " $* " in *" metadata "*) echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$PWD/target\",\"build_directory\":\"$PWD/target\"}"; exit 0;; esac; sleep 0.4; echo ran >> "$LOG""#,
+    );
+    let mut run = cargo(&sb, &["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let acquired = event_rows(&sb, "slot.acquired");
+    let released = event_rows(&sb, "slot.released");
+    assert_eq!(acquired.len(), 1);
+    assert_eq!(released.len(), 1);
+    let acquired = &acquired[0];
+    let released = &released[0];
+    assert_eq!(released["schema"], 1);
+    assert!(released["ts_ms"].as_u64().is_some());
+    assert_eq!(released["kind"], "slot.released");
+    assert!(released["pid"].as_u64().is_some());
+    assert_eq!(released["pid"], acquired["pid"]);
+    for field in ["pool", "slot", "command", "class"] {
+        assert_eq!(released[field], acquired[field], "{field}");
+    }
+    assert!(released["pool"].as_str().is_some());
+    assert!(released["slot"].as_u64().is_some());
+    assert!(released["command"].as_str().is_some());
+    assert!(released["class"].as_str().is_some());
+    assert!(released["held_ms"].as_u64().is_some());
+    assert!(released["held_ms"].as_u64().unwrap() >= 400);
+}
+
+#[test]
+fn nested_builds_do_not_emit_their_own_slot_released_event() {
+    let sb = Sandbox::new(
+        1,
+        r#"case " $* " in *" metadata "*) echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$PWD/target\",\"build_directory\":\"$PWD/target\"}"; exit 0;; esac; if [ -z "$NESTED" ]; then NESTED=1 cargo build; fi; exit 0"#,
+    );
+    let mut run = cargo(&sb, &["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let acquired = event_rows(&sb, "slot.acquired");
+    let nested = event_rows(&sb, "slot.nested");
+    let released = event_rows(&sb, "slot.released");
+    assert_eq!(acquired.len(), 1);
+    assert_eq!(nested.len(), 1);
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0]["pid"], acquired[0]["pid"]);
+    assert_ne!(released[0]["pid"], nested[0]["pid"]);
+}
+
+#[test]
+fn slot_released_records_cold_and_build_pools() {
+    let sb = Sandbox::new(1, CARGO);
+    new_checkout(&sb);
+    let mut run = cargo(&sb, &["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let acquired = event_rows(&sb, "slot.acquired");
+    let released = event_rows(&sb, "slot.released");
+    assert_eq!(acquired.len(), 2);
+    assert_eq!(released.len(), 2);
+    for pool in ["cold", "build"] {
+        let acquired: Vec<_> = acquired
+            .iter()
+            .filter(|event| event["pool"] == pool)
+            .collect();
+        let released: Vec<_> = released
+            .iter()
+            .filter(|event| event["pool"] == pool)
+            .collect();
+        assert_eq!(acquired.len(), 1, "{pool}");
+        assert_eq!(released.len(), 1, "{pool}");
+        assert_eq!(released[0]["pid"], acquired[0]["pid"], "{pool}");
+        assert_eq!(released[0]["slot"], acquired[0]["slot"], "{pool}");
+    }
+}
+
+#[test]
+fn an_event_log_that_is_a_fifo_never_holds_a_build() {
+    // An event log that is a FIFO does not block the build, and nothing is
+    // logged.
+    let sb = Sandbox::new(1, CARGO);
+    new_checkout(&sb);
+    let path = sb.home().events_path();
+    let _ = fs::remove_file(&path);
+    let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: a valid C string and mode.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut run = cargo(&sb, &["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+}
+
+#[test]
+fn an_event_log_that_is_a_symlink_is_not_written() {
+    let sb = Sandbox::new(1, CARGO);
+    new_checkout(&sb);
+    let path = sb.home().events_path();
+    let other = sb.root.join("other-events");
+    fs::write(&other, "").unwrap();
+    let _ = fs::remove_file(&path);
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    let mut run = cargo(&sb, &["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(fs::read_to_string(&other).unwrap(), "");
 }
 
 #[test]

@@ -973,6 +973,7 @@ fn own_exe() -> Option<PathBuf> {
 #[derive(Debug, Default)]
 struct Locks {
     files: Vec<(File, PathBuf)>,
+    release_events: ReleaseEvents,
     /// The target's lease (phase 05), held shared: the holder keeps it with
     /// the slots, but it has no slot record to publish.
     lease: Option<File>,
@@ -987,6 +988,49 @@ struct Locks {
     /// (it may be under an ancestor that holds a slot), as it never waits
     /// for a slot.
     nesting_unknown: bool,
+}
+
+#[derive(Debug)]
+struct SlotAcquisition {
+    pool: Pool,
+    slot: usize,
+    command: String,
+    class: &'static str,
+    since: std::time::Instant,
+}
+
+#[derive(Debug, Default)]
+struct ReleaseEvents {
+    home: Option<Home>,
+    items: Vec<Option<SlotAcquisition>>,
+}
+
+impl Drop for ReleaseEvents {
+    fn drop(&mut self) {
+        if let Some(home) = &self.home {
+            // One time for every release of this launch: a write for one
+            // slot doesn't add to the hold time of the next.
+            let released = std::time::Instant::now();
+            for acquired in self.items.iter_mut().filter_map(Option::take) {
+                emit_slot_released(home, acquired, released);
+            }
+        }
+    }
+}
+
+fn emit_slot_released(home: &Home, acquired: SlotAcquisition, released: std::time::Instant) {
+    events::emit(
+        home,
+        "slot.released",
+        serde_json::json!({
+            "pool": acquired.pool.name(),
+            "slot": acquired.slot,
+            "command": acquired.command,
+            "class": acquired.class,
+            "held_ms": u64::try_from(released.duration_since(acquired.since).as_millis())
+                .unwrap_or(u64::MAX),
+        }),
+    );
 }
 
 /// Why a heavy command can't be admitted.
@@ -1382,6 +1426,10 @@ fn nest_or_admit(
             seed.eligible = None;
             return Ok(Locks {
                 files: vec![(claim.file, build)],
+                release_events: ReleaseEvents {
+                    home: None,
+                    items: vec![None],
+                },
                 seed_window: None,
                 lease: None,
                 nested: true,
@@ -1780,6 +1828,7 @@ fn acquire(
             && !seed.force_prewarm;
         let mut ledger_busy = false;
         let mut unknown_retry = UnknownRetry::default();
+        let mut acquisition = None;
         let file = loop {
             let since = std::time::Instant::now();
             let admitted = if budgeted {
@@ -1821,11 +1870,26 @@ fn acquire(
             };
             match decided {
                 slots::Admit::Owned(owned) => {
+                    let slot = owned.slot;
+                    // Taken before the write: the hold time doesn't depend on
+                    // how long the event log takes.
+                    let since = std::time::Instant::now();
                     events::emit(
                         home,
                         "slot.acquired",
-                        serde_json::json!({ "pool": pool.name(), "slot": owned.slot, "capacity": capacity, "command": command, "class": class.name() }),
+                        serde_json::json!({ "pool": pool.name(), "slot": slot, "capacity": capacity, "command": command, "class": class.name() }),
                     );
+                    held.release_events.home.get_or_insert_with(|| home.clone());
+                    // The `seed` slot has no release event: the holder closes
+                    // its copy when the seed window ends, and the shim
+                    // can't see when.
+                    acquisition = (pool != Pool::Seed).then(|| SlotAcquisition {
+                        pool,
+                        slot,
+                        command: command.to_owned(),
+                        class: class.name(),
+                        since,
+                    });
                     break owned.file;
                 }
                 slots::Admit::Nested(claim) => {
@@ -1901,6 +1965,7 @@ fn acquire(
         if pool == Pool::Seed && class == Class::Seeded {
             held.seed_window = Some(held.files.len());
         }
+        held.release_events.items.push(acquisition);
         held.files.push((file, dir));
     }
     Ok(held)
@@ -2086,6 +2151,7 @@ fn launch_and_wait(
     metadata: &dyn Fn() -> Result<serde_json::Value, String>,
 ) -> Result<Exit, (u8, anyhow::Error)> {
     let internal = |e: std::io::Error| (exit::INTERNAL, anyhow::Error::from(e));
+    let release_events = locks.release_events;
     let lease = locks.lease;
     let (mut locks, mut pools): (Vec<File>, Vec<PathBuf>) = locks.files.into_iter().unzip();
     let me = own_exe();
@@ -2577,6 +2643,7 @@ fn launch_and_wait(
         }
         release(keeper);
         drop(locks);
+        drop(release_events);
         return match (launched, status) {
             // A forwarded signal can kill the child before it execs.
             (Err(launch::GoError::Exec(_) | launch::GoError::Pipe(_)), Ok(Exit::Signal(sig))) => {
