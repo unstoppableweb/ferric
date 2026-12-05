@@ -3793,42 +3793,55 @@ pub fn apply_paced(
         // root is inside the dir, or the dir is inside its root) has its own
         // lease and `.cargo-lock`: take each lease too (exclusive, never
         // waited for) and hold it through the renames, or leave the target.
-        let scan = target::registry(home).and_then(|dir| {
-            work.visit(&dir, &mut |name| {
-                if Path::new(name).extension().is_none_or(|ext| ext != "json") {
-                    return Ok(());
-                }
-                let other: Entry = dir
-                    .read_text(name)
-                    .and_then(|text| {
-                        let text = text.ok_or_else(|| io::Error::other("the record is gone"))?;
-                        serde_json::from_str(&text).map_err(io::Error::other)
-                    })
-                    .map_err(|error| {
-                        io::Error::other(format!("{}: {error}", name.to_string_lossy()))
-                    })?;
-                let overlaps = plan.items.iter().any(|item| {
-                    other.target.starts_with(&item.path) || item.path.starts_with(&other.target)
-                });
-                if other.id == plan.id || !overlaps {
-                    return Ok(());
-                }
-                match crate::lease::try_exclusive_briefly(home, &other.id) {
-                    Ok(Some(held)) => {
-                        overlap.push(held);
-                        Ok(())
+        let mut overlapping: Vec<(PathBuf, String)> = Vec::new();
+        let scan = target::registry(home)
+            .and_then(|dir| {
+                work.visit(&dir, &mut |name| {
+                    if Path::new(name).extension().is_none_or(|ext| ext != "json") {
+                        return Ok(());
                     }
-                    Ok(None) => Err(io::Error::other(format!(
-                        "a build holds the lease of an overlapping target: {}",
-                        other.target.display()
-                    ))),
-                    Err(error) => Err(io::Error::other(format!(
-                        "the lease of an overlapping target {}: {error}",
-                        other.target.display()
-                    ))),
-                }
+                    let other: Entry = dir
+                        .read_text(name)
+                        .and_then(|text| {
+                            let text =
+                                text.ok_or_else(|| io::Error::other("the record is gone"))?;
+                            serde_json::from_str(&text).map_err(io::Error::other)
+                        })
+                        .map_err(|error| {
+                            io::Error::other(format!("{}: {error}", name.to_string_lossy()))
+                        })?;
+                    let overlaps = plan.items.iter().any(|item| {
+                        other.target.starts_with(&item.path) || item.path.starts_with(&other.target)
+                    });
+                    if other.id != plan.id && overlaps {
+                        overlapping.push((other.target, other.id));
+                    }
+                    Ok(())
+                })
             })
-        });
+            .and_then(|()| {
+                // The scan is complete: the leases are taken in target path
+                // order, and none is held while the registry is read.
+                overlapping.sort();
+                for (path, id) in &overlapping {
+                    match crate::lease::try_exclusive_briefly(home, id) {
+                        Ok(Some(held)) => overlap.push(held),
+                        Ok(None) => {
+                            return Err(io::Error::other(format!(
+                                "a build holds the lease of an overlapping target: {}",
+                                path.display()
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(io::Error::other(format!(
+                                "the lease of an overlapping target {}: {error}",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
+                Ok(())
+            });
         if let Err(error) = scan {
             return Outcome::Skipped {
                 reason: format!("the overlap registry can't be checked: {error}"),

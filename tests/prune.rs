@@ -7907,6 +7907,50 @@ fn the_overlap_registry_walk_is_bounded_and_fails_closed() {
     let report = sweep_cli(&lab, &[]);
     assert!(report.contains("unreadable.json"), "{report}");
     assert_sweep_left_whole(&lab, &target, &all, &report);
+    registry.unlink("unreadable.json".as_ref()).unwrap();
+
+    // A record that is readable but is not a registration.
+    registry
+        .write_atomic("malformed.json".as_ref(), b"{}", false)
+        .unwrap();
+    let report = sweep_cli(&lab, &[]);
+    assert!(report.contains("malformed.json"), "{report}");
+    assert_sweep_left_whole(&lab, &target, &all, &report);
+}
+
+#[test]
+fn a_registry_error_is_reported_before_any_overlap_lease_is_taken() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let all = pass_target(&target, &["debug"], 1);
+    // A registered target at a candidate, whose lease a build holds, and a
+    // record that cannot be decoded: the scan ends first, so its error is
+    // the one that is reported.
+    let home = lab.sb.home();
+    let registry = ferric::fsat::Dir::open_last(&home.targets_dir()).unwrap();
+    // Several, so that the order of the directory listing does not matter.
+    let mut held = Vec::new();
+    for index in 0..8 {
+        let mut other = ferric::target::entry(&home, &lab.id(&target)).unwrap();
+        other.id = format!("overlapping-target-{index}");
+        other.target = all[0].clone();
+        registry
+            .write_atomic(
+                format!("{}.json", other.id).as_ref(),
+                serde_json::to_string(&other).unwrap().as_bytes(),
+                false,
+            )
+            .unwrap();
+        held.push(ferric::lease::shared(&home, &other.id, || {}).unwrap());
+    }
+    registry
+        .write_atomic("zz-malformed.json".as_ref(), b"{}", false)
+        .unwrap();
+    let report = sweep_cli(&lab, &[]);
+    assert!(report.contains("zz-malformed.json"), "{report}");
+    assert!(!report.contains("a build holds the lease"), "{report}");
+    assert_sweep_left_whole(&lab, &target, &all, &report);
 }
 
 #[test]
