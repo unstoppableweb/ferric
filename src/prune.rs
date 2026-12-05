@@ -4045,8 +4045,8 @@ fn delete(
             if let Err(error) = undo_delete(&registry, entry) {
                 return Outcome::Failed {
                     error: format!(
-                        "the target was renamed back, but the undo of the delete record is not \
-                         durable: {error}"
+                        "the target was renamed back, but the delete record could not be \
+                         undone: {error}"
                     ),
                 };
             }
