@@ -1232,20 +1232,6 @@ fn an_event_log_that_is_a_fifo_never_holds_a_build() {
 }
 
 #[test]
-fn an_event_log_that_is_a_symlink_is_not_written() {
-    let sb = Sandbox::new(1, CARGO);
-    new_checkout(&sb);
-    let path = sb.home().events_path();
-    let other = sb.root.join("other-events");
-    fs::write(&other, "").unwrap();
-    let _ = fs::remove_file(&path);
-    std::os::unix::fs::symlink(&other, &path).unwrap();
-    let mut run = cargo(&sb, &["build"], &[]);
-    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
-    assert_eq!(fs::read_to_string(&other).unwrap(), "");
-}
-
-#[test]
 fn an_event_log_past_the_file_size_limit_is_not_written() {
     // With a soft file size limit, no event is written, whatever the size of
     // the log, and the build ends as usual.
@@ -1265,6 +1251,34 @@ fn an_event_log_past_the_file_size_limit_is_not_written() {
         assert_eq!(out.status.code(), Some(0), "{out:?}");
         assert_eq!(fs::metadata(&path).unwrap().len(), size as u64);
     }
+}
+
+#[test]
+fn a_holder_that_did_not_start_cleanly_is_not_reported_as_released() {
+    let sb = Sandbox::new(1, CARGO);
+    new_checkout(&sb);
+    let mut run = cargo(
+        &sb,
+        &["build"],
+        &[("FERRIC_TEST_FAULT", "holder-nonblock-error")],
+    );
+    assert_ne!(run.wait(), Some(0));
+    assert_eq!(events(&sb, "slot.acquired"), 2);
+    assert_eq!(events(&sb, "slot.released"), 0);
+}
+
+#[test]
+fn an_event_log_that_is_a_symlink_is_not_written() {
+    let sb = Sandbox::new(1, CARGO);
+    new_checkout(&sb);
+    let path = sb.home().events_path();
+    let other = sb.root.join("other-events");
+    fs::write(&other, "").unwrap();
+    let _ = fs::remove_file(&path);
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    let mut run = cargo(&sb, &["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(fs::read_to_string(&other).unwrap(), "");
 }
 
 #[test]

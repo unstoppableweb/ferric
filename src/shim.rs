@@ -1018,14 +1018,21 @@ impl Drop for ReleaseEvents {
             // One time for every release of this launch: a write for one
             // slot doesn't add to the hold time of the next.
             let released = std::time::Instant::now();
+            // One wait bound for all the events of the launch.
+            let deadline = released + std::time::Duration::from_millis(250);
             for acquired in self.items.iter_mut().filter_map(Option::take) {
-                emit_slot_released(home, acquired, released);
+                emit_slot_released(home, acquired, released, deadline);
             }
         }
     }
 }
 
-fn emit_slot_released(home: &Home, acquired: SlotAcquisition, released: std::time::Instant) {
+fn emit_slot_released(
+    home: &Home,
+    acquired: SlotAcquisition,
+    released: std::time::Instant,
+    deadline: std::time::Instant,
+) {
     events::emit_within(
         home,
         "slot.released",
@@ -1037,7 +1044,7 @@ fn emit_slot_released(home: &Home, acquired: SlotAcquisition, released: std::tim
             "held_ms": u64::try_from(released.duration_since(acquired.since).as_millis())
                 .unwrap_or(u64::MAX),
         }),
-        std::time::Duration::from_millis(250),
+        deadline.saturating_duration_since(std::time::Instant::now()),
     );
 }
 
@@ -2187,7 +2194,11 @@ fn launch_and_wait(
         // The lease goes last, after the slots: the seed window's index
         // counts slots only.
         let refs: Vec<&File> = locks.iter().chain(lease.as_ref()).collect();
-        Some(holder::spawn(me, &refs).map_err(internal)?)
+        // A holder that did not start cleanly is not reported as released.
+        Some(holder::spawn(me, &refs).map_err(|error| {
+            unclean.set(true);
+            internal(error)
+        })?)
     };
     let holder_pid = keeper
         .as_ref()
