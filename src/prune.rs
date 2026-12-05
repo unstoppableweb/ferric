@@ -541,9 +541,13 @@ fn managed(
     if !is_real_dir(t) {
         return Err("target-not-a-real-directory".to_owned());
     }
-    crate::fsat::Dir::open(&w)
-        .and_then(|dir| dir.child_owned(std::ffi::OsStr::new("target")))
-        .map_err(|_| "target-not-an-owned-directory".to_owned())?;
+    let owned_target = || {
+        crate::fsat::Dir::open(&w)
+            .and_then(|dir| dir.child_owned(std::ffi::OsStr::new("target")))
+            .and_then(|target| target.self_stat())
+            .map(|stat| stat.ids)
+    };
+    let owned_ids = owned_target().map_err(|_| "target-not-an-owned-directory".to_owned())?;
     // 3a. No source at its top.
     if exists_no_follow(&t.join("Cargo.toml")) || exists_no_follow(&t.join(".git")) {
         return Err("source".to_owned());
@@ -578,6 +582,12 @@ fn managed(
         // read last, so a mount that appeared during the walk is seen.
         if let Some(why) = mount_reason(t) {
             return Err(why);
+        }
+        crate::fault::pause("prune.managed-walk");
+        // The walk went through the path: the target is still the directory
+        // that was checked and found owned.
+        if owned_target().ok() != Some(owned_ids) {
+            return Err("target-changed-during-the-check".to_owned());
         }
     }
     Ok(evidence)

@@ -191,6 +191,68 @@ fn a_second_worker_for_one_reservation_does_not_sweep() {
     assert_eq!(log.matches("prune.sweep_claimed").count(), 1, "{log}");
 }
 
+fn run_sweep_worker(sb: &Sandbox, reserved: &str, trace: &std::path::Path) {
+    let out = sb
+        .command(FERRIC)
+        .arg("prune-sweep")
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env(ferric::sweep::STAMP_ENV, reserved)
+        .env("FERRIC_TEST_FAULT", "prune-any-os")
+        .env("FERRIC_TEST_TRACE", trace)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn a_worker_for_a_start_that_ran_out_does_not_sweep() {
+    let sb = Sandbox::new(1, "exit 0");
+    let stamp = sb.home().root().join("prune-sweep.last");
+    fs::write(&stamp, "7").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&stamp)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(2 * 3600))
+        .unwrap();
+    let trace = sb.root.join("trace");
+    run_sweep_worker(&sb, "7", &trace);
+    assert!(!trace.exists());
+    // Control: the same stamp, made now, sweeps.
+    fs::write(&stamp, "7").unwrap();
+    run_sweep_worker(&sb, "7", &trace);
+    assert!(
+        fs::read_to_string(&trace)
+            .unwrap()
+            .contains("sweep.throttled")
+    );
+}
+
+#[test]
+fn a_worker_does_not_claim_while_a_shim_holds_the_reservation() {
+    let sb = Sandbox::new(1, "exit 0");
+    let home = sb.home();
+    fs::write(home.root().join("prune-sweep.last"), "7").unwrap();
+    let reservation = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(home.root().join("prune-sweep.stamp.lock"))
+        .unwrap();
+    reservation.try_lock().unwrap();
+    let trace = sb.root.join("trace");
+    run_sweep_worker(&sb, "7", &trace);
+    assert!(!trace.exists());
+    drop(reservation);
+    run_sweep_worker(&sb, "7", &trace);
+    assert!(
+        fs::read_to_string(&trace)
+            .unwrap()
+            .contains("sweep.throttled")
+    );
+}
+
 #[test]
 fn a_build_with_unverified_nesting_never_starts_a_sweep() {
     // The outer build holds a slot. Its nested cargo can't verify the outer

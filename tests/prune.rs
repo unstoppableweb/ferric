@@ -1890,6 +1890,33 @@ fn an_unreadable_mount_list_fails_closed() {
 }
 
 #[test]
+fn a_target_replaced_during_the_deep_check_is_left_alone() {
+    // The plan leaves a target that changed during the check.
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-walk");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.managed-walk:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &[],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.managed-walk"));
+    fs::rename(&t, lab.sb.root.join("replaced-target")).unwrap();
+    fs::create_dir(&t).unwrap();
+    go(&pauses, "prune.managed-walk");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let out = prune_out(&lab);
+    assert!(out.contains("target-changed-during-the-check"), "{out}");
+}
+
+#[test]
 fn the_mount_list_is_read_after_the_walk_for_a_checkout() {
     // A checkout inside the target stops the plan at the walk. The mount
     // list, which is read after the walk, is not asked.

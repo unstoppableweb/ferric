@@ -256,6 +256,23 @@ fn read_small(root: &Dir, name: &str) -> anyhow::Result<Option<Vec<u8>>> {
 /// The stamp or the claim can't be read, or the claim can't be written.
 pub fn claim(home: &Home, reserved: Option<&OsStr>) -> anyhow::Result<bool> {
     let root = Dir::open(home.root())?;
+    // No shim reserves a start while the stamp is read and the claim is
+    // written. A shim holds the lock only until it has started the worker.
+    let mut held = None;
+    for _ in 0..40 {
+        held = lock_file(&root, STAMP_LOCK)?;
+        if held.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let Some(_stamp_lock) = held else {
+        return Ok(false);
+    };
+    // A start whose hour has run out is over.
+    if reserved.is_some() && !recent(&root)? {
+        return Ok(false);
+    }
     let stamp = read_small(&root, STAMP)?;
     match (reserved, &stamp) {
         (Some(reserved), Some(stamp)) if reserved.as_encoded_bytes() == stamp.as_slice() => {}
