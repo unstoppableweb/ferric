@@ -302,35 +302,28 @@ fn a_seeded_build_waits_for_seed_holding_nothing_and_releases_it_early() {
 }
 
 #[test]
-fn a_seeded_cold_build_reports_its_early_seed_slot_release() {
+fn a_seeded_cold_build_reports_the_release_of_its_build_slot_only() {
     let repo = repo(2, "");
     assert_eq!(repo.build(0, &[]).wait(), Some(0));
     let donor = repo.target(0).to_str().unwrap().to_owned();
     let mut run = repo.build(1, &[("SEED_FROM", &donor), ("SLEEP", "2")]);
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
 
-    let acquired = events(&repo, "slot.acquired");
+    let acquired: Vec<_> = events(&repo, "slot.acquired")
+        .into_iter()
+        .filter(|event| event["class"] == "seeded")
+        .collect();
     let released: Vec<_> = events(&repo, "slot.released")
         .into_iter()
         .filter(|event| event["class"] == "seeded")
         .collect();
-    let acquired: Vec<_> = acquired
-        .into_iter()
-        .filter(|event| event["class"] == "seeded")
-        .collect();
+    // Both slots are acquired. Only the `build` slot has a release event:
+    // the holder closes the `seed` slot when the seed window ends, and the
+    // shim can't see when.
     assert_eq!(acquired.len(), 2);
-    assert_eq!(released.len(), 2);
-    let seed = released
-        .iter()
-        .find(|event| event["pool"] == "seed")
-        .unwrap();
-    let build = released
-        .iter()
-        .find(|event| event["pool"] == "build")
-        .unwrap();
-    assert_eq!(seed["pid"], build["pid"]);
-    assert_eq!(seed["pid"], acquired[0]["pid"]);
-    assert!(seed["held_ms"].as_u64().unwrap() < build["held_ms"].as_u64().unwrap());
+    assert_eq!(released.len(), 1);
+    assert_eq!(released[0]["pool"], "build");
+    assert_eq!(released[0]["pid"], acquired[0]["pid"]);
 }
 
 #[test]

@@ -1005,28 +1005,20 @@ struct ReleaseEvents {
     items: Vec<Option<SlotAcquisition>>,
 }
 
-impl ReleaseEvents {
-    fn release_at(&mut self, index: usize) {
-        let Some(acquired) = self.items.get_mut(index).and_then(Option::take) else {
-            return;
-        };
-        if let Some(home) = &self.home {
-            emit_slot_released(home, acquired);
-        }
-    }
-}
-
 impl Drop for ReleaseEvents {
     fn drop(&mut self) {
         if let Some(home) = &self.home {
+            // One time for every release of this launch: a write for one
+            // slot doesn't add to the hold time of the next.
+            let released = std::time::Instant::now();
             for acquired in self.items.iter_mut().filter_map(Option::take) {
-                emit_slot_released(home, acquired);
+                emit_slot_released(home, acquired, released);
             }
         }
     }
 }
 
-fn emit_slot_released(home: &Home, acquired: SlotAcquisition) {
+fn emit_slot_released(home: &Home, acquired: SlotAcquisition, released: std::time::Instant) {
     events::emit(
         home,
         "slot.released",
@@ -1035,7 +1027,7 @@ fn emit_slot_released(home: &Home, acquired: SlotAcquisition) {
             "slot": acquired.slot,
             "command": acquired.command,
             "class": acquired.class,
-            "held_ms": u64::try_from(acquired.since.elapsed().as_millis())
+            "held_ms": u64::try_from(released.duration_since(acquired.since).as_millis())
                 .unwrap_or(u64::MAX),
         }),
     );
@@ -1879,18 +1871,24 @@ fn acquire(
             match decided {
                 slots::Admit::Owned(owned) => {
                     let slot = owned.slot;
+                    // Taken before the write: the hold time doesn't depend on
+                    // how long the event log takes.
+                    let since = std::time::Instant::now();
                     events::emit(
                         home,
                         "slot.acquired",
                         serde_json::json!({ "pool": pool.name(), "slot": slot, "capacity": capacity, "command": command, "class": class.name() }),
                     );
                     held.release_events.home.get_or_insert_with(|| home.clone());
-                    acquisition = Some(SlotAcquisition {
+                    // The `seed` slot has no release event: the holder closes
+                    // its copy when the seed window ends, and the shim
+                    // can't see when.
+                    acquisition = (pool != Pool::Seed).then(|| SlotAcquisition {
                         pool,
                         slot,
                         command: command.to_owned(),
                         class: class.name(),
-                        since: std::time::Instant::now(),
+                        since,
                     });
                     break owned.file;
                 }
@@ -2153,7 +2151,7 @@ fn launch_and_wait(
     metadata: &dyn Fn() -> Result<serde_json::Value, String>,
 ) -> Result<Exit, (u8, anyhow::Error)> {
     let internal = |e: std::io::Error| (exit::INTERNAL, anyhow::Error::from(e));
-    let mut release_events = locks.release_events;
+    let release_events = locks.release_events;
     let lease = locks.lease;
     let (mut locks, mut pools): (Vec<File>, Vec<PathBuf>) = locks.files.into_iter().unzip();
     let me = own_exe();
@@ -2427,7 +2425,6 @@ fn launch_and_wait(
             }
             if window.index < locks.len() {
                 drop(locks.remove(window.index));
-                release_events.release_at(window.index);
                 // Keep the pools in step with the locks (a rerun publishes
                 // each record under its own pool's ledger).
                 pools.remove(window.index);

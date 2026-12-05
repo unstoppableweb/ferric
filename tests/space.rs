@@ -1217,6 +1217,35 @@ fn slot_released_records_cold_and_build_pools() {
 }
 
 #[test]
+fn an_event_log_that_is_a_fifo_never_holds_a_build() {
+    // An event log that is a FIFO does not block the build, and nothing is
+    // logged.
+    let sb = Sandbox::new(1, CARGO);
+    new_checkout(&sb);
+    let path = sb.home().events_path();
+    let _ = fs::remove_file(&path);
+    let fifo = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: a valid C string and mode.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let mut run = cargo(&sb, &["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+}
+
+#[test]
+fn an_event_log_that_is_a_symlink_is_not_written() {
+    let sb = Sandbox::new(1, CARGO);
+    new_checkout(&sb);
+    let path = sb.home().events_path();
+    let other = sb.root.join("other-events");
+    fs::write(&other, "").unwrap();
+    let _ = fs::remove_file(&path);
+    std::os::unix::fs::symlink(&other, &path).unwrap();
+    let mut run = cargo(&sb, &["build"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(fs::read_to_string(&other).unwrap(), "");
+}
+
+#[test]
 fn a_nested_refusal_leaves_the_ancestors_slot_held() {
     // `max_nested = 1`. A nested build refused below the refuse floor holds
     // nothing; its ancestor keeps its slot. The next nested build (once

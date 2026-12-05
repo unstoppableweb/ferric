@@ -34,10 +34,15 @@ pub fn emit(home: &Home, kind: &str, fields: serde_json::Value) {
     };
     text.push(b'\n');
     // No directory creation: the log lives in an existing, set-up home only.
+    // The open never blocks and never follows a symlink; the log must be a
+    // regular file.
+    use std::os::unix::fs::OpenOptionsExt as _;
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(home.events_path())
+        && file.metadata().is_ok_and(|meta| meta.is_file())
     {
         // One write, so concurrent appenders don't interleave within a line.
         let _ = file.write_all(&text);
