@@ -467,6 +467,116 @@ fn a_held_cargo_lock_stops_the_whole_target_rename() {
 }
 
 #[test]
+fn a_held_cargo_lock_in_the_target_root_stops_the_whole_target_rename() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let home = lab.sb.home();
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.join(".cargo-lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
+        "{outcome:?}"
+    );
+    assert!(t.join("debug").is_dir(), "{outcome:?}");
+}
+
+#[test]
+fn a_held_cargo_lock_in_the_target_root_stops_the_trim() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 1);
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(t.join(".cargo-lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let report = sweep_cli(&lab, &[]);
+    assert!(report.contains("holds a .cargo-lock"), "{report}");
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+}
+
+#[test]
+fn a_cargo_lock_that_appears_after_the_scan_stops_the_trim() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 1);
+    // A profile directory with no lock when the trim scans it.
+    fs::create_dir_all(t.join("release")).unwrap();
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_pause(&lab, "prune.deep-check", &|| {
+        fs::write(t.join("release/.cargo-lock"), []).unwrap();
+    });
+    assert!(report.contains("appeared after the scan"), "{report}");
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+}
+
+#[test]
+fn a_cargo_lock_that_changes_after_the_rename_puts_the_target_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::write(t.join("debug/.cargo-lock"), []).unwrap();
+    let pauses = lab.sb.root.join("pauses-lock-swap");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.renamed:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.renamed"));
+    // Another file under the lock's name in the renamed copy.
+    let aside = aside_copy(&lab);
+    fs::remove_file(aside.join("debug/.cargo-lock")).unwrap();
+    fs::write(aside.join("debug/.cargo-lock"), []).unwrap();
+    go(&pauses, "prune.renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(t.join("debug").is_dir(), "{}", prune_out(&lab));
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "active", "{}", prune_out(&lab));
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
+fn a_leftover_copy_with_more_locks_than_the_cap_is_still_probed() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let wide = t.join("wide");
+    for index in 0..300 {
+        let profile = wide.join(format!("p{index}"));
+        fs::create_dir_all(&profile).unwrap();
+        fs::write(profile.join(".cargo-lock"), []).unwrap();
+    }
+    assert!(prune::walk_cargo_lock_held(&wide, 0).is_err());
+    assert!(!prune::probe_cargo_locks(&wide, 0).unwrap());
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .open(wide.join("p299/.cargo-lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    assert!(prune::probe_cargo_locks(&wide, 0).unwrap());
+}
+
+#[test]
 fn an_in_use_copy_is_renamed_back_and_a_recreated_target_is_a_conflict() {
     let lab = lab(2);
     lab.build(0);

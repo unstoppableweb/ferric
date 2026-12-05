@@ -1341,6 +1341,19 @@ pub fn walk_cargo_lock_held(root: &Path, limit: u64) -> io::Result<bool> {
         .map(|locks| locks.is_none())
 }
 
+/// Whether Cargo holds a `.cargo-lock` under `root`, probed one by one with
+/// no cap on how many there are, for the contract tests of the recovery
+/// probe.
+///
+/// # Errors
+///
+/// The scan can't finish.
+#[cfg(debug_assertions)]
+#[doc(hidden)]
+pub fn probe_cargo_locks(root: &Path, limit: u64) -> io::Result<bool> {
+    cargo_lock_probe(&crate::fsat::Dir::open(root)?, &mut Work::new(limit))
+}
+
 /// A strict walk of `path` that fails closed past `limit` entries, for the
 /// contract tests.
 #[cfg(debug_assertions)]
@@ -3045,6 +3058,33 @@ fn kache_lock(home: &Home) -> io::Result<Option<File>> {
 type CargoLock = (PathBuf, File);
 type CargoLockPath = (PathBuf, (u64, u64));
 
+/// The `.cargo-lock` files of a target, taken and held: with them, the
+/// directories that had none when they were scanned.
+struct HeldLocks {
+    locks: Vec<CargoLock>,
+    absent: Vec<PathBuf>,
+}
+
+impl HeldLocks {
+    /// No `.cargo-lock` appeared in a directory that had none when it was
+    /// scanned.
+    fn none_appeared(&self, root: &crate::fsat::Dir) -> io::Result<bool> {
+        for rel in &self.absent {
+            let child;
+            let dir = if rel.as_os_str().is_empty() {
+                root
+            } else {
+                child = cargo_lock_dir(root, rel)?;
+                &child
+            };
+            if dir.stat(OsStr::new(".cargo-lock"))?.is_some() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 fn cargo_lock_root(root: &Path, ids: Option<(u64, u64)>) -> io::Result<crate::fsat::Dir> {
     let dir = crate::fsat::Dir::open(root)?;
     if Some(dir.self_stat()?.ids) != ids {
@@ -3057,10 +3097,18 @@ fn cargo_lock_root(root: &Path, ids: Option<(u64, u64)>) -> io::Result<crate::fs
 fn cargo_lock_held_charged(
     root: &crate::fsat::Dir,
     work: &mut Work,
-) -> io::Result<Option<Vec<CargoLock>>> {
+) -> io::Result<Option<HeldLocks>> {
+    let (paths, absent) = cargo_lock_paths(root, work, Some(CARGO_LOCK_CAP))?;
     let mut locks = Vec::new();
-    for (rel, ids) in cargo_lock_paths(root, work)? {
-        let file = cargo_lock_dir(root, &rel)?
+    for (rel, ids) in paths {
+        let child;
+        let dir = if rel.as_os_str().is_empty() {
+            root
+        } else {
+            child = cargo_lock_dir(root, &rel)?;
+            &child
+        };
+        let file = dir
             .open_existing(OsStr::new(".cargo-lock"), false)?
             .ok_or_else(cargo_lock_changed)?;
         if cargo_lock_ids(&file)? != ids {
@@ -3072,8 +3120,38 @@ fn cargo_lock_held_charged(
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
-    Ok(Some(locks))
+    Ok(Some(HeldLocks { locks, absent }))
 }
+
+/// Whether Cargo holds a `.cargo-lock` of the target: each lock is probed
+/// and let go at once.
+fn cargo_lock_probe(root: &crate::fsat::Dir, work: &mut Work) -> io::Result<bool> {
+    let (paths, _) = cargo_lock_paths(root, work, None)?;
+    for (rel, ids) in paths {
+        let child;
+        let dir = if rel.as_os_str().is_empty() {
+            root
+        } else {
+            child = cargo_lock_dir(root, &rel)?;
+            &child
+        };
+        let Some(file) = dir.open_existing(OsStr::new(".cargo-lock"), false)? else {
+            continue;
+        };
+        if cargo_lock_ids(&file)? != ids {
+            continue;
+        }
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(true),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// The most `.cargo-lock` files that a trim or a delete holds.
+const CARGO_LOCK_CAP: usize = 256;
 
 fn cargo_lock_changed() -> io::Error {
     io::Error::other("the .cargo-lock files changed after the scan")
@@ -3089,7 +3167,7 @@ fn verify_cargo_locks(
     work: &mut Work,
     held: &[CargoLock],
 ) -> io::Result<()> {
-    let seen = cargo_lock_paths(aside, work)?;
+    let (seen, _) = cargo_lock_paths(aside, work, Some(CARGO_LOCK_CAP))?;
     if seen.len() != held.len() {
         return Err(cargo_lock_changed());
     }
@@ -3109,10 +3187,16 @@ fn cargo_lock_dir(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat
     parts.try_fold(root.child(first)?, |dir, name| dir.child(name))
 }
 
-/// Finds the lock names and identities at depths 1 to 3. Check the cap
-/// before opening the lock files. Charge directory listings to `work`.
-fn cargo_lock_paths(root: &crate::fsat::Dir, work: &mut Work) -> io::Result<Vec<CargoLockPath>> {
+/// Finds the lock names and identities in the target root and at depths 1 to
+/// 3, and the directories that have none. Check the cap (when there is
+/// one) before opening the lock files. Charge directory listings to `work`.
+fn cargo_lock_paths(
+    root: &crate::fsat::Dir,
+    work: &mut Work,
+    cap: Option<usize>,
+) -> io::Result<(Vec<CargoLockPath>, Vec<PathBuf>)> {
     let mut locks = Vec::new();
+    let mut absent = Vec::new();
     let mut dirs = 0;
     let mut level: Vec<PathBuf> = vec![PathBuf::new()];
     for depth in 0..=3 {
@@ -3123,14 +3207,16 @@ fn cargo_lock_paths(root: &crate::fsat::Dir, work: &mut Work) -> io::Result<Vec<
                 root
             } else {
                 child = cargo_lock_dir(root, &rel)?;
-                if let Some(stat) = child.stat(OsStr::new(".cargo-lock"))? {
-                    if locks.len() == 256 {
-                        return Err(io::Error::other("too many locks to hold"));
-                    }
-                    locks.push((rel.clone(), stat.ids));
-                }
                 &child
             };
+            if let Some(stat) = dir.stat(OsStr::new(".cargo-lock"))? {
+                if cap.is_some_and(|cap| locks.len() == cap) {
+                    return Err(io::Error::other("too many locks to hold"));
+                }
+                locks.push((rel.clone(), stat.ids));
+            } else {
+                absent.push(rel.clone());
+            }
             if depth == 3 {
                 continue;
             }
@@ -3161,7 +3247,7 @@ fn cargo_lock_paths(root: &crate::fsat::Dir, work: &mut Work) -> io::Result<Vec<
         level = next;
     }
     locks.sort_unstable();
-    Ok(locks)
+    Ok((locks, absent))
 }
 
 /// Opens `path` for reading without blocking (`O_NONBLOCK`: a FIFO with no
@@ -3932,9 +4018,9 @@ fn aside_in_use(
     };
     let locks = match held {
         Some(held) => verify_cargo_locks(&dir, work, held),
-        None => match cargo_lock_held_charged(&dir, work) {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => return Some("a cargo holds its .cargo-lock".to_owned()),
+        None => match cargo_lock_probe(&dir, work) {
+            Ok(false) => Ok(()),
+            Ok(true) => return Some("a cargo holds its .cargo-lock".to_owned()),
             Err(error) => Err(error),
         },
     };
@@ -3984,9 +4070,15 @@ fn delete(
     // One budget for both scans of the delete (before and after the rename):
     // the first must leave room for the second.
     let mut work = Work::new(locked_work_limit());
-    let cargo_locks = match cargo_lock_root(&plan.target, Some(ids))
-        .and_then(|root| cargo_lock_held_charged(&root, &mut work))
-    {
+    let lock_root = match cargo_lock_root(&plan.target, Some(ids)) {
+        Ok(root) => root,
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("a .cargo-lock can't be checked: {error}"),
+            };
+        }
+    };
+    let cargo_locks = match cargo_lock_held_charged(&lock_root, &mut work) {
         Ok(Some(locks)) => locks,
         Ok(None) => {
             return Outcome::Skipped {
@@ -3999,6 +4091,21 @@ fn delete(
             };
         }
     };
+    // A directory that had no lock when it was scanned gets none before
+    // the record and the rename.
+    match cargo_locks.none_appeared(&lock_root) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Outcome::Skipped {
+                reason: "a .cargo-lock appeared after the scan".to_owned(),
+            };
+        }
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("a .cargo-lock can't be checked: {error}"),
+            };
+        }
+    }
     if !work.fits_again() {
         return Outcome::Skipped {
             reason: format!(
@@ -4092,7 +4199,7 @@ fn delete(
     // 4.3 and 4.4: the aside copy is in use: rename it back (still holding
     // the lease, so a waiting builder never sees a half-state), or, if T
     // exists again, leave it for a person as a durable conflict.
-    if let Some(why) = aside_in_use(&aside, ids, in_use, &mut work, Some(&cargo_locks)) {
+    if let Some(why) = aside_in_use(&aside, ids, in_use, &mut work, Some(&cargo_locks.locks)) {
         if matches!(w.ids(t_name), Ok(None)) && w.rename_new(&aside_name, t_name).is_ok() {
             // The rename back reaches the disk before the record goes: a
             // crash can't leave the record cleared and T still aside.
@@ -4930,9 +5037,15 @@ fn trim(
 ) -> Outcome {
     let (lease, kache, overlap) = locks;
     // 4.T1: no cargo builds there, and no process runs from a trimmed path.
-    let cargo_locks = match cargo_lock_root(&plan.target, plan.seen.ids)
-        .and_then(|root| cargo_lock_held_charged(&root, work))
-    {
+    let lock_root = match cargo_lock_root(&plan.target, plan.seen.ids) {
+        Ok(root) => root,
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("a .cargo-lock can't be checked: {error}"),
+            };
+        }
+    };
+    let cargo_locks = match cargo_lock_held_charged(&lock_root, work) {
         Ok(Some(locks)) => locks,
         Ok(None) => {
             return Outcome::Skipped {
@@ -5071,6 +5184,21 @@ fn trim(
             "prune.pass",
             serde_json::json!({ "open_parents": pass.open_parents() }),
         );
+    }
+    // A directory that had no lock when it was scanned gets none before the
+    // record and the renames.
+    match cargo_locks.none_appeared(&lock_root) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Outcome::Skipped {
+                reason: "a .cargo-lock appeared after the scan".to_owned(),
+            };
+        }
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("a .cargo-lock can't be checked: {error}"),
+            };
+        }
     }
     let renames: Vec<(PathBuf, PathBuf)> = moves
         .iter()
