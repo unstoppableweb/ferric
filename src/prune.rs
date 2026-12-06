@@ -6585,16 +6585,23 @@ fn finish_one(
                     TrimAsideError::MarkerCheck | TrimAsideError::Read(_) => FAILED,
                 };
                 errors.push(reason.to_owned());
-                kept.add(path, size_of(path, *recorded), reason);
+                // The bytes only of a copy that was still the recorded entry
+                // when the check read it: a replacement is not measured.
+                let bytes = match error {
+                    TrimAsideError::MarkerCheck => size_of(path, *recorded),
+                    TrimAsideError::Changed | TrimAsideError::Read(_) => None,
+                };
+                kept.add(path, bytes, reason);
                 false
             });
-            found.retain(|(dir, _, recorded, aside)| {
+            found.retain(|(dir, _, _, aside)| {
                 let same_parent = aside
                     .parent()
                     .is_some_and(|parent| parent_still(parent, dir));
                 if !same_parent {
                     errors.push(PARENT_CHANGED.to_owned());
-                    kept.add(aside, size_of(aside, *recorded), PARENT_CHANGED);
+                    // The parent is another directory now: not measured.
+                    kept.add(aside, None, PARENT_CHANGED);
                 }
                 same_parent
             });
