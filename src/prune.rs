@@ -3461,6 +3461,24 @@ fn held_names_unchanged(
     Ok(())
 }
 
+/// The directory `rel` below the open dir `root`, opened one plain name at a
+/// time. `rel` is not empty.
+fn open_below(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat::Dir> {
+    let mut names = Vec::new();
+    for part in rel.components() {
+        match part {
+            std::path::Component::Normal(name) => names.push(name),
+            std::path::Component::CurDir => {}
+            _ => return Err(io::Error::other("not a plain path below the target")),
+        }
+    }
+    let (first, rest) = names
+        .split_first()
+        .ok_or_else(|| io::Error::other("expected a directory below the target"))?;
+    rest.iter()
+        .try_fold(root.child(first)?, |dir, name| dir.child(name))
+}
+
 fn cargo_lock_dir(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat::Dir> {
     let mut parts = rel.iter();
     let first = parts
@@ -6479,6 +6497,8 @@ fn finish_one(
                 .ok()
                 .and_then(|root| root.self_stat().ok())
                 .map(|stat| stat.ids);
+            // A test pause point.
+            crate::fault::pause("prune.recovery-root-opened");
             let mut found = Vec::new();
             let mut unmatched = 0usize;
             let mut errors = Vec::new();
@@ -6498,7 +6518,12 @@ fn finish_one(
                         let rel = parent
                             .strip_prefix(&entry.target)
                             .map_err(|_| io::Error::other("outside the target"))?;
-                        Ok((crate::fsat::Dir::open_under(&entry.target, rel)?, name))
+                        // The parent is opened through the target root that
+                        // was opened first.
+                        let root = lock_root
+                            .as_ref()
+                            .map_err(|error| io::Error::other(error.to_string()))?;
+                        Ok((open_below(root, rel)?, name))
                     });
                 match reached {
                     Ok((dir, name)) => match (dir.ids(name), recorded) {
