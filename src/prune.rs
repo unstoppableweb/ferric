@@ -3195,10 +3195,16 @@ struct HeldLocks {
 }
 
 impl HeldLocks {
-    /// No `.cargo-lock` appeared in a directory that had none when it was
-    /// scanned.
-    fn none_appeared(&self, root: &crate::fsat::Dir) -> io::Result<bool> {
-        none_appeared_in(root, &self.absent, None)
+    /// The check just before the record: `Ok(false)` when a `.cargo-lock`
+    /// appeared in a directory that had none when it was scanned. Each held
+    /// lock name must still lead to the file that is held (an error if not).
+    /// Each look is charged to `work`.
+    fn recheck(&self, root: &crate::fsat::Dir, work: &mut Work) -> io::Result<bool> {
+        if !none_appeared_in(root, &self.absent, Some(work))? {
+            return Ok(false);
+        }
+        held_names_unchanged(root, &self.locks, work)?;
+        Ok(true)
     }
 }
 
@@ -3355,13 +3361,24 @@ fn verify_cargo_locks_hooked(
     }
     // Each held lock is looked up by its name once more, after the scan:
     // the name still leads to the file that is held.
+    held_names_unchanged(aside, held, work)
+}
+
+/// Each held lock name, looked up in `root`, still leads to the file that is
+/// held. A name that is gone, or leads to another file, is an error. Each
+/// lookup is charged to `work`.
+fn held_names_unchanged(
+    root: &crate::fsat::Dir,
+    held: &[CargoLock],
+    work: &mut Work,
+) -> io::Result<()> {
     for (rel, file) in held {
         work.charge(1)?;
         let child;
         let dir = if rel.as_os_str().is_empty() {
-            aside
+            root
         } else {
-            child = cargo_lock_dir(aside, rel)?;
+            child = cargo_lock_dir(root, rel)?;
             &child
         };
         let stat = dir
@@ -4331,9 +4348,22 @@ fn delete(
             };
         }
     };
+    // The second scan, and with it two sets of looks (one before the record,
+    // one after the rename): one at each directory that had no lock and one
+    // at each held lock. Each is charged to the budget.
+    let looks = 2 * (cargo_locks.absent.len() + cargo_locks.locks.len()) as u64;
+    if !work.fits_again(looks) {
+        return Outcome::Skipped {
+            reason: format!(
+                "a .cargo-lock can't be checked: more than {} entries for both scans",
+                work.max
+            ),
+        };
+    }
     // A directory that had no lock when it was scanned gets none before
-    // the record and the rename.
-    match cargo_locks.none_appeared(&lock_root) {
+    // the record and the rename, and each held lock name still leads to the
+    // held file.
+    match cargo_locks.recheck(&lock_root, &mut work) {
         Ok(true) => {}
         Ok(false) => {
             return Outcome::Skipped {
@@ -4345,17 +4375,6 @@ fn delete(
                 reason: format!("a .cargo-lock can't be checked: {error}"),
             };
         }
-    }
-    // The second scan, and after it one look at each directory that had no
-    // lock and one at each held lock (each is charged to the budget).
-    let second_looks = (cargo_locks.absent.len() + cargo_locks.locks.len()) as u64;
-    if !work.fits_again(second_looks) {
-        return Outcome::Skipped {
-            reason: format!(
-                "a .cargo-lock can't be checked: more than {} entries for both scans",
-                work.max
-            ),
-        };
     }
     // 4.1: bump the generation, set `deleting` and record the exact aside
     // path and T's dev and inode, in one atomic write.
@@ -5436,9 +5455,10 @@ fn trim(
         );
     }
     // A directory that had no lock when it was scanned gets none before the
-    // record and the renames. The root and the kept parents are compared once
-    // more after it, just before the record.
-    match cargo_locks.none_appeared(&lock_root) {
+    // record and the renames, and each held lock name still leads to the held
+    // file. The root and the kept parents are compared once more after it,
+    // just before the record.
+    match cargo_locks.recheck(&lock_root, &mut *pass.work) {
         Ok(true) => {}
         Ok(false) => {
             return Outcome::Skipped {
@@ -6798,6 +6818,30 @@ mod tests {
                 let _ = fs::remove_file(&lock);
             });
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn the_recheck_before_the_record_looks_at_each_name_and_charges_each_look() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let lock = root.join("p0/.cargo-lock");
+        fs::create_dir_all(root.join("p0")).unwrap();
+        fs::write(&lock, b"").unwrap();
+        let dir = Dir::open(&root).unwrap();
+        let held = super::cargo_lock_held_charged(&dir, &mut Work::new(0))
+            .unwrap()
+            .unwrap();
+        // The root had no lock (one look) and p0 has the held lock (one look).
+        assert!(held.recheck(&dir, &mut Work::new(1)).is_err());
+        assert!(held.recheck(&dir, &mut Work::new(2)).unwrap());
+        // A lock appears in the root: reported, not an error.
+        fs::write(root.join(".cargo-lock"), b"").unwrap();
+        assert!(!held.recheck(&dir, &mut Work::new(0)).unwrap());
+        fs::remove_file(root.join(".cargo-lock")).unwrap();
+        // Another file takes the name of the held lock: an error.
+        fs::remove_file(&lock).unwrap();
+        fs::write(&lock, b"").unwrap();
+        assert!(held.recheck(&dir, &mut Work::new(0)).is_err());
     }
 
     #[test]

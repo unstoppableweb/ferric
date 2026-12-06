@@ -71,7 +71,7 @@ The pass keeps one open descriptor per distinct parent, not one per candidate. E
 The pass charges every listing under the locks to one budget of 2,000,000 entries per target. This includes ancestor listings, deep walks, marker walks, re-reads, allowlist name checks, and the `.cargo-lock` scan. All listings use directory descriptors. No separate limit applies at half the budget.
 
 - The allowlist check streams each directory once per identity and modification time, not once per candidate. It keeps only the names it needs.
-- The `.cargo-lock` scan streams each directory and keeps only the directories it finds. Before a whole-target rename, ferric checks that both this scan and the scan after the rename fit the same budget.
+- The `.cargo-lock` scan streams each directory and keeps only the directories it finds. Before a whole-target rename, ferric checks that this scan, the scan after the rename, and two sets of looks (one at each directory that had no lock and one at each held lock, before the record and after the rename) fit the same budget.
 - A listing stops at the entry limit. It does not read the entire directory first. When the budget runs out, all later listings fail. A read error never means the directory is empty.
 - If a re-read cannot finish within the budget, ferric leaves the target alone for the next pass. A walk that exceeds the limit counts as a marker veto or a failed deep check, as applicable.
 
