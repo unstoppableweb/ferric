@@ -3461,9 +3461,9 @@ fn held_names_unchanged(
     Ok(())
 }
 
-/// The directory `rel` below the open dir `root`, opened one plain name at a
-/// time. `rel` is not empty.
-fn open_below(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat::Dir> {
+/// The identity of the directory `rel` below the open dir `root`, opened one
+/// plain name at a time. An empty `rel` is `root` itself.
+fn ids_below(root: &crate::fsat::Dir, rel: &Path) -> io::Result<(u64, u64)> {
     let mut names = Vec::new();
     for part in rel.components() {
         match part {
@@ -3472,11 +3472,13 @@ fn open_below(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat::Di
             _ => return Err(io::Error::other("not a plain path below the target")),
         }
     }
-    let (first, rest) = names
-        .split_first()
-        .ok_or_else(|| io::Error::other("expected a directory below the target"))?;
-    rest.iter()
-        .try_fold(root.child(first)?, |dir, name| dir.child(name))
+    let Some((first, rest)) = names.split_first() else {
+        return root.self_stat().map(|stat| stat.ids);
+    };
+    let dir = rest
+        .iter()
+        .try_fold(root.child(first)?, |dir, name| dir.child(name))?;
+    dir.self_stat().map(|stat| stat.ids)
 }
 
 fn cargo_lock_dir(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat::Dir> {
@@ -6491,7 +6493,7 @@ fn finish_one(
             const FAILED: &str = "the trim aside failed verification and was not deleted";
             const PARENT_CHANGED: &str = "the trim aside parent changed";
             // The probe goes through the target root that was opened first.
-            let lock_root = cargo_lock_root(&entry.target, target::ids(&entry.target));
+            let lock_root = crate::fsat::Dir::open(&entry.target);
             let root_ids = lock_root
                 .as_ref()
                 .ok()
@@ -6519,12 +6521,7 @@ fn finish_one(
                         let rel = parent
                             .strip_prefix(&entry.target)
                             .map_err(|_| io::Error::other("outside the target"))?;
-                        // The parent is opened through the target root that
-                        // was opened first.
-                        let root = lock_root
-                            .as_ref()
-                            .map_err(|error| io::Error::other(error.to_string()))?;
-                        Ok((open_below(root, rel)?, name))
+                        Ok((crate::fsat::Dir::open_under(&entry.target, rel)?, name))
                     });
                 match reached {
                     Ok((dir, name)) => match (dir.ids(name), recorded) {
@@ -6563,6 +6560,8 @@ fn finish_one(
                     }
                 }
             }
+            // A test pause point.
+            crate::fault::pause("prune.recovery-parents-opened");
             found.retain(|(_, _, recorded, p)| {
                 if mount_reason(p).is_none() {
                     return true;
@@ -6651,35 +6650,36 @@ fn finish_one(
             let locks = if found.is_empty() && !reached_gone {
                 Ok(false)
             } else {
-                if !found.is_empty() {
-                    // A test pause point.
-                    crate::fault::pause("prune.recovery-lock-probe");
-                }
+                // A test pause point.
+                crate::fault::pause("prune.recovery-lock-probe");
                 match &lock_root {
-                    Ok(root) => {
-                        let probed = if found.is_empty() {
-                            Ok(false)
-                        } else {
-                            cargo_lock_probe(root, &mut lock_work)
+                    Ok(root) => cargo_lock_probe(root, &mut lock_work).and_then(|held| {
+                        // A directory that was found by its path is also the
+                        // directory that the root leads to.
+                        let bound = |dir: &crate::fsat::Dir, parent: &Path| {
+                            let Ok(rel) = parent.strip_prefix(&entry.target) else {
+                                return false;
+                            };
+                            let Ok(own) = dir.self_stat() else {
+                                return false;
+                            };
+                            parent_still(parent, dir)
+                                && ids_below(root, rel).is_ok_and(|ids| ids == own.ids)
                         };
-                        probed.and_then(|held| {
-                            let same = root_ids.is_some()
-                                && target::ids(&entry.target) == root_ids
-                                && found.iter().all(|(dir, _, _, aside)| {
-                                    aside
-                                        .parent()
-                                        .is_some_and(|parent| parent_still(parent, dir))
-                                })
-                                && gone_in.iter().all(|(dir, path)| {
-                                    path.as_deref().is_none_or(|path| parent_still(path, dir))
-                                });
-                            if same {
-                                Ok(held)
-                            } else {
-                                Err(io::Error::other("the target changed during the check"))
-                            }
-                        })
-                    }
+                        let same = root_ids.is_some()
+                            && target::ids(&entry.target) == root_ids
+                            && found.iter().all(|(dir, _, _, aside)| {
+                                aside.parent().is_some_and(|parent| bound(dir, parent))
+                            })
+                            && gone_in.iter().all(|(dir, path)| {
+                                path.as_deref().is_none_or(|path| bound(dir, path))
+                            });
+                        if same {
+                            Ok(held)
+                        } else {
+                            Err(io::Error::other("the target changed during the check"))
+                        }
+                    }),
                     Err(error) => Err(io::Error::other(error.to_string())),
                 }
             };
