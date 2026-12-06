@@ -624,6 +624,37 @@ fn a_cargo_lock_that_changes_after_the_rename_puts_the_target_back() {
 }
 
 #[test]
+fn a_profile_created_before_the_verify_of_the_renamed_copy_puts_the_target_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::write(t.join("debug/.cargo-lock"), []).unwrap();
+    let pauses = lab.sb.root.join("pauses-new-profile");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.renamed:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.renamed"));
+    // A profile directory, with a lock, that the first scan never saw.
+    let aside = aside_copy(&lab);
+    fs::create_dir_all(aside.join("release")).unwrap();
+    fs::write(aside.join("release/.cargo-lock"), []).unwrap();
+    go(&pauses, "prune.renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(t.join("debug").is_dir(), "{}", prune_out(&lab));
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "active", "{}", prune_out(&lab));
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+}
+
+#[test]
 fn a_leftover_copy_with_more_locks_than_the_cap_is_still_probed() {
     let lab = lab(1);
     lab.build(0);
@@ -6220,6 +6251,43 @@ fn a_verify_that_runs_out_of_budget_rolls_the_sweep_back() {
 }
 
 #[test]
+fn an_unchanged_tree_never_rolls_back_for_the_lock_checks() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // A lock that the trim holds: the check after the renames looks it up.
+    fs::write(t.join("debug/.cargo-lock"), []).unwrap();
+    let _all = pass_target(&t, &["debug"], 2);
+    let trace = lab.sb.root.join("trace-lock-budget");
+    let mut renames = 0;
+    // Every work limit at which the renames start: a roll back for the budget
+    // may come from a walk, never from the lock checks (they were kept back).
+    for limit in 4..=400u64 {
+        let _ = fs::remove_file(&trace);
+        let report = sweep_cli(
+            &lab,
+            &[
+                ("FERRIC_TEST_WORK_LIMIT", &limit.to_string()),
+                ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+            ],
+        );
+        let steps = fs::read_to_string(&trace).unwrap_or_default();
+        if !steps.contains("prune.trim-renamed") {
+            continue;
+        }
+        renames += 1;
+        assert!(
+            !report.contains("can't be checked after the renames"),
+            "limit {limit}: {report}"
+        );
+        if steps.contains("prune.trim-verified") {
+            break;
+        }
+    }
+    assert!(renames > 1, "the limits at which the renames start");
+}
+
+#[test]
 fn a_held_record_decodes_as_sweeping_in_an_older_ferric_and_stays_through_a_build() {
     #[derive(Debug, serde::Deserialize)]
     #[serde(tag = "kind", rename_all = "snake_case")]
@@ -6751,6 +6819,8 @@ fn a_whole_target_delete_needs_room_for_all_the_lock_checks() {
     let lab = lab(1);
     lab.build(0);
     let t = lab.target(0);
+    // A lock that the delete holds: the checks after the scan look it up too.
+    fs::write(t.join("debug/.cargo-lock"), []).unwrap();
     let old = ferric::target::ids(&t).unwrap();
     // The entries that one scan reads.
     let one = (1..1000u64)
@@ -6765,6 +6835,13 @@ fn a_whole_target_delete_needs_room_for_all_the_lock_checks() {
     // The first scan and every check after it, less one entry: the target is
     // left before the rename.
     let all = one + lock_checks_after_scan(&t, one);
+    // With a held lock, the earlier formulas give other thresholds.
+    assert_ne!(
+        all,
+        one * 2 + lock_scan_dirs(&t, 0).0,
+        "one lock changes it"
+    );
+    assert_ne!(all, one * 3 + lock_scan_dirs(&t, 0).0 * 2);
     let (report, trace) = delete_with_limit(&lab, all - 1);
     assert_eq!(ferric::target::ids(&t), Some(old), "T was moved: {report}");
     assert!(!trace.contains("prune.aside-renamed"), "{trace}");

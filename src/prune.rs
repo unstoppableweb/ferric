@@ -842,6 +842,9 @@ struct Work {
     max: u64,
     /// Once a listing went over the limit, every later listing fails.
     exhausted: bool,
+    /// Entries kept back for a later check: the walks and listings in between
+    /// stop that many short of the limit (see [`Work::reserve`]).
+    reserved: u64,
 }
 
 impl Work {
@@ -850,7 +853,29 @@ impl Work {
             used: 0,
             max,
             exhausted: false,
+            reserved: 0,
         }
+    }
+
+    /// Keeps `n` entries back for a later check. `false` when they don't fit
+    /// inside the limit now. Until [`Work::release`], every other count stops
+    /// `n` short of the limit, so the later check never runs out of budget
+    /// because of what ran before it.
+    fn reserve(&mut self, n: u64) -> bool {
+        if self.max != 0 && self.used.saturating_add(self.reserved).saturating_add(n) > self.max {
+            return false;
+        }
+        self.reserved = self.reserved.saturating_add(n);
+        true
+    }
+
+    /// Gives the kept back entries to the later check that they were for.
+    fn release(&mut self) {
+        self.reserved = 0;
+    }
+
+    fn over(&self) -> bool {
+        self.max != 0 && self.used.saturating_add(self.reserved) > self.max
     }
 
     /// `n` more entries of work, counted (a lock that is probed counts as
@@ -860,7 +885,7 @@ impl Work {
             return Err(io::Error::other(format!("more than {} entries", self.max)));
         }
         self.used += n;
-        if self.max != 0 && self.used > self.max {
+        if self.over() {
             self.exhausted = true;
             return Err(io::Error::other(format!("more than {} entries", self.max)));
         }
@@ -910,7 +935,7 @@ impl Work {
         }
         dir.visit_with(u64::MAX, fail_read, &mut |name, ino| {
             self.used += 1;
-            if self.max != 0 && self.used > self.max {
+            if self.over() {
                 self.exhausted = true;
                 return Err(io::Error::other(format!("more than {} entries", self.max)));
             }
@@ -5492,9 +5517,9 @@ fn trim(
         };
     }
     // The check after the renames (the scan again, a look at each directory
-    // that had no lock, and each held name) fits the budget before anything
-    // is recorded.
-    if !pass.work.room_for(cargo_locks.looks(scan)) {
+    // that had no lock, and each held name) is kept back from the budget
+    // before anything is recorded: the walks in between stop short of it.
+    if !pass.work.reserve(cargo_locks.looks(scan)) {
         return Outcome::Skipped {
             reason: format!(
                 "a .cargo-lock can't be checked: more than {} entries for all the checks",
@@ -5679,6 +5704,7 @@ fn trim(
     // The held locks once more, after the renames: the scan of the target
     // finds the same locks, each name leads to the held file, and no
     // directory that had no lock has one now. Any change puts the copies back.
+    pass.work.release();
     if bad.is_none()
         && let Err(error) = verify_cargo_locks(&lock_root, &mut *pass.work, &cargo_locks.locks)
     {
@@ -6866,6 +6892,43 @@ mod tests {
                 fs::remove_file(&lock).unwrap();
             });
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn a_lock_in_a_directory_that_is_new_before_the_verify_fails_the_verify() {
+        let (_tmp, root, dir, held) = held_lock_fixture();
+        super::verify_cargo_locks(&dir, &mut Work::new(0), &held.locks).unwrap();
+        // A profile that the first scan never saw, with a lock in it, exists
+        // before the verify scans.
+        fs::create_dir_all(root.join("release")).unwrap();
+        fs::write(root.join("release/.cargo-lock"), b"").unwrap();
+        assert!(super::verify_cargo_locks(&dir, &mut Work::new(0), &held.locks).is_err());
+        // A lock in a directory that the scan listed also fails it.
+        fs::remove_file(root.join("release/.cargo-lock")).unwrap();
+        let error =
+            super::verify_cargo_locks_hooked(&dir, &mut Work::new(0), &held.locks, &mut || {
+                fs::write(root.join("release/.cargo-lock"), b"").unwrap();
+            });
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn the_work_that_is_kept_back_is_not_spent_by_other_counts() {
+        let mut work = Work::new(10);
+        work.charge(4).unwrap();
+        // Six are left: 4 can be kept back, 3 more cannot.
+        assert!(work.reserve(4));
+        assert!(!work.reserve(3));
+        // The others stop at 6: two more fit, then it is over.
+        work.charge(2).unwrap();
+        assert!(work.charge(1).is_err());
+        // Released, the kept back entries are for the check they were for.
+        let mut work = Work::new(10);
+        work.charge(4).unwrap();
+        assert!(work.reserve(6));
+        work.release();
+        work.charge(6).unwrap();
+        assert!(work.charge(1).is_err());
     }
 
     #[test]
