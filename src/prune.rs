@@ -6507,7 +6507,8 @@ fn finish_one(
             let mut kept = KeptAsides::default();
             // Directories of asides already gone: synced before the record
             // goes, so a power loss can't bring one back without a record.
-            let mut gone_in = Vec::new();
+            // A directory that was reached through the target root keeps its path.
+            let mut gone_in: Vec<(crate::fsat::Dir, Option<PathBuf>)> = Vec::new();
             for (index, (_, aside)) in items.iter().enumerate() {
                 let recorded = ids.get(index).copied().flatten();
                 let reached = aside
@@ -6527,7 +6528,9 @@ fn finish_one(
                     });
                 match reached {
                     Ok((dir, name)) => match (dir.ids(name), recorded) {
-                        (Ok(None), _) => gone_in.push(dir),
+                        (Ok(None), _) => {
+                            gone_in.push((dir, aside.parent().map(Path::to_path_buf)));
+                        }
                         (Ok(Some((now, _))), Some(recorded)) if now == recorded => {
                             found.push((dir, name, recorded, aside.as_path()));
                         }
@@ -6551,7 +6554,7 @@ fn finish_one(
                     // directory that still exists recorded that removal:
                     // it is synced too, before the record goes.
                     Err(_) if provably_absent(aside) => match nearest_dir(&entry.target, aside) {
-                        Some(dir) => gone_in.push(dir),
+                        Some(dir) => gone_in.push((dir, None)),
                         None => unmatched += 1,
                     },
                     Err(_) => {
@@ -6642,26 +6645,41 @@ fn finish_one(
             // once. A lock that is held, or that can't be checked, leaves
             // every copy and the record for a later pass.
             let mut lock_work = Work::new(locked_work_limit());
-            let locks = if found.is_empty() {
+            // The target root and the directories reached through it are checked
+            // before a copy is deleted and before the record is cleared.
+            let reached_gone = gone_in.iter().any(|(_, path)| path.is_some());
+            let locks = if found.is_empty() && !reached_gone {
                 Ok(false)
             } else {
-                // A test pause point.
-                crate::fault::pause("prune.recovery-lock-probe");
+                if !found.is_empty() {
+                    // A test pause point.
+                    crate::fault::pause("prune.recovery-lock-probe");
+                }
                 match &lock_root {
-                    Ok(root) => cargo_lock_probe(root, &mut lock_work).and_then(|held| {
-                        let same = root_ids.is_some()
-                            && target::ids(&entry.target) == root_ids
-                            && found.iter().all(|(dir, _, _, aside)| {
-                                aside
-                                    .parent()
-                                    .is_some_and(|parent| parent_still(parent, dir))
-                            });
-                        if same {
-                            Ok(held)
+                    Ok(root) => {
+                        let probed = if found.is_empty() {
+                            Ok(false)
                         } else {
-                            Err(io::Error::other("the target changed during the check"))
-                        }
-                    }),
+                            cargo_lock_probe(root, &mut lock_work)
+                        };
+                        probed.and_then(|held| {
+                            let same = root_ids.is_some()
+                                && target::ids(&entry.target) == root_ids
+                                && found.iter().all(|(dir, _, _, aside)| {
+                                    aside
+                                        .parent()
+                                        .is_some_and(|parent| parent_still(parent, dir))
+                                })
+                                && gone_in.iter().all(|(dir, path)| {
+                                    path.as_deref().is_none_or(|path| parent_still(path, dir))
+                                });
+                            if same {
+                                Ok(held)
+                            } else {
+                                Err(io::Error::other("the target changed during the check"))
+                            }
+                        })
+                    }
                     Err(error) => Err(io::Error::other(error.to_string())),
                 }
             };
@@ -6757,7 +6775,7 @@ fn finish_one(
                 }
             } else if errors.is_empty()
                 && found.iter().all(|(dir, _, _, _)| dir.sync().is_ok())
-                && gone_in.iter().all(|dir| dir.sync().is_ok())
+                && gone_in.iter().all(|(dir, _)| dir.sync().is_ok())
             {
                 clear_pending(home, &entry.id, |p| p == pending);
                 let _ = bytes;

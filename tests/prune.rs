@@ -1850,6 +1850,55 @@ fn trim_recovery_keeps_its_copy_when_the_target_path_changes_early() {
 }
 
 #[test]
+fn trim_recovery_keeps_its_record_when_the_target_changes() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let incremental = target.join("debug/incremental");
+    let original = incremental.join("w-old");
+    let aside = incremental.join(".w-old.ferric-trim-1-1");
+    fs::create_dir_all(original.join("nested")).unwrap();
+    fs::write(original.join("nested/data"), b"data").unwrap();
+    let recorded = ferric::target::ids(&original).unwrap();
+    fs::rename(&original, &aside).unwrap();
+    let pending = ferric::target::Pending::Trimming {
+        items: vec![(original, aside.clone())],
+        ids: vec![Some(recorded)],
+    };
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(pending.clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let pauses = lab.sb.root.join("pauses-recovery-none");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.recovery-root-opened:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        reached(&pauses, "prune.recovery-root-opened"),
+        "{}",
+        prune_out(&lab)
+    );
+    // The path of the target names another directory.
+    let saved = lab.sb.root.join("saved-target-none");
+    fs::rename(&target, &saved).unwrap();
+    fs::remove_dir_all(saved.join("debug/incremental/.w-old.ferric-trim-1-1")).unwrap();
+    fs::create_dir_all(&incremental).unwrap();
+    fs::create_dir_all(&aside).unwrap();
+    fs::write(aside.join("kept"), b"kept").unwrap();
+    go(&pauses, "prune.recovery-root-opened");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    // The record stays.
+    assert!(aside.join("kept").is_file(), "{}", prune_out(&lab));
+    assert!(
+        ferric::target::entry(&home, &id).is_some_and(|entry| entry.pending.is_some()),
+        "{}",
+        prune_out(&lab)
+    );
+}
+
+#[test]
 fn trim_recovery_never_follows_a_symlinked_parent() {
     let lab = lab(1);
     lab.build(0);
