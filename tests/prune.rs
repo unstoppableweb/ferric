@@ -1750,6 +1750,59 @@ fn trim_recovery_leaves_the_copies_while_a_cargo_holds_a_lock() {
 }
 
 #[test]
+fn trim_recovery_keeps_its_copy_when_the_target_changes() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let incremental = target.join("debug/incremental");
+    let original = incremental.join("w-old");
+    let aside = incremental.join(".w-old.ferric-trim-1-1");
+    fs::create_dir_all(original.join("nested")).unwrap();
+    fs::write(original.join("nested/data"), b"data").unwrap();
+    let recorded = ferric::target::ids(&original).unwrap();
+    fs::rename(&original, &aside).unwrap();
+    let pending = ferric::target::Pending::Trimming {
+        items: vec![(original, aside.clone())],
+        ids: vec![Some(recorded)],
+    };
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(pending.clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    // A cargo holds a lock of this target.
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(target.join("debug/.cargo-lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let pauses = lab.sb.root.join("pauses-recovery-probe");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.recovery-lock-probe:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        reached(&pauses, "prune.recovery-lock-probe"),
+        "{}",
+        prune_out(&lab)
+    );
+    // The path of the target names another directory.
+    let saved = lab.sb.root.join("saved-target");
+    fs::rename(&target, &saved).unwrap();
+    fs::create_dir_all(target.join("debug")).unwrap();
+    go(&pauses, "prune.recovery-lock-probe");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    // The copy is not deleted.
+    let moved = saved.join("debug/incremental/.w-old.ferric-trim-1-1");
+    assert!(moved.join("nested/data").is_file(), "{}", prune_out(&lab));
+    let report = prune_out(&lab);
+    assert!(report.contains("can't be checked"), "{report}");
+    drop(lock);
+}
+
+#[test]
 fn trim_recovery_never_follows_a_symlinked_parent() {
     let lab = lab(1);
     lab.build(0);

@@ -6472,6 +6472,13 @@ fn finish_one(
             const CANT_CHECK: &str = "the trim aside can't be checked";
             const FAILED: &str = "the trim aside failed verification and was not deleted";
             const PARENT_CHANGED: &str = "the trim aside parent changed";
+            // The probe goes through the target root that was opened first.
+            let lock_root = cargo_lock_root(&entry.target, target::ids(&entry.target));
+            let root_ids = lock_root
+                .as_ref()
+                .ok()
+                .and_then(|root| root.self_stat().ok())
+                .map(|stat| stat.ids);
             let mut found = Vec::new();
             let mut unmatched = 0usize;
             let mut errors = Vec::new();
@@ -6613,8 +6620,25 @@ fn finish_one(
             let locks = if found.is_empty() {
                 Ok(false)
             } else {
-                cargo_lock_root(&entry.target, target::ids(&entry.target))
-                    .and_then(|root| cargo_lock_probe(&root, &mut lock_work))
+                // A test pause point.
+                crate::fault::pause("prune.recovery-lock-probe");
+                match &lock_root {
+                    Ok(root) => cargo_lock_probe(root, &mut lock_work).and_then(|held| {
+                        let same = root_ids.is_some()
+                            && target::ids(&entry.target) == root_ids
+                            && found.iter().all(|(dir, _, _, aside)| {
+                                aside
+                                    .parent()
+                                    .is_some_and(|parent| parent_still(parent, dir))
+                            });
+                        if same {
+                            Ok(held)
+                        } else {
+                            Err(io::Error::other("the target changed during the check"))
+                        }
+                    }),
+                    Err(error) => Err(io::Error::other(error.to_string())),
+                }
             };
             let why = match locks {
                 Ok(false) => None,
