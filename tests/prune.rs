@@ -1482,26 +1482,53 @@ fn trim_recovery_checks_each_aside_before_deletion() {
                 assert!(remaining.is_none());
             }
             "marker" => {
-                assert!(!aside.exists());
-                assert_eq!(ferric::target::ids(&original), Some(recorded));
-                assert!(original.join(&marker).is_file());
-                assert!(original.join("nested/data").is_file());
-                assert!(remaining.is_none());
+                // The copy holds a marker: it is not deleted, and it is not
+                // put back; it stays aside with its record.
+                assert_eq!(outcome["result"], "failed", "{report}");
+                let error = outcome["error"].as_str().unwrap();
+                assert!(
+                    error.contains("the trim aside failed verification and was not deleted"),
+                    "{report}"
+                );
+                // How many copies stay, and their bytes.
+                assert!(
+                    error.contains("1 trim asides stay aside with their record ("),
+                    "{report}"
+                );
+                let bytes: u64 = error
+                    .split("with their record (")
+                    .nth(1)
+                    .and_then(|rest| rest.split(" bytes)").next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                assert!(bytes > 0, "{report}");
+                assert!(aside.join(&marker).is_file());
+                assert!(aside.join("nested/data").is_file());
+                assert!(!original.exists());
+                assert_eq!(remaining, Some(pending));
             }
             "replacement" => {
                 assert_eq!(outcome["result"], "failed", "{report}");
-                assert_eq!(outcome["error"], "the trim aside does not match its record");
+                let error = outcome["error"].as_str().unwrap();
+                assert!(
+                    error.contains("the trim aside does not match its record"),
+                    "{report}"
+                );
+                assert!(
+                    error.contains("1 trim asides stay aside with their record ("),
+                    "{report}"
+                );
                 assert!(aside.join("foreign").is_file());
                 assert!(!original.exists());
                 assert_eq!(remaining, Some(pending));
             }
             "over the limit" => {
-                // No marker was found: the copy is not put back, and it is
-                // not deleted.
+                // The check could not finish: the copy is not deleted.
                 assert_eq!(outcome["result"], "failed", "{report}");
-                assert_eq!(
-                    outcome["error"],
-                    "the trim aside failed verification and was not restored"
+                let error = outcome["error"].as_str().unwrap();
+                assert!(
+                    error.contains("the trim aside failed verification and was not deleted"),
+                    "{report}"
                 );
                 assert!(aside.join("nested/data").is_file());
                 assert!(!original.exists());
