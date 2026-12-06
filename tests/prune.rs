@@ -1421,6 +1421,278 @@ fn a_parent_swapped_for_a_symlink_after_the_checks_never_redirects_a_trim() {
 }
 
 #[test]
+fn trim_recovery_checks_each_aside_before_deletion() {
+    for case in [
+        "clean",
+        "marker",
+        "replacement",
+        "old name taken",
+        "over the limit",
+        "no recorded identity",
+    ] {
+        let lab = lab(1);
+        lab.build(0);
+        let home = lab.sb.home();
+        let target = lab.target(0);
+        let id = lab.id(&target);
+        let incremental = target.join("debug/incremental");
+        let original = incremental.join("w-old");
+        let aside = incremental.join(".w-old.ferric-trim-1-1");
+        fs::create_dir_all(original.join("nested")).unwrap();
+        fs::write(original.join("nested/data"), b"data").unwrap();
+        let recorded = ferric::target::ids(&original).unwrap();
+        fs::rename(&original, &aside).unwrap();
+        let pending = ferric::target::Pending::Trimming {
+            items: vec![(original.clone(), aside.clone())],
+            ids: vec![(case != "no recorded identity").then_some(recorded)],
+        };
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        entry.state = "trimming".to_owned();
+        entry.pending = Some(pending.clone());
+        write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+
+        let marker = Path::new("nested").join(ferric::target::MARKER);
+        if matches!(case, "marker" | "old name taken") {
+            fs::write(aside.join(&marker), b"marker").unwrap();
+        }
+        if case == "replacement" {
+            fs::rename(&aside, lab.sb.root.join("saved-copy")).unwrap();
+            fs::create_dir(&aside).unwrap();
+            fs::write(aside.join("foreign"), b"foreign").unwrap();
+        }
+        if case == "old name taken" {
+            fs::create_dir(&original).unwrap();
+            fs::write(original.join("new-data"), b"new").unwrap();
+        }
+
+        let limit: &[(&str, &str)] = if case == "over the limit" {
+            &[("FERRIC_TEST_WORK_LIMIT", "1")]
+        } else {
+            &[]
+        };
+        let mut pruner = prune_cli(&lab, "live", &["--apply"], limit);
+        assert_eq!(pruner.wait(), Some(0), "{case}: {}", pruner.stderr());
+        let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+        let outcome = &report["leftovers"][0]["outcome"];
+        let remaining = pending_of(&lab, &target);
+        match case {
+            "clean" => {
+                assert_eq!(outcome["result"], "done", "{report}");
+                assert!(!aside.exists());
+                assert!(!original.exists());
+                assert!(remaining.is_none());
+            }
+            "marker" => {
+                // The copy holds a marker: it is not deleted, and it is not
+                // put back; it stays aside with its record.
+                assert_eq!(outcome["result"], "failed", "{report}");
+                let error = outcome["error"].as_str().unwrap();
+                assert!(
+                    error.contains("the trim aside failed verification and was not deleted"),
+                    "{report}"
+                );
+                // How many copies stay, and their bytes.
+                assert!(
+                    error.contains("1 trim asides stay aside with their record ("),
+                    "{report}"
+                );
+                let bytes: u64 = error
+                    .split("with their record (")
+                    .nth(1)
+                    .and_then(|rest| rest.split(" bytes").next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                assert!(bytes > 0, "{report}");
+                assert!(aside.join(&marker).is_file());
+                assert!(aside.join("nested/data").is_file());
+                assert!(!original.exists());
+                assert_eq!(remaining, Some(pending));
+            }
+            "replacement" => {
+                assert_eq!(outcome["result"], "failed", "{report}");
+                let error = outcome["error"].as_str().unwrap();
+                assert!(
+                    error.contains("the trim aside does not match its record"),
+                    "{report}"
+                );
+                assert!(
+                    error.contains("1 trim asides stay aside with their record ("),
+                    "{report}"
+                );
+                assert!(aside.join("foreign").is_file());
+                assert!(!original.exists());
+                assert_eq!(remaining, Some(pending));
+            }
+            "no recorded identity" => {
+                // The copy can't be checked against its record: it stays
+                // aside, and it is counted as one that stays.
+                assert_eq!(outcome["result"], "failed", "{report}");
+                let error = outcome["error"].as_str().unwrap();
+                assert!(
+                    error.contains("1 trim asides stay aside with their record ("),
+                    "{report}"
+                );
+                // The copy was measured: its bytes are known and not zero.
+                let bytes: u64 = error
+                    .split("with their record (")
+                    .nth(1)
+                    .and_then(|rest| rest.split(" bytes").next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                assert!(bytes > 0, "{report}");
+                assert!(aside.join("nested/data").is_file());
+                assert!(!original.exists());
+                assert_eq!(remaining, Some(pending));
+            }
+            "over the limit" => {
+                // The check could not finish: the copy is not deleted.
+                assert_eq!(outcome["result"], "failed", "{report}");
+                let error = outcome["error"].as_str().unwrap();
+                assert!(
+                    error.contains("the trim aside failed verification and was not deleted"),
+                    "{report}"
+                );
+                assert!(aside.join("nested/data").is_file());
+                assert!(!original.exists());
+                assert_eq!(remaining, Some(pending));
+            }
+            "old name taken" => {
+                assert_eq!(outcome["result"], "failed", "{report}");
+                assert!(aside.join(&marker).is_file());
+                assert!(aside.join("nested/data").is_file());
+                assert_eq!(fs::read(original.join("new-data")).unwrap(), b"new");
+                assert_eq!(remaining, Some(pending));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn busy(_: &[&Path], _: bool) -> std::io::Result<Option<String>> {
+    Ok(Some("a process runs from it".to_owned()))
+}
+
+#[test]
+fn a_process_veto_in_trim_recovery_keeps_the_count_of_the_asides_that_stay() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let incremental = target.join("debug/incremental");
+    let (mut items, mut ids, mut asides) = (Vec::new(), Vec::new(), Vec::new());
+    for name in ["w-a", "w-b"] {
+        let original = incremental.join(name);
+        let aside = incremental.join(format!(".{name}.ferric-trim-1-1"));
+        fs::create_dir_all(original.join("nested")).unwrap();
+        fs::write(original.join("nested/data"), b"data").unwrap();
+        ids.push(ferric::target::ids(&original));
+        fs::rename(&original, &aside).unwrap();
+        items.push((original, aside.clone()));
+        asides.push(aside);
+    }
+    let pending = ferric::target::Pending::Trimming { items, ids };
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(pending.clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    // The first copy is another entry than the recorded one. The process scan
+    // of the second one is vetoed.
+    fs::rename(&asides[0], lab.sb.root.join("saved-copy")).unwrap();
+    fs::create_dir(&asides[0]).unwrap();
+    fs::write(asides[0].join("foreign"), b"foreign").unwrap();
+    let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &busy);
+    let reason = match &done[0].1 {
+        Outcome::Skipped { reason } => reason.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(reason.contains("a process runs from it"), "{reason}");
+    assert!(
+        reason.contains("the trim aside does not match its record"),
+        "{reason}"
+    );
+    // Both copies stay: the one that was rejected and the one that the
+    // process veto left untouched.
+    assert!(
+        reason.contains("2 trim asides stay aside with their record ("),
+        "{reason}"
+    );
+    assert!(asides[1].join("nested/data").is_file());
+    assert_eq!(pending_of(&lab, &target), Some(pending));
+    // One event for each copy, with its bytes.
+    let log = fs::read_to_string(home.events_path()).unwrap();
+    let kept: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("\"aside_bytes\""))
+        .collect();
+    assert_eq!(kept.len(), 2, "{log}");
+    for aside in &asides {
+        let path = aside.display().to_string();
+        let line = kept.iter().find(|l| l.contains(&path)).expect("an event");
+        assert!(!line.contains("\"aside_bytes\":null"), "{line}");
+    }
+}
+
+#[test]
+fn a_copy_replaced_after_the_lookup_is_reported_as_not_measured() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let incremental = target.join("debug/incremental");
+    let original = incremental.join("w-a");
+    let aside = incremental.join(".w-a.ferric-trim-1-1");
+    fs::create_dir_all(original.join("nested")).unwrap();
+    fs::write(original.join("nested/data"), vec![7u8; 100_000]).unwrap();
+    let recorded = ferric::target::ids(&original);
+    fs::rename(&original, &aside).unwrap();
+    let pending = ferric::target::Pending::Trimming {
+        items: vec![(original, aside.clone())],
+        ids: vec![recorded],
+    };
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(pending.clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    // Another entry takes the name of the copy before it is checked: it is
+    // not measured.
+    let swapped = AtomicBool::new(false);
+    let saved = lab.sb.root.join("saved-copy");
+    let swap = |_: &[&Path], _: bool| -> std::io::Result<Option<String>> {
+        if !swapped.swap(true, Ordering::SeqCst) {
+            fs::rename(&aside, &saved)?;
+            fs::create_dir(&aside)?;
+            fs::write(aside.join("foreign"), b"foreign")?;
+        }
+        Ok(None)
+    };
+    let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &swap);
+    let error = match &done[0].1 {
+        Outcome::Failed { error } => error.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        error.contains("the trim aside does not match its record"),
+        "{error}"
+    );
+    // The replacement is not given the bytes of the copy that was measured.
+    assert!(
+        error.contains("1 trim asides stay aside with their record (0 bytes, 1 not measured)"),
+        "{error}"
+    );
+    let log = fs::read_to_string(home.events_path()).unwrap();
+    let line = log
+        .lines()
+        .find(|l| l.contains("\"aside_bytes\""))
+        .expect("an event");
+    assert!(line.contains("\"aside_bytes\":null"), "{line}");
+    assert_eq!(pending_of(&lab, &target), Some(pending));
+}
+
+#[test]
 fn trim_recovery_never_follows_a_symlinked_parent() {
     let lab = lab(1);
     lab.build(0);
