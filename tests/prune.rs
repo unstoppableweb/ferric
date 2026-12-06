@@ -1428,6 +1428,7 @@ fn trim_recovery_checks_each_aside_before_deletion() {
         "replacement",
         "old name taken",
         "over the limit",
+        "no recorded identity",
     ] {
         let lab = lab(1);
         lab.build(0);
@@ -1443,7 +1444,7 @@ fn trim_recovery_checks_each_aside_before_deletion() {
         fs::rename(&original, &aside).unwrap();
         let pending = ferric::target::Pending::Trimming {
             items: vec![(original.clone(), aside.clone())],
-            ids: vec![Some(recorded)],
+            ids: vec![(case != "no recorded identity").then_some(recorded)],
         };
         let mut entry = ferric::target::entry(&home, &id).unwrap();
         entry.state = "trimming".to_owned();
@@ -1519,6 +1520,19 @@ fn trim_recovery_checks_each_aside_before_deletion() {
                     "{report}"
                 );
                 assert!(aside.join("foreign").is_file());
+                assert!(!original.exists());
+                assert_eq!(remaining, Some(pending));
+            }
+            "no recorded identity" => {
+                // The copy can't be checked against its record: it stays
+                // aside, and it is counted as one that stays.
+                assert_eq!(outcome["result"], "failed", "{report}");
+                let error = outcome["error"].as_str().unwrap();
+                assert!(
+                    error.contains("1 trim asides stay aside with their record ("),
+                    "{report}"
+                );
+                assert!(aside.join("nested/data").is_file());
                 assert!(!original.exists());
                 assert_eq!(remaining, Some(pending));
             }

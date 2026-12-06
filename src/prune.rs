@@ -6360,12 +6360,20 @@ fn finish_one(
             // One that is there but doesn't match (or can't be reached) is
             // left alone, and so is the record, for a later pass.
             const ASIDE_CHANGED: &str = "the trim aside does not match its record";
+            const CANT_CHECK: &str = "the trim aside can't be checked";
+            const PARENT_CHANGED: &str = "the trim aside parent changed";
             let mut found = Vec::new();
             let mut unmatched = 0usize;
             let mut errors = Vec::new();
             // The asides that stay aside with their record (not deleted): how
             // many, and their bytes.
             let (mut kept, mut kept_bytes) = (0usize, 0u64);
+            let mut keep = |path: &Path, reason: &str| {
+                let bytes = size_of(path);
+                kept += 1;
+                kept_bytes += bytes;
+                report_kept_aside(home, &entry.target, path, bytes, reason);
+            };
             // Directories of asides already gone: synced before the record
             // goes, so a power loss can't bring one back without a record.
             let mut gone_in = Vec::new();
@@ -6389,12 +6397,12 @@ fn finish_one(
                         }
                         (Ok(Some(_)), Some(_)) => {
                             errors.push(ASIDE_CHANGED.to_owned());
-                            let bytes = size_of(aside);
-                            kept += 1;
-                            kept_bytes += bytes;
-                            report_kept_aside(home, &entry.target, aside, bytes, ASIDE_CHANGED);
+                            keep(aside, ASIDE_CHANGED);
                         }
-                        _ => unmatched += 1,
+                        _ => {
+                            unmatched += 1;
+                            keep(aside, CANT_CHECK);
+                        }
                     },
                     // Its directory is gone (or a symlink): if nothing is at
                     // the path, there is nothing left of it. The nearest
@@ -6404,12 +6412,20 @@ fn finish_one(
                         Some(dir) => gone_in.push(dir),
                         None => unmatched += 1,
                     },
-                    Err(_) => unmatched += 1,
+                    Err(_) => {
+                        unmatched += 1;
+                        keep(aside, CANT_CHECK);
+                    }
                 }
             }
-            let before = found.len();
-            found.retain(|(_, _, _, p)| mount_reason(p).is_none());
-            unmatched += before - found.len();
+            found.retain(|(_, _, _, p)| {
+                if mount_reason(p).is_none() {
+                    return true;
+                }
+                unmatched += 1;
+                keep(p, CANT_CHECK);
+                false
+            });
             let paths = scan_roots(found.iter().map(|(_, _, _, p)| *p));
             match in_use(&paths, false) {
                 Ok(None) => {}
@@ -6434,10 +6450,7 @@ fn finish_one(
                     }
                 };
                 errors.push(reason.to_owned());
-                let bytes = size_of(path);
-                kept += 1;
-                kept_bytes += bytes;
-                report_kept_aside(home, &entry.target, path, bytes, reason);
+                keep(path, reason);
                 false
             });
             found.retain(|(dir, _, _, aside)| {
@@ -6445,7 +6458,8 @@ fn finish_one(
                     .parent()
                     .is_some_and(|parent| parent_still(parent, dir));
                 if !same_parent {
-                    errors.push("the trim aside parent changed".to_owned());
+                    errors.push(PARENT_CHANGED.to_owned());
+                    keep(aside, PARENT_CHANGED);
                 }
                 same_parent
             });
