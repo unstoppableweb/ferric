@@ -501,6 +501,24 @@ fn exists_no_follow(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// The most bytes of a marker that are read.
+const MARKER_LIMIT: u64 = 64 * 1024;
+
+/// The text of the marker in the open target `dir` (`Ok(None)`: none), never
+/// through a symlink, and at most [`MARKER_LIMIT`] bytes: more is an error.
+fn read_marker_bounded(dir: &crate::fsat::Dir) -> io::Result<Option<String>> {
+    use std::io::Read as _;
+    let Some(file) = dir.open_existing(std::ffi::OsStr::new(target::MARKER), false)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    file.take(MARKER_LIMIT + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > MARKER_LIMIT {
+        return Err(io::Error::other("the marker is too large"));
+    }
+    Ok(Some(text))
+}
+
 /// The managed predicate (see the phase file). `deep`: also walk `T` for a
 /// `.git` anywhere (bounded, fails closed). Plans walk, outside any lock.
 /// Apply only re-checks the cheap parts.
@@ -511,13 +529,8 @@ fn managed(
     deep: bool,
 ) -> Result<Evidence, String> {
     let t = &entry.target;
-    // 1. Registered (this entry), and the marker matches canonical T.
-    match target::read_marker(t) {
-        Ok(Some(marker)) if &marker.target == t => {}
-        Ok(Some(_)) => return Err("marker-mismatch".to_owned()),
-        Ok(None) => return Err("no-marker".to_owned()),
-        Err(error) => return Err(format!("marker: {error}")),
-    }
+    // 1. Registered (this entry). (The marker is read once, below, through
+    //    the directory that was found owned.)
     if t.canonicalize().ok().as_ref() != Some(t) {
         return Err("not-canonical".to_owned());
     }
@@ -534,25 +547,37 @@ fn managed(
     if !linked {
         return Err("not-a-linked-worktree".to_owned());
     }
-    // 3. T is exactly canonical(W)/target, a real directory (lstat). The
+    // 3. T is exactly canonical(W)/target, a directory this user owns. The
     //    incremental sweep too: a custom root (`CARGO_TARGET_DIR`) is never
     //    swept, so the sweep never reaches outside a real target root.
     if *t != w.join("target") {
         return Err("nonstandard-target".to_owned());
     }
-    if !is_real_dir(&w.join("target")) {
+    if !is_real_dir(t) {
         return Err("target-not-a-real-directory".to_owned());
     }
-    // 3a. No source at its top, and (deep) no `.git` anywhere in it.
-    if exists_no_follow(&t.join("Cargo.toml")) || exists_no_follow(&t.join(".git")) {
-        return Err("source".to_owned());
+    let owned_target = || {
+        crate::fsat::Dir::open(&w)
+            .and_then(|dir| dir.child_owned(std::ffi::OsStr::new("target")))
+            .and_then(|target| target.self_stat().map(|stat| (target, stat.ids)))
+    };
+    let (owned_dir, owned_ids) =
+        owned_target().map_err(|_| "target-not-an-owned-directory".to_owned())?;
+    crate::fault::pause("prune.managed-owned");
+    // 3a. The marker, and no source at its top: read through the directory
+    //     that was found owned, the one the walk below goes through.
+    match read_marker_bounded(&owned_dir) {
+        Ok(Some(text)) => match serde_json::from_str::<target::Marker>(&text) {
+            Ok(marker) if &marker.target == t => {}
+            Ok(_) => return Err("marker-mismatch".to_owned()),
+            Err(error) => return Err(format!("marker: {error}")),
+        },
+        Ok(None) => return Err("no-marker".to_owned()),
+        Err(error) => return Err(format!("marker: {error}")),
     }
-    if deep {
-        walk_for_git(t)?;
-        // A bind mount on the same device escapes the walk's device check:
-        // the kernel's mount list catches it.
-        if let Some(why) = mount_reason(t) {
-            return Err(why);
+    for name in ["Cargo.toml", ".git"] {
+        if !matches!(owned_dir.stat(std::ffi::OsStr::new(name)), Ok(None)) {
+            return Err("source".to_owned());
         }
     }
     // 4. Protected roots win: neither W nor T under one, and none inside T.
@@ -563,59 +588,153 @@ fn managed(
         }
     }
     // 5. Ownership evidence.
-    if let Some(hints) = hints.filter(|h| h.complete && h.fresh(now_ms()))
+    let evidence = if let Some(hints) = hints.filter(|h| h.complete && h.fresh(now_ms()))
         && let Some(listed) = hints.find(&w)
     {
-        return Ok(Evidence::Hints(listed.state));
-    }
-    if cfg.managed_roots.iter().any(|root| {
+        Evidence::Hints(listed.state)
+    } else if cfg.managed_roots.iter().any(|root| {
         let root = root.canonicalize().unwrap_or_else(|_| root.clone());
         w.starts_with(&root)
     }) {
-        return Ok(Evidence::ManagedRoots);
+        Evidence::ManagedRoots
+    } else {
+        return Err("no-ownership-evidence".to_owned());
+    };
+    if deep
+        && entry.pending.is_none()
+        && entry.state == "active"
+        && !matches!(evidence, Evidence::Hints(State::Busy | State::Failed))
+    {
+        crate::fault::pause("prune.managed-walk");
+        walk_dir_for_git(&owned_dir, t)?;
+        // The mount list also finds bind mounts on the same device. It is
+        // read last, so a mount that appeared during the walk is seen.
+        if let Some(why) = mount_reason(t) {
+            return Err(why);
+        }
+        // The walk went through the checked directory: the target is still
+        // that directory.
+        if owned_target().ok().map(|(_, ids)| ids) != Some(owned_ids) {
+            return Err("target-changed-during-the-check".to_owned());
+        }
     }
-    Err("no-ownership-evidence".to_owned())
+    Ok(evidence)
 }
 
 /// Fails if a `.git` exists anywhere under `t`, or if the walk can't be
 /// completed (an unreadable directory, too many entries): fail closed.
 /// Never follows a symlink.
 fn walk_for_git(t: &Path) -> Result<(), String> {
-    let dev = fs::symlink_metadata(t)
-        .map_err(|e| format!("walk {}: {e}", t.display()))?
-        .dev();
-    let mut stack = vec![t.to_path_buf()];
-    let mut seen = 0usize;
-    while let Some(dir) = stack.pop() {
-        // `.git` looked up through the file system, in every directory: on
-        // a case-insensitive volume this also finds `.GIT`. Only a clear
-        // "not found" passes. Any other error fails closed.
+    let root = crate::fsat::Dir::open(t).map_err(|e| format!("walk {}: {e}", t.display()))?;
+    walk_dir_for_git(&root, t)
+}
+
+/// The most directories that the deep walk keeps open at once (its depth).
+const WALK_DEPTH: usize = 160;
+
+/// The walk's entry budget. (Debug builds, the contract tests:
+/// `FERRIC_TEST_WALK_LIMIT` makes it small.)
+fn walk_limit() -> usize {
+    #[cfg(debug_assertions)]
+    if let Some(limit) = std::env::var("FERRIC_TEST_WALK_LIMIT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        return limit.min(WALK_LIMIT);
+    }
+    WALK_LIMIT
+}
+
+/// [`walk_for_git`] through the open directory `root` (`shown` is its path
+/// for messages): every directory below it is opened through its parent's
+/// descriptor, never by path. Only the directories on the current path stay
+/// open, and no more than [`WALK_DEPTH`] of them.
+fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String> {
+    struct Frame {
+        dir: Option<crate::fsat::Dir>,
+        names: std::vec::IntoIter<std::ffi::OsString>,
+        path: PathBuf,
+    }
+    // `.git` looked up through the file system, in every directory: on a
+    // case-insensitive volume this also finds `.GIT`. Only a clear "not
+    // found" passes. Any other error fails closed. Then the entries: they
+    // are charged to the shared budget when they are listed, all at once.
+    fn enter(
+        dir: &crate::fsat::Dir,
+        path: &Path,
+        listed: &mut usize,
+        limit: usize,
+    ) -> Result<Vec<std::ffi::OsString>, String> {
         let lookup = if crate::fault::active("git-lookup-error") {
             Err(io::Error::other("injected lookup error"))
         } else {
-            fs::symlink_metadata(dir.join(".git"))
+            dir.stat(std::ffi::OsStr::new(".git"))
         };
         match lookup {
-            Ok(_) => return Err("source".to_owned()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("walk {}: {e}", dir.display())),
+            Ok(Some(_)) => return Err("source".to_owned()),
+            Ok(None) => {}
+            Err(e) => return Err(format!("walk {}: {e}", path.display())),
         }
-        let entries = fs::read_dir(&dir).map_err(|e| format!("walk {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("walk {}: {e}", dir.display()))?;
-            seen += 1;
-            if seen > WALK_LIMIT || crate::fault::active("walk-too-large") {
-                return Err("walk-too-large".to_owned());
+        let mut names = Vec::new();
+        let (_, over) = dir
+            .visit_limited(limit.saturating_sub(*listed) as u64, &mut |name, _| {
+                names.push(name.to_owned());
+                Ok(())
+            })
+            .map_err(|e| format!("walk {}: {e}", path.display()))?;
+        *listed += names.len();
+        if over || *listed > limit || crate::fault::active("walk-too-large") {
+            return Err("walk-too-large".to_owned());
+        }
+        Ok(names)
+    }
+    let dev = root
+        .self_stat()
+        .map_err(|e| format!("walk {}: {e}", shown.display()))?
+        .ids
+        .0;
+    let limit = walk_limit();
+    let mut listed = 0usize;
+    let mut stack = vec![Frame {
+        dir: None,
+        names: enter(root, shown, &mut listed, limit)?.into_iter(),
+        path: shown.to_path_buf(),
+    }];
+    let mut depth = 1usize;
+    while let Some(frame) = stack.last_mut() {
+        let Some(name) = frame.names.next() else {
+            stack.pop();
+            depth -= 1;
+            continue;
+        };
+        let dir = frame.dir.as_ref().unwrap_or(root);
+        let child_path = frame.path.join(&name);
+        let st = dir
+            .stat(&name)
+            .map_err(|e| format!("walk {}: {e}", child_path.display()))?
+            .ok_or_else(|| format!("walk {}: it vanished", child_path.display()))?;
+        // Another file system (a disk image, a share) inside T.
+        if st.ids.0 != dev {
+            return Err("mount-point".to_owned());
+        }
+        if st.is_dir && !st.is_link {
+            // Fails closed before the next descriptor is opened.
+            if depth >= WALK_DEPTH {
+                return Err("walk-too-deep".to_owned());
             }
-            let meta = fs::symlink_metadata(entry.path())
-                .map_err(|e| format!("walk {}: {e}", entry.path().display()))?;
-            // Another file system (a disk image, a share) inside T.
-            if meta.dev() != dev {
-                return Err("mount-point".to_owned());
+            let child = dir
+                .child(&name)
+                .map_err(|e| format!("walk {}: {e}", child_path.display()))?;
+            if child.self_stat().map(|s| s.ids).ok() != Some(st.ids) {
+                return Err(format!("walk {}: it changed", child_path.display()));
             }
-            if meta.is_dir() {
-                stack.push(entry.path());
-            }
+            let names = enter(&child, &child_path, &mut listed, limit)?.into_iter();
+            depth += 1;
+            stack.push(Frame {
+                dir: Some(child),
+                names,
+                path: child_path,
+            });
         }
     }
     Ok(())
@@ -750,25 +869,14 @@ impl Work {
 
     /// The entries of `dir`, counted. An error past the limit.
     fn list(&mut self, dir: &crate::fsat::Dir) -> io::Result<Vec<(std::ffi::OsString, u64)>> {
-        if self.exhausted {
-            return Err(io::Error::other(format!("more than {} entries", self.max)));
-        }
-        if self.max == 0 {
-            let names = dir.entries()?;
-            self.used += names.len() as u64;
-            return Ok(names);
-        }
-        let (names, over) = dir.entries_limited(self.max.saturating_sub(self.used))?;
-        self.used += names.len() as u64;
-        if over {
-            self.exhausted = true;
-            return Err(io::Error::other(format!("more than {} entries", self.max)));
-        }
+        let mut names = Vec::new();
+        self.visit_entries(dir, false, &mut |name, ino| {
+            names.push((name.to_owned(), ino));
+            Ok(())
+        })?;
         Ok(names)
     }
-}
 
-impl Work {
     /// [`Work::list`], without keeping the names: `visit` gets each entry as
     /// it is read (a wide dir is never held in memory). The same limit, and
     /// the same sticky error past it.
@@ -788,20 +896,26 @@ impl Work {
         fail_read: bool,
         visit: &mut dyn FnMut(&std::ffi::OsStr) -> io::Result<()>,
     ) -> io::Result<()> {
+        self.visit_entries(dir, fail_read, &mut |name, _| visit(name))
+    }
+
+    fn visit_entries(
+        &mut self,
+        dir: &crate::fsat::Dir,
+        fail_read: bool,
+        visit: &mut dyn FnMut(&std::ffi::OsStr, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
         if self.exhausted {
             return Err(io::Error::other(format!("more than {} entries", self.max)));
         }
-        let remaining = if self.max == 0 {
-            u64::MAX
-        } else {
-            self.max.saturating_sub(self.used)
-        };
-        let (count, over) = dir.visit_with(remaining, fail_read, &mut |name, _| visit(name))?;
-        self.used += count;
-        if over {
-            self.exhausted = true;
-            return Err(io::Error::other(format!("more than {} entries", self.max)));
-        }
+        dir.visit_with(u64::MAX, fail_read, &mut |name, ino| {
+            self.used += 1;
+            if self.max != 0 && self.used > self.max {
+                self.exhausted = true;
+                return Err(io::Error::other(format!("more than {} entries", self.max)));
+            }
+            visit(name, ino)
+        })?;
         Ok(())
     }
 
@@ -3436,6 +3550,7 @@ impl<'w> Pass<'w> {
                 name,
                 &at,
                 self.sweep,
+                None,
                 &mut self.clean,
                 &mut *self.work,
             )?;
@@ -3486,6 +3601,7 @@ impl<'w> Pass<'w> {
         name: &std::ffi::OsStr,
         at: &Path,
         sweep: bool,
+        expected: Option<(u64, u64)>,
         clean: &mut Vec<((u64, u64), SystemTime)>,
         work: &mut Work,
     ) -> Result<crate::fsat::Dir, String> {
@@ -3503,13 +3619,22 @@ impl<'w> Pass<'w> {
         if own.ids != st.ids {
             return Err(format!("{} changed while it was opened", at.display()));
         }
+        if expected.is_some_and(|ids| own.ids != ids) {
+            return Err(format!("{} is not the dir that was checked", at.display()));
+        }
         if sweep && !clean.contains(&(own.ids, own.mtime)) {
-            let entries = work
-                .list(&child)
-                .map_err(|e| format!("{} can't be listed: {e}", at.display()))?;
-            if entries.iter().any(|(entry, _)| is_marker_name(entry)) {
+            let mut marker = false;
+            let listed = work.visit(&child, &mut |entry| {
+                if is_marker_name(entry) {
+                    marker = true;
+                    return Err(io::Error::other("a ferric target marker"));
+                }
+                Ok(())
+            });
+            if marker {
                 return Err(format!("a ferric target marker is in {}", at.display()));
             }
+            listed.map_err(|error| format!("{} can't be listed: {error}", at.display()))?;
             // Still the same dir at its name after the read.
             match base.stat(name) {
                 Ok(Some(now)) if now.ids == st.ids && now.mtime == own.mtime => {}
@@ -3549,14 +3674,22 @@ impl<'w> Pass<'w> {
             for held in &self.parents {
                 let mut owned: Option<crate::fsat::Dir> = None;
                 let mut at = self.target.clone();
-                for part in held.rel.components() {
+                for (index, part) in held.rel.components().enumerate() {
                     let std::path::Component::Normal(name) = part else {
                         return Err("not below the target".to_owned());
                     };
                     at.push(name);
                     let base = owned.as_ref().unwrap_or(&self.root);
-                    let child =
-                        Pass::step(base, name, &at, true, &mut self.clean, &mut *self.work)?;
+                    let expected = held.chain.get(index).ok_or("no saved ancestor identity")?;
+                    let child = Pass::step(
+                        base,
+                        name,
+                        &at,
+                        true,
+                        Some(*expected),
+                        &mut self.clean,
+                        &mut *self.work,
+                    )?;
                     owned = Some(child);
                 }
                 // The chain that was read ends at the kept parent.
@@ -3952,33 +4085,59 @@ pub fn apply_paced(
         // root is inside the dir, or the dir is inside its root) has its own
         // lease and `.cargo-lock`: take each lease too (exclusive, never
         // waited for) and hold it through the renames, or leave the target.
-        for other in target::list(home) {
-            let overlaps = plan
-                .items
-                .iter()
-                .any(|i| other.target.starts_with(&i.path) || i.path.starts_with(&other.target));
-            if other.id == plan.id || !overlaps {
-                continue;
-            }
-            match crate::lease::try_exclusive_briefly(home, &other.id) {
-                Ok(Some(held)) => overlap.push(held),
-                Ok(None) => {
-                    return Outcome::Skipped {
-                        reason: format!(
-                            "a build holds the lease of an overlapping target: {}",
-                            other.target.display()
-                        ),
-                    };
+        let mut overlapping: Vec<(PathBuf, String)> = Vec::new();
+        let scan = target::registry(home)
+            .and_then(|dir| {
+                work.visit(&dir, &mut |name| {
+                    if Path::new(name).extension().is_none_or(|ext| ext != "json") {
+                        return Ok(());
+                    }
+                    let other: Entry = dir
+                        .read_text(name)
+                        .and_then(|text| {
+                            let text =
+                                text.ok_or_else(|| io::Error::other("the record is gone"))?;
+                            serde_json::from_str(&text).map_err(io::Error::other)
+                        })
+                        .map_err(|error| {
+                            io::Error::other(format!("{}: {error}", name.to_string_lossy()))
+                        })?;
+                    let overlaps = plan.items.iter().any(|item| {
+                        other.target.starts_with(&item.path) || item.path.starts_with(&other.target)
+                    });
+                    if other.id != plan.id && overlaps {
+                        overlapping.push((other.target, other.id));
+                    }
+                    Ok(())
+                })
+            })
+            .and_then(|()| {
+                // The scan is complete: the leases are taken in target path
+                // order, and none is held while the registry is read.
+                overlapping.sort();
+                for (path, id) in &overlapping {
+                    match crate::lease::try_exclusive_briefly(home, id) {
+                        Ok(Some(held)) => overlap.push(held),
+                        Ok(None) => {
+                            return Err(io::Error::other(format!(
+                                "a build holds the lease of an overlapping target: {}",
+                                path.display()
+                            )));
+                        }
+                        Err(error) => {
+                            return Err(io::Error::other(format!(
+                                "the lease of an overlapping target {}: {error}",
+                                path.display()
+                            )));
+                        }
+                    }
                 }
-                Err(error) => {
-                    return Outcome::Skipped {
-                        reason: format!(
-                            "the lease of an overlapping target {}: {error}",
-                            other.target.display()
-                        ),
-                    };
-                }
-            }
+                Ok(())
+            });
+        if let Err(error) = scan {
+            return Outcome::Skipped {
+                reason: format!("the overlap registry can't be checked: {error}"),
+            };
         }
         // (A ferric marker inside a candidate or in an ancestor dir, one not
         // registered yet, is checked by the pass in `trim`: one walk.)
@@ -4171,30 +4330,13 @@ fn delete(
     // 4.2: rename T aside, if W/target still is the planned directory (a swap
     // after the record is never moved; the record is undone).
     if !matches!(w.ids(t_name), Ok(Some((now, true))) if now == ids) {
-        entry.state = "active".to_owned();
-        entry.pending = None;
-        // (Debug builds, the contract tests: the write fails before it
-        // replaces the record, or its directory sync fails after it did.)
-        #[cfg(debug_assertions)]
-        let undone = if crate::fault::active("delete-undo-write-error") {
-            Err(io::Error::other("injected write error"))
-        } else if crate::fault::active("delete-undo-sync-error") {
-            // The writer itself fails at its directory sync, after the
-            // replacement: its error must reach this outcome.
-            crate::fsat::FAIL_NEXT_DIR_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
-            target::write_atomic_json(&registry, entry)
-        } else {
-            target::write_atomic_json(&registry, entry)
-        };
-        #[cfg(not(debug_assertions))]
-        let undone = target::write_atomic_json(&registry, entry);
         // An undo that cannot be made durable is a failure with its cause,
         // never a clean skip. The record on disk is then either the deleting
         // one (the write failed before the replacement) or the active one
         // (the replacement happened and its directory sync failed): both fit a
         // target that was never moved. A full fix, a deleting record that
         // stays authoritative until the undo is durable, is a separate change.
-        if let Err(error) = undone {
+        if let Err(error) = undo_delete(&registry, entry) {
             return Outcome::Failed {
                 error: format!(
                     "W/target isn't the planned directory at the rename, and the undo of the \
@@ -4208,9 +4350,13 @@ fn delete(
         };
     }
     if let Err(error) = w.rename_new(t_name, &aside_name) {
-        entry.state = "active".to_owned();
-        entry.pending = None;
-        let _ = target::write_atomic_json(&registry, entry);
+        if let Err(undo) = undo_delete(&registry, entry) {
+            return Outcome::Failed {
+                error: format!(
+                    "rename aside: {error}; the delete record could not be undone: {undo}"
+                ),
+            };
+        }
         return Outcome::Failed {
             error: format!("rename aside: {error}"),
         };
@@ -4236,9 +4382,14 @@ fn delete(
                     error: format!("sync the rename back: {error}"),
                 };
             }
-            entry.state = "active".to_owned();
-            entry.pending = None;
-            let _ = target::write_atomic_json(&registry, entry);
+            if let Err(error) = undo_delete(&registry, entry) {
+                return Outcome::Failed {
+                    error: format!(
+                        "the target was renamed back, but the delete record could not be \
+                         undone: {error}"
+                    ),
+                };
+            }
             let outcome = Outcome::RenamedBack { reason: why };
             emit_action(home, plan, "delete", &plan.target, 0, &outcome);
             return outcome;
@@ -4307,6 +4458,21 @@ fn delete(
     };
     emit_action(home, plan, "delete", &plan.target, plan.bytes, &outcome);
     outcome
+}
+
+fn undo_delete(registry: &Path, entry: &mut Entry) -> io::Result<()> {
+    entry.state = "active".to_owned();
+    entry.pending = None;
+    #[cfg(debug_assertions)]
+    {
+        if crate::fault::active("delete-undo-write-error") {
+            return Err(io::Error::other("injected write error"));
+        }
+        if crate::fault::active("delete-undo-sync-error") {
+            crate::fsat::FAIL_NEXT_DIR_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    target::write_atomic_json(registry, entry)
 }
 
 /// The suffix of an aside name: the pid, the time and 16 random hex digits,
@@ -6436,9 +6602,64 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{ClearFailure, Pending, Work};
+    use super::{ClearFailure, Pass, Pending, Work};
     use crate::fsat::Dir;
+    use std::ffi::OsStr;
     use std::fs;
+
+    #[test]
+    fn completed_reads_count_even_when_a_listing_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for name in ["first", "second"] {
+            fs::write(root.join(name), b"").unwrap();
+        }
+        let dir = Dir::open(&root).unwrap();
+        let mut work = Work::new(2);
+        let error = work.visit_checked(&dir, true, &mut |_| Ok(())).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        work.list(&dir).expect_err("the first read used one entry");
+        let used = work.used;
+        work.visit(&dir, &mut |_| panic!("the budget is exhausted"))
+            .unwrap_err();
+        // No further entry is read or charged once the budget is spent.
+        work.list(&dir).unwrap_err();
+        assert_eq!(work.used, used);
+    }
+
+    #[test]
+    fn an_ancestor_listing_stops_at_the_first_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let base = Dir::open(&root).unwrap();
+        let marker = crate::target::MARKER;
+        let path = root.join("profile");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(marker), b"").unwrap();
+        let dir = base.child(OsStr::new("profile")).unwrap();
+        // The listing order depends on the file system: add entries until
+        // at least one is listed after the marker.
+        let reads = (0..512)
+            .find_map(|index| {
+                fs::write(path.join(format!("tail-{index}")), b"").unwrap();
+                let entries = dir.entries().unwrap();
+                let reads = entries
+                    .iter()
+                    .position(|(name, _)| name.as_os_str() == OsStr::new(marker))
+                    .unwrap()
+                    + 1;
+                (reads < entries.len()).then_some(reads)
+            })
+            .expect("an entry is listed after the marker");
+        let mut work = Work::new(reads as u64);
+        let ids = base.self_stat().unwrap().ids;
+        let mut pass = Pass::new(&root, &mut work, true, Some(ids)).unwrap();
+        let error = pass
+            .parent_of(&path.join("candidate"))
+            .expect_err("a marker vetoes the ancestor");
+        assert!(error.contains("a ferric target marker"), "{error}");
+        assert_eq!(work.used, reads as u64);
+    }
 
     #[test]
     fn a_lock_probe_fails_closed_on_a_lock_that_changed_or_is_gone() {

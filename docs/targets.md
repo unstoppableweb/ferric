@@ -2,7 +2,8 @@
 
 ## Targets and worktree paths
 
-ferric keeps each worktree's build output at one stable path, `<worktree>/target`.
+ferric marks a target as standard only if its canonical path is `<workspace root>/target` and its raw path is not a symlink.
+Prune requires `<worktree>/target`.
 It does not move a target to a new build path. A moved target passes Cargo's freshness check. Its test binaries still run the `CARGO_BIN_EXE_*` programs at the old path.
 
 For every heavy command, ferric resolves the target as Cargo does. The sources in order of priority are:

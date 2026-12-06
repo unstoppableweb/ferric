@@ -1048,6 +1048,9 @@ pub struct Owned {
     pub slot: usize,
     /// Its file, locked.
     pub file: File,
+    /// Why the scan that granted the slot could not classify a record
+    /// (nesting uncertain), if it could not.
+    pub unknown: Option<String>,
 }
 
 /// A nested build's claim on a slot.
@@ -1247,6 +1250,10 @@ pub fn admit_within(
         drop(ledger);
         return Ok(Admit::Nested(Claim { slot, file }));
     }
+    // Debug builds only: the scan that takes a slot can't classify a record.
+    if take && crate::fault::active("admit-unknown-when-taking") {
+        unknown = unknown.or(Some("injected".to_owned()));
+    }
     if !take {
         release_free(free);
         drop(ledger);
@@ -1275,7 +1282,11 @@ pub fn admit_within(
         ));
     }
     drop(ledger);
-    Ok(Admit::Owned(Owned { slot, file }))
+    Ok(Admit::Owned(Owned {
+        slot,
+        file,
+        unknown,
+    }))
 }
 
 /// Publishes a claim record: written and locked under a temporary name,

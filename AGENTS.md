@@ -41,6 +41,7 @@ Commit tests **only for the critical contracts**:
 - the recursion guard;
 - known flaky tests' reruns (phase 08): an unlisted failure never exits 0, and no test reruns past its bound;
 - lease and prune safety;
+- no-follow for files ferric writes (symlink and FIFO);
 - the free-space floor;
 - the scan monitor's stream: `/usr/bin/log` with fixed arguments (the no-system-change rule);
 - the scan monitor's trust rules (the evidence and `check_trust`). A trusted state only shortens the dyld watchdog's wait; a log monitor can't prove a clear queue, so a kill always needs a `_dyld_start` sample and the pid and ancestry checks. Residual risk, accepted: a clock rollback, a stream that dies between heartbeats, a partial change of syspolicyd's messages (each can only shorten a wait);
