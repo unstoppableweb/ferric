@@ -1660,6 +1660,51 @@ fn holds_marker_under(
         .any(|(name, ino)| marked(work, &name, ino, hook))
 }
 
+/// Whether a ferric target marker is named in the copy `name` of the open dir
+/// `parent`, which must still be the entry `expected`. Anything that cannot
+/// be read or is over the work limit counts as no marker: the answer decides
+/// a rename back, never a delete.
+fn marker_named_in(
+    parent: &crate::fsat::Dir,
+    name: &OsStr,
+    expected: (u64, u64),
+    work: &mut Work,
+) -> bool {
+    let Ok(Some(st)) = parent.stat(name) else {
+        return false;
+    };
+    if st.ids != expected || !st.is_dir || st.is_link {
+        return false;
+    }
+    let Ok(dir) = parent.child(name) else {
+        return false;
+    };
+    dir.self_stat().map(|s| s.ids).ok() == Some(expected) && marker_named_under(&dir, 0, work)
+}
+
+fn marker_named_under(dir: &crate::fsat::Dir, depth: usize, work: &mut Work) -> bool {
+    if depth >= TREE_DEPTH {
+        return false;
+    }
+    let Ok(entries) = work.list(dir) else {
+        return false;
+    };
+    for (name, _) in entries {
+        if is_marker_name(&name) {
+            return true;
+        }
+        if let Ok(Some(st)) = dir.stat(&name)
+            && st.is_dir
+            && !st.is_link
+            && let Ok(child) = dir.child(&name)
+            && marker_named_under(&child, depth + 1, work)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// [`holds_marker`] for the entry `name` of the open dir `parent` (the dir
 /// that a rename will go through): `true` for a marker, and for anything that
 /// can't be checked (it fails closed).
@@ -6399,7 +6444,11 @@ fn finish_one(
                 let Err(error) = verify_trim_aside(dir, name, *recorded, &mut work) else {
                     return true;
                 };
-                if !matches!(error, TrimAsideError::Changed)
+                // A copy goes back only when a ferric target marker is found
+                // in it. A copy that fails for any other reason stays aside
+                // with its record.
+                if matches!(error, TrimAsideError::MarkerCheck)
+                    && marker_named_in(dir, name, *recorded, &mut work)
                     && let Some(parent) = aside.parent()
                     && original.parent() == Some(parent)
                     && let Some(old_name) = original.file_name()

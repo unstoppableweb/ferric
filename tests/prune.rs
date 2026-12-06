@@ -1422,7 +1422,13 @@ fn a_parent_swapped_for_a_symlink_after_the_checks_never_redirects_a_trim() {
 
 #[test]
 fn trim_recovery_checks_each_aside_before_deletion() {
-    for case in ["clean", "marker", "replacement", "old name taken"] {
+    for case in [
+        "clean",
+        "marker",
+        "replacement",
+        "old name taken",
+        "over the limit",
+    ] {
         let lab = lab(1);
         lab.build(0);
         let home = lab.sb.home();
@@ -1458,7 +1464,12 @@ fn trim_recovery_checks_each_aside_before_deletion() {
             fs::write(original.join("new-data"), b"new").unwrap();
         }
 
-        let mut pruner = prune_cli(&lab, "live", &["--apply"], &[]);
+        let limit: &[(&str, &str)] = if case == "over the limit" {
+            &[("FERRIC_TEST_WORK_LIMIT", "1")]
+        } else {
+            &[]
+        };
+        let mut pruner = prune_cli(&lab, "live", &["--apply"], limit);
         assert_eq!(pruner.wait(), Some(0), "{case}: {}", pruner.stderr());
         let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
         let outcome = &report["leftovers"][0]["outcome"];
@@ -1481,6 +1492,18 @@ fn trim_recovery_checks_each_aside_before_deletion() {
                 assert_eq!(outcome["result"], "failed", "{report}");
                 assert_eq!(outcome["error"], "the trim aside does not match its record");
                 assert!(aside.join("foreign").is_file());
+                assert!(!original.exists());
+                assert_eq!(remaining, Some(pending));
+            }
+            "over the limit" => {
+                // No marker was found: the copy is not put back, and it is
+                // not deleted.
+                assert_eq!(outcome["result"], "failed", "{report}");
+                assert_eq!(
+                    outcome["error"],
+                    "the trim aside failed verification and was not restored"
+                );
+                assert!(aside.join("nested/data").is_file());
                 assert!(!original.exists());
                 assert_eq!(remaining, Some(pending));
             }
