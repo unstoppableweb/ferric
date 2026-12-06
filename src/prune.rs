@@ -919,11 +919,9 @@ impl Work {
         Ok(())
     }
 
-    /// Whether what was read so far could be read once more inside the
-    /// limit (a second scan of the same tree under the same locks), with
-    /// `extra` more entries for the checks that come after that scan.
-    fn fits_again(&self, extra: u64) -> bool {
-        self.max == 0 || self.used.saturating_mul(2).saturating_add(extra) <= self.max
+    /// Whether `extra` more entries still fit inside the limit.
+    fn room_for(&self, extra: u64) -> bool {
+        self.max == 0 || self.used.saturating_add(extra) <= self.max
     }
 }
 
@@ -3195,16 +3193,27 @@ struct HeldLocks {
 }
 
 impl HeldLocks {
-    /// The check just before the record: `Ok(false)` when a `.cargo-lock`
-    /// appeared in a directory that had none when it was scanned. Each held
-    /// lock name must still lead to the file that is held (an error if not).
-    /// Each look is charged to `work`.
+    /// The check just before the record. It scans the target again:
+    /// `Ok(false)` when there is a `.cargo-lock` where there was none, in a
+    /// directory that had none or in one that is new. Each held lock name
+    /// must still lead to the file that is held (an error if not). The scan
+    /// and each look are charged to `work`.
     fn recheck(&self, root: &crate::fsat::Dir, work: &mut Work) -> io::Result<bool> {
-        if !none_appeared_in(root, &self.absent, Some(work))? {
+        let (seen, _) = cargo_lock_paths(root, work, Some(CARGO_LOCK_CAP))?;
+        if seen
+            .iter()
+            .any(|(rel, _)| !self.locks.iter().any(|(held, _)| held == rel))
+        {
             return Ok(false);
         }
         held_names_unchanged(root, &self.locks, work)?;
         Ok(true)
+    }
+
+    /// The most entries the checks after a scan read: the scan again, a look
+    /// at each directory that had no lock, and a look at each held lock.
+    fn looks(&self, scan: u64) -> u64 {
+        scan.saturating_add((self.absent.len() + self.locks.len()) as u64)
     }
 }
 
@@ -4348,21 +4357,23 @@ fn delete(
             };
         }
     };
-    // The second scan, and with it two sets of looks (one before the record,
-    // one after the rename): one at each directory that had no lock and one
-    // at each held lock. Each is charged to the budget.
-    let looks = 2 * (cargo_locks.absent.len() + cargo_locks.locks.len()) as u64;
-    if !work.fits_again(looks) {
+    // The checks that come after the scan, each charged to the budget: the
+    // scan again and the held names before the record, then the scan of the
+    // renamed copy, a look at each directory that had no lock, and the held
+    // names. They fit before anything is recorded.
+    let scan = work.used;
+    let before_record = scan.saturating_add(cargo_locks.locks.len() as u64);
+    if !work.room_for(before_record.saturating_add(cargo_locks.looks(scan))) {
         return Outcome::Skipped {
             reason: format!(
-                "a .cargo-lock can't be checked: more than {} entries for both scans",
+                "a .cargo-lock can't be checked: more than {} entries for all the checks",
                 work.max
             ),
         };
     }
-    // A directory that had no lock when it was scanned gets none before
-    // the record and the rename, and each held lock name still leads to the
-    // held file.
+    // The target is scanned again just before the record: a `.cargo-lock`
+    // where there was none (in a directory that had none, or in a new one)
+    // leaves it alone, and each held lock name still leads to the held file.
     match cargo_locks.recheck(&lock_root, &mut work) {
         Ok(true) => {}
         Ok(false) => {
@@ -5314,6 +5325,7 @@ fn trim(
             };
         }
     };
+    let used_before_scan = work.used;
     let cargo_locks = match cargo_lock_held_charged(&lock_root, work) {
         Ok(Some(locks)) => locks,
         Ok(None) => {
@@ -5327,6 +5339,7 @@ fn trim(
             };
         }
     };
+    let scan = work.used - used_before_scan;
     let paths = scan_roots(items.iter().map(|i| i.path.as_path()));
     match in_use(&paths, false) {
         Ok(None) => {}
@@ -5454,10 +5467,11 @@ fn trim(
             serde_json::json!({ "open_parents": pass.open_parents() }),
         );
     }
-    // A directory that had no lock when it was scanned gets none before the
-    // record and the renames, and each held lock name still leads to the held
-    // file. The root and the kept parents are compared once more after it,
-    // just before the record.
+    // The target is scanned again before the record and the renames: a
+    // `.cargo-lock` where there was none (in a directory that had none, or in
+    // a new one) leaves it alone, and each held lock name still leads to the
+    // held file. The root and the kept parents are compared once more after
+    // it, just before the record.
     match cargo_locks.recheck(&lock_root, &mut *pass.work) {
         Ok(true) => {}
         Ok(false) => {
@@ -5475,6 +5489,17 @@ fn trim(
     if let Err(why) = pass.check_parents() {
         return Outcome::Skipped {
             reason: format!("left alone: {why}"),
+        };
+    }
+    // The check after the renames (the scan again, a look at each directory
+    // that had no lock, and each held name) fits the budget before anything
+    // is recorded.
+    if !pass.work.room_for(cargo_locks.looks(scan)) {
+        return Outcome::Skipped {
+            reason: format!(
+                "a .cargo-lock can't be checked: more than {} entries for all the checks",
+                pass.work.max
+            ),
         };
     }
     let renames: Vec<(PathBuf, PathBuf)> = moves
@@ -5650,6 +5675,16 @@ fn trim(
         && let Err(why) = pass.finish(&[])
     {
         bad = Some(why);
+    }
+    // The held locks once more, after the renames: the scan of the target
+    // finds the same locks, each name leads to the held file, and no
+    // directory that had no lock has one now. Any change puts the copies back.
+    if bad.is_none()
+        && let Err(error) = verify_cargo_locks(&lock_root, &mut *pass.work, &cargo_locks.locks)
+    {
+        bad = Some(format!(
+            "a .cargo-lock can't be checked after the renames: {error}"
+        ));
     }
     if let Some(reason) = bad {
         return roll_back(
@@ -6791,18 +6826,24 @@ mod tests {
         super::verify_cargo_locks(&dir, &mut Work::new(0), &held.locks).unwrap();
     }
 
-    #[test]
-    fn a_held_lock_that_is_replaced_or_removed_after_the_scan_fails_the_verify() {
+    /// A directory with one `.cargo-lock` that is held, and the held lock.
+    fn held_lock_fixture() -> (tempfile::TempDir, std::path::PathBuf, Dir, super::HeldLocks) {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let lock = root.join("p0/.cargo-lock");
         fs::create_dir_all(root.join("p0")).unwrap();
-        fs::write(&lock, b"").unwrap();
+        fs::write(root.join("p0/.cargo-lock"), b"").unwrap();
         let dir = Dir::open(&root).unwrap();
         let held = super::cargo_lock_held_charged(&dir, &mut Work::new(0))
             .unwrap()
             .unwrap();
-        // Nothing changes: it passes.
+        (tmp, root, dir, held)
+    }
+
+    #[test]
+    fn a_held_lock_that_is_replaced_after_the_scan_fails_the_verify() {
+        let (_tmp, root, dir, held) = held_lock_fixture();
+        let lock = root.join("p0/.cargo-lock");
+        // The held file matches: it passes.
         super::verify_cargo_locks(&dir, &mut Work::new(0), &held.locks).unwrap();
         // Another file takes the name after the scan. (The held file stays
         // open, so the new file cannot reuse its inode.)
@@ -6812,35 +6853,49 @@ mod tests {
                 fs::write(&lock, b"").unwrap();
             });
         assert!(error.is_err());
-        // The name is gone after the scan.
+    }
+
+    #[test]
+    fn a_held_lock_that_is_removed_after_the_scan_fails_the_verify() {
+        let (_tmp, root, dir, held) = held_lock_fixture();
+        let lock = root.join("p0/.cargo-lock");
+        // Before the removal the same call passes (the held file matches).
+        super::verify_cargo_locks_hooked(&dir, &mut Work::new(0), &held.locks, &mut || {}).unwrap();
         let error =
             super::verify_cargo_locks_hooked(&dir, &mut Work::new(0), &held.locks, &mut || {
-                let _ = fs::remove_file(&lock);
+                fs::remove_file(&lock).unwrap();
             });
         assert!(error.is_err());
     }
 
     #[test]
-    fn the_recheck_before_the_record_looks_at_each_name_and_charges_each_look() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let lock = root.join("p0/.cargo-lock");
-        fs::create_dir_all(root.join("p0")).unwrap();
-        fs::write(&lock, b"").unwrap();
-        let dir = Dir::open(&root).unwrap();
-        let held = super::cargo_lock_held_charged(&dir, &mut Work::new(0))
-            .unwrap()
-            .unwrap();
-        // The root had no lock (one look) and p0 has the held lock (one look).
-        assert!(held.recheck(&dir, &mut Work::new(1)).is_err());
-        assert!(held.recheck(&dir, &mut Work::new(2)).unwrap());
-        // A lock appears in the root: reported, not an error.
+    fn the_recheck_before_the_record_scans_again_and_charges_each_look() {
+        let (_tmp, _root, dir, held) = held_lock_fixture();
+        // The scan reads 2 entries (p0, then its lock) and the held name is
+        // one look more.
+        assert!(held.recheck(&dir, &mut Work::new(2)).is_err());
+        assert!(held.recheck(&dir, &mut Work::new(3)).unwrap());
+    }
+
+    #[test]
+    fn the_recheck_before_the_record_finds_a_new_lock_and_a_changed_name() {
+        let (_tmp, root, dir, held) = held_lock_fixture();
+        assert!(held.recheck(&dir, &mut Work::new(0)).unwrap());
+        // A lock appears in the root, which had none.
         fs::write(root.join(".cargo-lock"), b"").unwrap();
         assert!(!held.recheck(&dir, &mut Work::new(0)).unwrap());
         fs::remove_file(root.join(".cargo-lock")).unwrap();
+        // A new directory appears, with a lock in it: the scan did not know
+        // the directory.
+        fs::create_dir_all(root.join("p1")).unwrap();
+        fs::write(root.join("p1/.cargo-lock"), b"").unwrap();
+        assert!(!held.recheck(&dir, &mut Work::new(0)).unwrap());
+        fs::remove_file(root.join("p1/.cargo-lock")).unwrap();
+        // A new directory with no lock does not matter.
+        assert!(held.recheck(&dir, &mut Work::new(0)).unwrap());
         // Another file takes the name of the held lock: an error.
-        fs::remove_file(&lock).unwrap();
-        fs::write(&lock, b"").unwrap();
+        fs::remove_file(root.join("p0/.cargo-lock")).unwrap();
+        fs::write(root.join("p0/.cargo-lock"), b"").unwrap();
         assert!(held.recheck(&dir, &mut Work::new(0)).is_err());
     }
 

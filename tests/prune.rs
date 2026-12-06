@@ -543,6 +543,56 @@ fn a_held_cargo_lock_that_is_replaced_after_the_scan_stops_the_trim() {
 }
 
 #[test]
+fn a_held_cargo_lock_that_is_replaced_after_the_renames_puts_the_trim_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::write(t.join("debug/.cargo-lock"), []).unwrap();
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    // The items are renamed aside. Then another file takes the name of a lock
+    // that the trim holds: the copies go back, nothing is deleted.
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        fs::remove_file(t.join("debug/.cargo-lock")).unwrap();
+        fs::write(t.join("debug/.cargo-lock"), []).unwrap();
+    });
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("put back"), "{report}");
+    assert!(report.contains("after the renames"), "{report}");
+}
+
+#[test]
+fn a_lock_in_a_directory_that_appears_after_the_renames_puts_the_trim_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        fs::create_dir_all(t.join("release")).unwrap();
+        fs::write(t.join("release/.cargo-lock"), []).unwrap();
+    });
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("put back"), "{report}");
+}
+
+#[test]
+fn a_profile_that_appears_after_the_scan_with_a_lock_stops_the_trim() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 1);
+    write_sweep_config(&lab, 0);
+    // The profile directory did not exist when the trim scanned the target.
+    let report = sweep_with_pause(&lab, "prune.deep-check", &|| {
+        fs::create_dir_all(t.join("release")).unwrap();
+        fs::write(t.join("release/.cargo-lock"), []).unwrap();
+    });
+    assert!(report.contains("appeared after the scan"), "{report}");
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+}
+
+#[test]
 fn a_cargo_lock_that_changes_after_the_rename_puts_the_target_back() {
     let lab = lab(1);
     lab.build(0);
@@ -6128,11 +6178,18 @@ fn a_verify_that_runs_out_of_budget_rolls_the_sweep_back() {
     lab.build(0);
     let t = lab.target(0);
     let all = pass_target(&t, &["debug"], 2);
+    // Many entries in each copy: the walk of a copy costs more than the room
+    // that the lock checks leave.
+    for dir in &all {
+        for n in 0..30 {
+            fs::write(dir.join(format!("s/pad{n}")), b"x").unwrap();
+        }
+    }
     // The smallest work limit at which the pass gets as far as the renames
     // is too small for the verify of the copies after them: it must roll back.
     let trace = lab.sb.root.join("trace-budget");
     let mut found = None;
-    for limit in 4..=120u64 {
+    for limit in 4..=400u64 {
         let _ = fs::remove_file(&trace);
         let report = sweep_cli(
             &lab,
@@ -6690,7 +6747,7 @@ fn a_whole_target_delete_leaves_a_target_whose_lock_scan_is_over_the_limit() {
 }
 
 #[test]
-fn a_whole_target_delete_needs_room_for_both_lock_scans() {
+fn a_whole_target_delete_needs_room_for_all_the_lock_checks() {
     let lab = lab(1);
     lab.build(0);
     let t = lab.target(0);
@@ -6699,22 +6756,21 @@ fn a_whole_target_delete_needs_room_for_both_lock_scans() {
     let one = (1..1000u64)
         .find(|limit| prune::walk_cargo_lock_held(&t, *limit).is_ok())
         .expect("a limit that one scan fits in");
-    // A limit for one scan, not for two (the scan before the rename and the
-    // scan after it share one budget): the target is left before the rename.
+    // A limit for one scan, not for the checks after it (they share one
+    // budget): the target is left before the rename.
     let (report, trace) = delete_with_limit(&lab, one);
     assert_eq!(ferric::target::ids(&t), Some(old), "T was moved: {report}");
     assert!(!trace.contains("prune.aside-renamed"), "{trace}");
-    assert!(report.contains("both scans"), "{report}");
-    // Two scans and two looks at each directory (one before the record, one
-    // after the rename), less one entry: the target is left before the
-    // rename.
-    let dirs = lock_scan_dirs(&t, 0);
-    let (report, trace) = delete_with_limit(&lab, one * 2 + dirs * 2 - 1);
+    assert!(report.contains("for all the checks"), "{report}");
+    // The first scan and every check after it, less one entry: the target is
+    // left before the rename.
+    let all = one + lock_checks_after_scan(&t, one);
+    let (report, trace) = delete_with_limit(&lab, all - 1);
     assert_eq!(ferric::target::ids(&t), Some(old), "T was moved: {report}");
     assert!(!trace.contains("prune.aside-renamed"), "{trace}");
-    assert!(report.contains("both scans"), "{report}");
-    // Room for both scans and for each look: the delete goes on.
-    let (report, _) = delete_with_limit(&lab, one * 2 + dirs * 2);
+    assert!(report.contains("for all the checks"), "{report}");
+    // Room for the scan and for every check after it: the delete goes on.
+    let (report, _) = delete_with_limit(&lab, all);
     assert!(!t.exists(), "not deleted with room for both: {report}");
 }
 
@@ -6915,20 +6971,28 @@ fn a_read_error_in_a_dir_stops_the_lock_scan() {
 }
 
 /// The directories that the lock scan looks at in `dir`, itself included
-/// (the target root and three levels below it): the delete looks at each one
-/// twice more, once before the record and once in the check of the renamed
-/// copy, after its own scan of that copy.
-fn lock_scan_dirs(dir: &Path, depth: u32) -> u64 {
-    let mut count = 1;
+/// (the target root and three levels below it), and how many of them hold a
+/// `.cargo-lock`.
+fn lock_scan_dirs(dir: &Path, depth: u32) -> (u64, u64) {
+    let mut count = (1, u64::from(dir.join(".cargo-lock").exists()));
     if depth < 3 {
         for entry in fs::read_dir(dir).unwrap().flatten() {
-            let kind = entry.file_type().unwrap();
-            if kind.is_dir() {
-                count += lock_scan_dirs(&entry.path(), depth + 1);
+            if entry.file_type().unwrap().is_dir() {
+                let (dirs, locks) = lock_scan_dirs(&entry.path(), depth + 1);
+                count = (count.0 + dirs, count.1 + locks);
             }
         }
     }
     count
+}
+
+/// The entries that the checks after the first lock scan of a delete read:
+/// the scan again and the held names before the record, then the scan of the
+/// renamed copy, a look at each directory that had no lock, and the held
+/// names.
+fn lock_checks_after_scan(t: &Path, scan: u64) -> u64 {
+    let (dirs, locks) = lock_scan_dirs(t, 0);
+    scan + locks + scan + (dirs - locks) + locks
 }
 
 #[test]
@@ -6940,7 +7004,7 @@ fn the_second_lock_scan_of_a_delete_is_charged_to_the_same_budget() {
     let one = (1..1000u64)
         .find(|limit| prune::walk_cargo_lock_held(&t, *limit).is_ok())
         .expect("a limit that one scan fits in");
-    // Exactly two scans and two looks at each directory fit: the pre-check
+    // Exactly the first scan and every check after it fit: the pre-check
     // passes. Then ONE more entry appears in the renamed copy: the work
     // after the rename needs one more than the shared budget has left, so the
     // copy goes back. (A scan with a fresh budget would read it all and the
@@ -6948,7 +7012,7 @@ fn the_second_lock_scan_of_a_delete_is_charged_to_the_same_budget() {
     let pauses = lab.sb.root.join("pauses-two-scans");
     fs::create_dir_all(&pauses).unwrap();
     let spec = format!("prune.renamed:{}", pauses.display());
-    let limit = (one * 2 + lock_scan_dirs(&t, 0) * 2).to_string();
+    let limit = (one + lock_checks_after_scan(&t, one)).to_string();
     let mut pruner = prune_cli(
         &lab,
         "surplus",
