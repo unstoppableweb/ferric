@@ -5382,6 +5382,51 @@ fn report_kept_aside(home: &Home, target: &Path, path: &Path, bytes: u64, reason
     );
 }
 
+/// A path, its measured bytes, and the identity of the entry that was measured.
+type MeasuredPath = (PathBuf, u64, Option<(u64, u64)>);
+
+/// The trim asides that stay aside with their record in one recovery: how
+/// many, their bytes, and what to report. The events are written only after
+/// the locks are let go.
+#[derive(Default)]
+struct KeptAsides {
+    count: usize,
+    bytes: u64,
+    events: Vec<(PathBuf, u64, &'static str)>,
+}
+
+impl KeptAsides {
+    fn add(&mut self, path: &Path, bytes: u64, reason: &'static str) {
+        self.count += 1;
+        self.bytes += bytes;
+        self.events.push((path.to_owned(), bytes, reason));
+    }
+
+    fn emit(&self, home: &Home, target: &Path) {
+        for (path, bytes, reason) in &self.events {
+            report_kept_aside(home, target, path, *bytes, reason);
+        }
+    }
+}
+
+/// What a recovery of a trim record reports besides its deletes: the
+/// failures so far, the asides that don't match, and the asides that stay.
+fn recovery_notes(errors: &[String], unmatched: usize, kept: &KeptAsides) -> Vec<String> {
+    let mut notes = errors.to_vec();
+    if unmatched > 0 {
+        notes.push(format!(
+            "{unmatched} recorded asides don't match their record: left alone"
+        ));
+    }
+    if kept.count > 0 {
+        notes.push(format!(
+            "{} trim asides stay aside with their record ({} bytes)",
+            kept.count, kept.bytes
+        ));
+    }
+    notes
+}
+
 enum TrimAsideError {
     Changed,
     MarkerCheck,
@@ -6210,13 +6255,20 @@ fn finish_one(
         }
     }
     // Measured before the locks: a deep walk never runs while builds wait.
-    let sizes: Vec<(PathBuf, u64)> = paths
+    let sizes: Vec<MeasuredPath> = paths
         .iter()
         .filter(|p| exists_no_follow(p))
-        .map(|p| (p.clone(), allocated(p)))
+        .map(|p| (p.clone(), allocated(p), target::ids(p)))
         .collect();
-    let bytes: u64 = sizes.iter().map(|(_, n)| n).sum();
-    let size_of = |p: &Path| sizes.iter().find(|(q, _)| q == p).map_or(0, |(_, n)| *n);
+    let bytes: u64 = sizes.iter().map(|(_, n, _)| n).sum();
+    // The bytes of the entry that was measured: another entry at the path
+    // (or one that can't be told) counts as no bytes.
+    let size_of = |p: &Path, now: Option<(u64, u64)>| {
+        sizes
+            .iter()
+            .find(|(q, _, measured)| q == p && now.is_some() && *measured == now)
+            .map_or(0, |(_, n, _)| *n)
+    };
     let lease = match crate::lease::try_exclusive_briefly(home, &entry.id) {
         Ok(Some(lease)) => lease,
         Ok(None) => {
@@ -6361,19 +6413,14 @@ fn finish_one(
             // left alone, and so is the record, for a later pass.
             const ASIDE_CHANGED: &str = "the trim aside does not match its record";
             const CANT_CHECK: &str = "the trim aside can't be checked";
+            const FAILED: &str = "the trim aside failed verification and was not deleted";
             const PARENT_CHANGED: &str = "the trim aside parent changed";
             let mut found = Vec::new();
             let mut unmatched = 0usize;
             let mut errors = Vec::new();
             // The asides that stay aside with their record (not deleted): how
             // many, and their bytes.
-            let (mut kept, mut kept_bytes) = (0usize, 0u64);
-            let mut keep = |path: &Path, reason: &str| {
-                let bytes = size_of(path);
-                kept += 1;
-                kept_bytes += bytes;
-                report_kept_aside(home, &entry.target, path, bytes, reason);
-            };
+            let mut kept = KeptAsides::default();
             // Directories of asides already gone: synced before the record
             // goes, so a power loss can't bring one back without a record.
             let mut gone_in = Vec::new();
@@ -6395,13 +6442,18 @@ fn finish_one(
                         (Ok(Some((now, _))), Some(recorded)) if now == recorded => {
                             found.push((dir, name, recorded, aside.as_path()));
                         }
-                        (Ok(Some(_)), Some(_)) => {
+                        (Ok(Some((now, _))), Some(_)) => {
                             errors.push(ASIDE_CHANGED.to_owned());
-                            keep(aside, ASIDE_CHANGED);
+                            kept.add(aside, size_of(aside, Some(now)), ASIDE_CHANGED);
                         }
-                        _ => {
+                        (Ok(Some(_)), None) => {
                             unmatched += 1;
-                            keep(aside, CANT_CHECK);
+                            kept.add(aside, 0, CANT_CHECK);
+                        }
+                        // A lookup that failed: not a mismatch of the record.
+                        (Err(_), _) => {
+                            errors.push(FAILED.to_owned());
+                            kept.add(aside, 0, FAILED);
                         }
                     },
                     // Its directory is gone (or a symlink): if nothing is at
@@ -6414,25 +6466,41 @@ fn finish_one(
                     },
                     Err(_) => {
                         unmatched += 1;
-                        keep(aside, CANT_CHECK);
+                        kept.add(aside, 0, CANT_CHECK);
                     }
                 }
             }
-            found.retain(|(_, _, _, p)| {
+            found.retain(|(_, _, recorded, p)| {
                 if mount_reason(p).is_none() {
                     return true;
                 }
                 unmatched += 1;
-                keep(p, CANT_CHECK);
+                kept.add(p, size_of(p, Some(*recorded)), CANT_CHECK);
                 false
             });
             let paths = scan_roots(found.iter().map(|(_, _, _, p)| *p));
             match in_use(&paths, false) {
                 Ok(None) => {}
-                Ok(Some(why)) => return Outcome::Skipped { reason: why },
-                Err(error) => {
+                // A process veto keeps what was kept so far in the outcome.
+                Ok(Some(why)) => {
+                    drop((kache, lease));
+                    kept.emit(home, &entry.target);
                     return Outcome::Skipped {
-                        reason: format!("processes can't be scanned: {error}"),
+                        reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
+                            .concat()
+                            .join("; "),
+                    };
+                }
+                Err(error) => {
+                    drop((kache, lease));
+                    kept.emit(home, &entry.target);
+                    return Outcome::Skipped {
+                        reason: [
+                            vec![format!("processes can't be scanned: {error}")],
+                            recovery_notes(&errors, unmatched, &kept),
+                        ]
+                        .concat()
+                        .join("; "),
                     };
                 }
             }
@@ -6445,27 +6513,30 @@ fn finish_one(
                 };
                 let reason = match error {
                     TrimAsideError::Changed => ASIDE_CHANGED,
-                    TrimAsideError::MarkerCheck | TrimAsideError::Read(_) => {
-                        "the trim aside failed verification and was not deleted"
-                    }
+                    TrimAsideError::MarkerCheck | TrimAsideError::Read(_) => FAILED,
                 };
                 errors.push(reason.to_owned());
-                keep(path, reason);
+                kept.add(path, size_of(path, Some(*recorded)), reason);
                 false
             });
-            found.retain(|(dir, _, _, aside)| {
+            found.retain(|(dir, _, recorded, aside)| {
                 let same_parent = aside
                     .parent()
                     .is_some_and(|parent| parent_still(parent, dir));
                 if !same_parent {
                     errors.push(PARENT_CHANGED.to_owned());
-                    keep(aside, PARENT_CHANGED);
+                    kept.add(aside, size_of(aside, Some(*recorded)), PARENT_CHANGED);
                 }
                 same_parent
             });
             // Measured before the locks were taken (see `size_of`).
-            let sizes: Vec<u64> = found.iter().map(|(_, _, _, p)| size_of(p)).collect();
+            let sizes: Vec<u64> = found
+                .iter()
+                .map(|(_, _, recorded, p)| size_of(p, Some(*recorded)))
+                .collect();
             drop((kache, lease));
+            // The locks are let go: now the kept asides are reported.
+            kept.emit(home, &entry.target);
             let mut freed = 0u64;
             // Asides the day's cap stopped (or never started): the record
             // stays, for a pass on a later day.
@@ -6521,16 +6592,7 @@ fn finish_one(
                     }),
                 );
             }
-            if unmatched > 0 {
-                errors.push(format!(
-                    "{unmatched} recorded asides don't match their record: left alone"
-                ));
-            }
-            if kept > 0 {
-                errors.push(format!(
-                    "{kept} trim asides stay aside with their record ({kept_bytes} bytes)"
-                ));
-            }
+            let errors = recovery_notes(&errors, unmatched, &kept);
             if errors.is_empty() && deferred > 0 {
                 Outcome::Deferred {
                     bytes: freed,

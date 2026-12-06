@@ -1560,6 +1560,57 @@ fn trim_recovery_checks_each_aside_before_deletion() {
     }
 }
 
+fn busy(_: &[&Path], _: bool) -> std::io::Result<Option<String>> {
+    Ok(Some("a process runs from it".to_owned()))
+}
+
+#[test]
+fn a_process_veto_in_trim_recovery_keeps_the_count_of_the_asides_that_stay() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let incremental = target.join("debug/incremental");
+    let (mut items, mut ids, mut asides) = (Vec::new(), Vec::new(), Vec::new());
+    for name in ["w-a", "w-b"] {
+        let original = incremental.join(name);
+        let aside = incremental.join(format!(".{name}.ferric-trim-1-1"));
+        fs::create_dir_all(original.join("nested")).unwrap();
+        fs::write(original.join("nested/data"), b"data").unwrap();
+        ids.push(ferric::target::ids(&original));
+        fs::rename(&original, &aside).unwrap();
+        items.push((original, aside.clone()));
+        asides.push(aside);
+    }
+    let pending = ferric::target::Pending::Trimming { items, ids };
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(pending.clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    // The first copy is another entry than the recorded one. The process scan
+    // of the second one is vetoed.
+    fs::rename(&asides[0], lab.sb.root.join("saved-copy")).unwrap();
+    fs::create_dir(&asides[0]).unwrap();
+    fs::write(asides[0].join("foreign"), b"foreign").unwrap();
+    let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &busy);
+    let reason = match &done[0].1 {
+        Outcome::Skipped { reason } => reason.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(reason.contains("a process runs from it"), "{reason}");
+    assert!(
+        reason.contains("the trim aside does not match its record"),
+        "{reason}"
+    );
+    assert!(
+        reason.contains("1 trim asides stay aside with their record ("),
+        "{reason}"
+    );
+    assert!(asides[1].join("nested/data").is_file());
+    assert_eq!(pending_of(&lab, &target), Some(pending));
+}
+
 #[test]
 fn trim_recovery_never_follows_a_symlinked_parent() {
     let lab = lab(1);
