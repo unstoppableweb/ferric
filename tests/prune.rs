@@ -6688,8 +6688,9 @@ fn a_whole_target_delete_needs_room_for_both_lock_scans() {
     assert_eq!(ferric::target::ids(&t), Some(old), "T was moved: {report}");
     assert!(!trace.contains("prune.aside-renamed"), "{trace}");
     assert!(report.contains("both scans"), "{report}");
-    // A limit for two: the delete goes on.
-    let (report, _) = delete_with_limit(&lab, one * 2);
+    // A limit for two, and for the second look at the directories that had
+    // no lock: the delete goes on.
+    let (report, _) = delete_with_limit(&lab, one * 2 + 64);
     assert!(!t.exists(), "not deleted with room for both: {report}");
 }
 
