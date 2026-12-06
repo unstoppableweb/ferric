@@ -4790,6 +4790,25 @@ fn a_target_root_replaced_after_the_seal_check_leaves_the_whole_target() {
 }
 
 #[test]
+fn a_target_root_replaced_after_the_lock_recheck_leaves_the_whole_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let all = pass_target(&t, &["debug"], 2);
+    write_sweep_config(&lab, 0);
+    let aside = t.with_file_name("target-root-aside-recheck");
+    // After the check that no lock appeared, before the record: the root
+    // changes.
+    let report = sweep_with_pause(&lab, "prune.locks-rechecked", &|| {
+        fs::rename(&t, &aside).unwrap();
+        fs::create_dir_all(t.join("debug")).unwrap();
+        fs::rename(aside.join("debug/incremental"), t.join("debug/incremental")).unwrap();
+    });
+    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(report.contains("left alone"), "{report}");
+}
+
+#[test]
 fn an_entry_swapped_at_its_name_right_before_the_rename_is_never_moved() {
     let lab = lab(1);
     lab.build(0);

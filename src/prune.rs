@@ -734,6 +734,20 @@ impl Work {
         }
     }
 
+    /// `n` more entries of work, counted (a lock that is probed counts as
+    /// one). An error past the limit, and from then on.
+    fn charge(&mut self, n: u64) -> io::Result<()> {
+        if self.exhausted {
+            return Err(io::Error::other(format!("more than {} entries", self.max)));
+        }
+        self.used += n;
+        if self.max != 0 && self.used > self.max {
+            self.exhausted = true;
+            return Err(io::Error::other(format!("more than {} entries", self.max)));
+        }
+        Ok(())
+    }
+
     /// The entries of `dir`, counted. An error past the limit.
     fn list(&mut self, dir: &crate::fsat::Dir) -> io::Result<Vec<(std::ffi::OsString, u64)>> {
         if self.exhausted {
@@ -3126,8 +3140,22 @@ fn cargo_lock_held_charged(
 /// Whether Cargo holds a `.cargo-lock` of the target: each lock is probed
 /// and let go at once.
 fn cargo_lock_probe(root: &crate::fsat::Dir, work: &mut Work) -> io::Result<bool> {
+    cargo_lock_probe_hooked(root, work, &mut || {})
+}
+
+/// [`cargo_lock_probe`], with `hook` called between the scan and the probes
+/// (the contract tests change the files there). Each probe is charged to
+/// `work`. A lock file that is gone, or is another file than the scanned
+/// one, is an error: the target is never taken as unlocked on a guess.
+fn cargo_lock_probe_hooked(
+    root: &crate::fsat::Dir,
+    work: &mut Work,
+    hook: &mut dyn FnMut(),
+) -> io::Result<bool> {
     let (paths, _) = cargo_lock_paths(root, work, None)?;
+    hook();
     for (rel, ids) in paths {
+        work.charge(1)?;
         let child;
         let dir = if rel.as_os_str().is_empty() {
             root
@@ -3135,11 +3163,11 @@ fn cargo_lock_probe(root: &crate::fsat::Dir, work: &mut Work) -> io::Result<bool
             child = cargo_lock_dir(root, &rel)?;
             &child
         };
-        let Some(file) = dir.open_existing(OsStr::new(".cargo-lock"), false)? else {
-            continue;
-        };
+        let file = dir
+            .open_existing(OsStr::new(".cargo-lock"), false)?
+            .ok_or_else(cargo_lock_changed)?;
         if cargo_lock_ids(&file)? != ids {
-            continue;
+            return Err(cargo_lock_changed());
         }
         match file.try_lock() {
             Ok(()) => {}
@@ -5186,7 +5214,8 @@ fn trim(
         );
     }
     // A directory that had no lock when it was scanned gets none before the
-    // record and the renames.
+    // record and the renames. The root and the kept parents are compared once
+    // more after it, just before the record.
     match cargo_locks.none_appeared(&lock_root) {
         Ok(true) => {}
         Ok(false) => {
@@ -5199,6 +5228,12 @@ fn trim(
                 reason: format!("a .cargo-lock can't be checked: {error}"),
             };
         }
+    }
+    crate::fault::pause("prune.locks-rechecked");
+    if let Err(why) = pass.check_parents() {
+        return Outcome::Skipped {
+            reason: format!("left alone: {why}"),
+        };
     }
     let renames: Vec<(PathBuf, PathBuf)> = moves
         .iter()
@@ -6401,7 +6436,45 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{ClearFailure, Pending};
+    use super::{ClearFailure, Pending, Work};
+    use crate::fsat::Dir;
+    use std::fs;
+
+    #[test]
+    fn a_lock_probe_fails_closed_on_a_lock_that_changed_or_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let lock = root.join("p0/.cargo-lock");
+        fs::create_dir_all(root.join("p0")).unwrap();
+        fs::write(&lock, b"").unwrap();
+        let dir = Dir::open(&root).unwrap();
+        // Nothing changes: unlocked.
+        assert!(!super::cargo_lock_probe(&dir, &mut Work::new(0)).unwrap());
+        // Another file under the name: an error, never "unlocked".
+        let error = super::cargo_lock_probe_hooked(&dir, &mut Work::new(0), &mut || {
+            fs::remove_file(&lock).unwrap();
+            fs::write(&lock, b"").unwrap();
+        });
+        assert!(error.is_err());
+        // The file is gone: the same.
+        fs::write(&lock, b"").unwrap();
+        let error = super::cargo_lock_probe_hooked(&dir, &mut Work::new(0), &mut || {
+            fs::remove_file(&lock).unwrap();
+        });
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn each_lock_probe_is_charged_to_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("p0")).unwrap();
+        fs::write(root.join("p0/.cargo-lock"), b"").unwrap();
+        let dir = Dir::open(&root).unwrap();
+        // The two listings use 2 entries; the probe is a third.
+        assert!(super::cargo_lock_probe(&dir, &mut Work::new(2)).is_err());
+        assert!(!super::cargo_lock_probe(&dir, &mut Work::new(3)).unwrap());
+    }
 
     #[test]
     fn lease_clear_notes_name_recovery_by_record_kind() {
