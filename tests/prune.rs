@@ -3892,15 +3892,13 @@ fn the_sweep_leaves_a_candidate_with_a_running_executable() {
     let executable = candidate.join("holder");
     fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
     let ready = lab.sb.root.join("executable-ready");
-    let mut process = lab
-        .sb
-        .command(&executable)
+    let mut command = lab.sb.command(&executable);
+    command
         .args(["--exact", "running_executable_holder"])
         .env("FERRIC_TEST_RUNNING_READY", &ready)
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stdout(Stdio::null());
+    let mut process = common::spawn_retrying_busy(&mut command);
     assert!(
         common::wait_until(Duration::from_secs(30), || ready.exists()),
         "the copy did not start"
@@ -3911,6 +3909,20 @@ fn the_sweep_leaves_a_candidate_with_a_running_executable() {
     assert!(process.wait().unwrap().success());
     assert!(report.contains(&reason), "{report}");
     assert!(executable.is_file(), "{report}");
+}
+
+#[test]
+fn a_busy_executable_is_tried_again_until_it_is_idle() {
+    let mut calls = 0;
+    let value = common::retry_busy(|| {
+        calls += 1;
+        if calls < 3 {
+            Err(std::io::ErrorKind::ExecutableFileBusy.into())
+        } else {
+            Ok(7)
+        }
+    });
+    assert_eq!((value, calls), (7, 3));
 }
 
 #[test]

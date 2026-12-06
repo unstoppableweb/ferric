@@ -364,6 +364,28 @@ pub fn hold_slot(dir: &std::path::Path, pool: &str) -> HeldSlot {
     }
 }
 
+/// Runs `attempt` until it stops failing as busy. A copy of an executable
+/// that another thread still has open for writing (or that a forked child of
+/// another test thread holds) is busy until that closes: the attempt is made
+/// again for a few seconds.
+pub fn retry_busy<T>(mut attempt: impl FnMut() -> std::io::Result<T>) -> T {
+    let mut tries = 0;
+    loop {
+        match attempt() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 100 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            other => return other.expect("spawn"),
+        }
+    }
+}
+
+/// Spawns `command`, again while its executable is busy.
+pub fn spawn_retrying_busy(command: &mut Command) -> std::process::Child {
+    retry_busy(|| command.spawn())
+}
+
 pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
