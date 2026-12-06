@@ -1693,6 +1693,63 @@ fn a_copy_replaced_after_the_lookup_is_reported_as_not_measured() {
 }
 
 #[test]
+fn trim_recovery_leaves_the_copies_while_a_cargo_holds_a_lock() {
+    for case in ["profile", "root"] {
+        let lab = lab(1);
+        lab.build(0);
+        let home = lab.sb.home();
+        let target = lab.target(0);
+        let id = lab.id(&target);
+        let incremental = target.join("debug/incremental");
+        let original = incremental.join("w-old");
+        let aside = incremental.join(".w-old.ferric-trim-1-1");
+        fs::create_dir_all(original.join("nested")).unwrap();
+        fs::write(original.join("nested/data"), b"data").unwrap();
+        let recorded = ferric::target::ids(&original).unwrap();
+        fs::rename(&original, &aside).unwrap();
+        let pending = ferric::target::Pending::Trimming {
+            items: vec![(original, aside.clone())],
+            ids: vec![Some(recorded)],
+        };
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        entry.state = "trimming".to_owned();
+        entry.pending = Some(pending.clone());
+        write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+        // A cargo holds the lock of the profile, or of the target root.
+        let lock_path = if case == "root" {
+            target.join(".cargo-lock")
+        } else {
+            target.join("debug/.cargo-lock")
+        };
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)
+            .unwrap();
+        lock.lock().unwrap();
+        let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+        let reason = match &done[0].1 {
+            Outcome::Skipped { reason } => reason.clone(),
+            other => panic!("{case}: {other:?}"),
+        };
+        assert!(reason.contains("holds a .cargo-lock"), "{case}: {reason}");
+        // Nothing was deleted, and the record stays for a later pass.
+        assert!(aside.join("nested/data").is_file(), "{case}");
+        assert_eq!(pending_of(&lab, &target), Some(pending), "{case}");
+        // With the lock let go, the next pass deletes the copy.
+        drop(lock);
+        let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+        assert!(
+            matches!(&done[0].1, Outcome::Done { .. }),
+            "{case}: {:?}",
+            done[0].1
+        );
+        assert!(!aside.exists(), "{case}");
+    }
+}
+
+#[test]
 fn trim_recovery_never_follows_a_symlinked_parent() {
     let lab = lab(1);
     lab.build(0);

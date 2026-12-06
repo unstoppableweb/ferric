@@ -6605,6 +6605,34 @@ fn finish_one(
                 }
                 same_parent
             });
+            // A copy that would be deleted: no cargo holds a `.cargo-lock` of
+            // the target. The locks are probed one by one and let go at
+            // once. A lock that is held, or that can't be checked, leaves
+            // every copy and the record for a later pass.
+            let mut lock_work = Work::new(locked_work_limit());
+            let locks = if found.is_empty() {
+                Ok(false)
+            } else {
+                cargo_lock_root(&entry.target, target::ids(&entry.target))
+                    .and_then(|root| cargo_lock_probe(&root, &mut lock_work))
+            };
+            let why = match locks {
+                Ok(false) => None,
+                Ok(true) => Some("a cargo holds a .cargo-lock".to_owned()),
+                Err(error) => Some(format!("a .cargo-lock can't be checked: {error}")),
+            };
+            if let Some(why) = why {
+                for (_, _, recorded, path) in &found {
+                    kept.add(path, size_of(path, *recorded), &why);
+                }
+                drop((kache, lease));
+                kept.emit(home, &entry.target);
+                return Outcome::Skipped {
+                    reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
+                        .concat()
+                        .join("; "),
+                };
+            }
             // Measured before the locks were taken (see `size_of`).
             let sizes: Vec<u64> = found
                 .iter()
