@@ -920,9 +920,10 @@ impl Work {
     }
 
     /// Whether what was read so far could be read once more inside the
-    /// limit (a second scan of the same tree under the same locks).
-    fn fits_again(&self) -> bool {
-        self.max == 0 || self.used.saturating_mul(2) <= self.max
+    /// limit (a second scan of the same tree under the same locks), with
+    /// `extra` more entries for the checks that come after that scan.
+    fn fits_again(&self, extra: u64) -> bool {
+        self.max == 0 || self.used.saturating_mul(2).saturating_add(extra) <= self.max
     }
 }
 
@@ -3352,6 +3353,24 @@ fn verify_cargo_locks_hooked(
     if !none_appeared_in(aside, &absent, Some(work))? {
         return Err(cargo_lock_changed());
     }
+    // Each held lock is looked up by its name once more, after the scan:
+    // the name still leads to the file that is held.
+    for (rel, file) in held {
+        work.charge(1)?;
+        let child;
+        let dir = if rel.as_os_str().is_empty() {
+            aside
+        } else {
+            child = cargo_lock_dir(aside, rel)?;
+            &child
+        };
+        let stat = dir
+            .stat(OsStr::new(".cargo-lock"))?
+            .ok_or_else(cargo_lock_changed)?;
+        if stat.ids != cargo_lock_ids(file)? {
+            return Err(cargo_lock_changed());
+        }
+    }
     Ok(())
 }
 
@@ -4327,7 +4346,10 @@ fn delete(
             };
         }
     }
-    if !work.fits_again() {
+    // The second scan, and after it one look at each directory that had no
+    // lock and one at each held lock (each is charged to the budget).
+    let second_looks = (cargo_locks.absent.len() + cargo_locks.locks.len()) as u64;
+    if !work.fits_again(second_looks) {
         return Outcome::Skipped {
             reason: format!(
                 "a .cargo-lock can't be checked: more than {} entries for both scans",
@@ -6747,6 +6769,51 @@ mod tests {
         fs::remove_file(root.join("p1/.cargo-lock")).unwrap();
         // Nothing appears: it passes.
         super::verify_cargo_locks(&dir, &mut Work::new(0), &held.locks).unwrap();
+    }
+
+    #[test]
+    fn a_held_lock_that_is_replaced_or_removed_after_the_scan_fails_the_verify() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let lock = root.join("p0/.cargo-lock");
+        fs::create_dir_all(root.join("p0")).unwrap();
+        fs::write(&lock, b"").unwrap();
+        let dir = Dir::open(&root).unwrap();
+        let held = super::cargo_lock_held_charged(&dir, &mut Work::new(0))
+            .unwrap()
+            .unwrap();
+        // Nothing changes: it passes.
+        super::verify_cargo_locks(&dir, &mut Work::new(0), &held.locks).unwrap();
+        // Another file takes the name after the scan. (The held file stays
+        // open, so the new file cannot reuse its inode.)
+        let error =
+            super::verify_cargo_locks_hooked(&dir, &mut Work::new(0), &held.locks, &mut || {
+                fs::remove_file(&lock).unwrap();
+                fs::write(&lock, b"").unwrap();
+            });
+        assert!(error.is_err());
+        // The name is gone after the scan.
+        let error =
+            super::verify_cargo_locks_hooked(&dir, &mut Work::new(0), &held.locks, &mut || {
+                let _ = fs::remove_file(&lock);
+            });
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn each_held_lock_lookup_in_the_verify_is_charged_to_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("p0")).unwrap();
+        fs::write(root.join("p0/.cargo-lock"), b"").unwrap();
+        let dir = Dir::open(&root).unwrap();
+        let held = super::cargo_lock_held_charged(&dir, &mut Work::new(0))
+            .unwrap()
+            .unwrap();
+        // The listings use 2 entries; the look at the root (no lock) is a
+        // third and the look at the held lock a fourth.
+        assert!(super::verify_cargo_locks(&dir, &mut Work::new(3), &held.locks).is_err());
+        super::verify_cargo_locks(&dir, &mut Work::new(4), &held.locks).unwrap();
     }
 
     #[test]
