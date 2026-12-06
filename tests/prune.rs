@@ -1499,7 +1499,7 @@ fn trim_recovery_checks_each_aside_before_deletion() {
                 let bytes: u64 = error
                     .split("with their record (")
                     .nth(1)
-                    .and_then(|rest| rest.split(" bytes)").next())
+                    .and_then(|rest| rest.split(" bytes").next())
                     .and_then(|n| n.parse().ok())
                     .unwrap_or(0);
                 assert!(bytes > 0, "{report}");
@@ -1532,6 +1532,14 @@ fn trim_recovery_checks_each_aside_before_deletion() {
                     error.contains("1 trim asides stay aside with their record ("),
                     "{report}"
                 );
+                // The copy was measured: its bytes are known and not zero.
+                let bytes: u64 = error
+                    .split("with their record (")
+                    .nth(1)
+                    .and_then(|rest| rest.split(" bytes").next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                assert!(bytes > 0, "{report}");
                 assert!(aside.join("nested/data").is_file());
                 assert!(!original.exists());
                 assert_eq!(remaining, Some(pending));
@@ -1603,12 +1611,26 @@ fn a_process_veto_in_trim_recovery_keeps_the_count_of_the_asides_that_stay() {
         reason.contains("the trim aside does not match its record"),
         "{reason}"
     );
+    // Both copies stay: the one that was rejected and the one that the
+    // process veto left untouched.
     assert!(
-        reason.contains("1 trim asides stay aside with their record ("),
+        reason.contains("2 trim asides stay aside with their record ("),
         "{reason}"
     );
     assert!(asides[1].join("nested/data").is_file());
     assert_eq!(pending_of(&lab, &target), Some(pending));
+    // One event for each copy, with its bytes.
+    let log = fs::read_to_string(home.events_path()).unwrap();
+    let kept: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("\"aside_bytes\""))
+        .collect();
+    assert_eq!(kept.len(), 2, "{log}");
+    for aside in &asides {
+        let path = aside.display().to_string();
+        let line = kept.iter().find(|l| l.contains(&path)).expect("an event");
+        assert!(!line.contains("\"aside_bytes\":null"), "{line}");
+    }
 }
 
 #[test]

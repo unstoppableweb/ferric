@@ -5367,7 +5367,7 @@ fn roll_back(
 
 /// A trim aside that stays aside with its record is reported as an event
 /// (`prune.action`, result `skipped`, with its bytes in `aside_bytes`).
-fn report_kept_aside(home: &Home, target: &Path, path: &Path, bytes: u64, reason: &str) {
+fn report_kept_aside(home: &Home, target: &Path, path: &Path, bytes: Option<u64>, reason: &str) {
     crate::events::emit(
         home,
         "prune.action",
@@ -5382,8 +5382,9 @@ fn report_kept_aside(home: &Home, target: &Path, path: &Path, bytes: u64, reason
     );
 }
 
-/// A path, its measured bytes, and the identity of the entry that was measured.
-type MeasuredPath = (PathBuf, u64, Option<(u64, u64)>);
+/// A path, and the identity and the bytes of the entry that was measured
+/// (read together, from one walk). `None`: it was not measured.
+type MeasuredPath = (PathBuf, Option<((u64, u64), u64)>);
 
 /// The trim asides that stay aside with their record in one recovery: how
 /// many, their bytes, and what to report. The events are written only after
@@ -5391,15 +5392,23 @@ type MeasuredPath = (PathBuf, u64, Option<(u64, u64)>);
 #[derive(Default)]
 struct KeptAsides {
     count: usize,
+    /// The bytes of the copies that were measured.
     bytes: u64,
-    events: Vec<(PathBuf, u64, &'static str)>,
+    /// The copies whose bytes are not known (not measured, or another entry
+    /// than the measured one).
+    unknown: usize,
+    events: Vec<(PathBuf, Option<u64>, String)>,
 }
 
 impl KeptAsides {
-    fn add(&mut self, path: &Path, bytes: u64, reason: &'static str) {
+    fn add(&mut self, path: &Path, bytes: Option<u64>, reason: &str) {
         self.count += 1;
-        self.bytes += bytes;
-        self.events.push((path.to_owned(), bytes, reason));
+        match bytes {
+            Some(bytes) => self.bytes += bytes,
+            None => self.unknown += 1,
+        }
+        self.events
+            .push((path.to_owned(), bytes, reason.to_owned()));
     }
 
     fn emit(&self, home: &Home, target: &Path) {
@@ -5419,8 +5428,12 @@ fn recovery_notes(errors: &[String], unmatched: usize, kept: &KeptAsides) -> Vec
         ));
     }
     if kept.count > 0 {
+        let unknown = match kept.unknown {
+            0 => String::new(),
+            n => format!(", {n} not measured"),
+        };
         notes.push(format!(
-            "{} trim asides stay aside with their record ({} bytes)",
+            "{} trim asides stay aside with their record ({} bytes{unknown})",
             kept.count, kept.bytes
         ));
     }
@@ -5433,11 +5446,52 @@ enum TrimAsideError {
     Read(io::Error),
 }
 
+/// The check of a renamed trim copy: it is still the planned entry, and no
+/// ferric target marker is in it. `stream`: a recovery walks the copy as it
+/// reads each directory. The live trim lists each directory first and then
+/// looks at its entries (`stream` false): an entry that changed while its
+/// parent was listed is seen.
 fn verify_trim_aside(
     dir: &crate::fsat::Dir,
     name: &OsStr,
     expected: (u64, u64),
     work: &mut Work,
+    stream: bool,
+) -> Result<(), TrimAsideError> {
+    verify_trim_aside_hooked(dir, name, expected, work, stream, &mut |_| {})
+}
+
+/// The check of the live trim: each directory is listed first.
+fn verify_live_trim_aside(
+    dir: &crate::fsat::Dir,
+    name: &OsStr,
+    expected: (u64, u64),
+    work: &mut Work,
+) -> Result<(), TrimAsideError> {
+    verify_live_trim_aside_hooked(dir, name, expected, work, &mut |_| {})
+}
+
+/// [`verify_live_trim_aside`], with `hook` called at the points of the walk
+/// (the contract tests change the copy there).
+fn verify_live_trim_aside_hooked(
+    dir: &crate::fsat::Dir,
+    name: &OsStr,
+    expected: (u64, u64),
+    work: &mut Work,
+    hook: &mut dyn FnMut(&str),
+) -> Result<(), TrimAsideError> {
+    verify_trim_aside_hooked(dir, name, expected, work, false, hook)
+}
+
+/// [`verify_trim_aside`], with `hook` called at the points of the walk (the
+/// contract tests change the copy there).
+fn verify_trim_aside_hooked(
+    dir: &crate::fsat::Dir,
+    name: &OsStr,
+    expected: (u64, u64),
+    work: &mut Work,
+    stream: bool,
+    hook: &mut dyn FnMut(&str),
 ) -> Result<(), TrimAsideError> {
     let Some(st) = dir.stat(name).map_err(TrimAsideError::Read)? else {
         return Err(TrimAsideError::Changed);
@@ -5445,10 +5499,7 @@ fn verify_trim_aside(
     if st.ids != expected {
         return Err(TrimAsideError::Changed);
     }
-    if st.is_dir
-        && !st.is_link
-        && marker_through(dir, name, Some(expected), work, &mut |_| {}, true)
-    {
+    if st.is_dir && !st.is_link && marker_through(dir, name, Some(expected), work, hook, stream) {
         return Err(TrimAsideError::MarkerCheck);
     }
     Ok(())
@@ -5789,7 +5840,7 @@ fn trim(
             ));
             break;
         }
-        if let Err(error) = verify_trim_aside(&m.dir, &m.aside, seen, pass.work) {
+        if let Err(error) = verify_live_trim_aside(&m.dir, &m.aside, seen, pass.work) {
             bad = Some(match error {
                 TrimAsideError::Changed => {
                     format!("the renamed copy of {here} isn't the planned entry")
@@ -6258,16 +6309,22 @@ fn finish_one(
     let sizes: Vec<MeasuredPath> = paths
         .iter()
         .filter(|p| exists_no_follow(p))
-        .map(|p| (p.clone(), allocated(p), target::ids(p)))
+        .map(|p| {
+            let measured = measure_any(p, TREE_ESTIMATE, &mut |_| {})
+                .ok()
+                .map(|m| (m.ids, m.bytes));
+            (p.clone(), measured)
+        })
         .collect();
-    let bytes: u64 = sizes.iter().map(|(_, n, _)| n).sum();
-    // The bytes of the entry that was measured: another entry at the path
-    // (or one that can't be told) counts as no bytes.
-    let size_of = |p: &Path, now: Option<(u64, u64)>| {
+    let bytes: u64 = sizes.iter().filter_map(|(_, m)| m.map(|(_, n)| n)).sum();
+    // The bytes of the entry that was measured: `None` when the path was not
+    // measured, or is another entry now (unknown, not zero).
+    let size_of = |p: &Path, now: (u64, u64)| -> Option<u64> {
         sizes
             .iter()
-            .find(|(q, _, measured)| q == p && now.is_some() && *measured == now)
-            .map_or(0, |(_, n, _)| *n)
+            .find(|(q, _)| q == p)
+            .and_then(|(_, m)| m.filter(|(ids, _)| *ids == now))
+            .map(|(_, n)| n)
     };
     let lease = match crate::lease::try_exclusive_briefly(home, &entry.id) {
         Ok(Some(lease)) => lease,
@@ -6444,16 +6501,17 @@ fn finish_one(
                         }
                         (Ok(Some((now, _))), Some(_)) => {
                             errors.push(ASIDE_CHANGED.to_owned());
-                            kept.add(aside, size_of(aside, Some(now)), ASIDE_CHANGED);
+                            kept.add(aside, size_of(aside, now), ASIDE_CHANGED);
                         }
-                        (Ok(Some(_)), None) => {
+                        // No recorded identity: the entry that was just read.
+                        (Ok(Some((now, _))), None) => {
                             unmatched += 1;
-                            kept.add(aside, 0, CANT_CHECK);
+                            kept.add(aside, size_of(aside, now), CANT_CHECK);
                         }
                         // A lookup that failed: not a mismatch of the record.
                         (Err(_), _) => {
                             errors.push(FAILED.to_owned());
-                            kept.add(aside, 0, FAILED);
+                            kept.add(aside, None, FAILED);
                         }
                     },
                     // Its directory is gone (or a symlink): if nothing is at
@@ -6466,7 +6524,7 @@ fn finish_one(
                     },
                     Err(_) => {
                         unmatched += 1;
-                        kept.add(aside, 0, CANT_CHECK);
+                        kept.add(aside, None, CANT_CHECK);
                     }
                 }
             }
@@ -6475,7 +6533,7 @@ fn finish_one(
                     return true;
                 }
                 unmatched += 1;
-                kept.add(p, size_of(p, Some(*recorded)), CANT_CHECK);
+                kept.add(p, size_of(p, *recorded), CANT_CHECK);
                 false
             });
             let paths = scan_roots(found.iter().map(|(_, _, _, p)| *p));
@@ -6483,6 +6541,10 @@ fn finish_one(
                 Ok(None) => {}
                 // A process veto keeps what was kept so far in the outcome.
                 Ok(Some(why)) => {
+                    // Every copy that was found stays, as well.
+                    for (_, _, recorded, path) in &found {
+                        kept.add(path, size_of(path, *recorded), &why);
+                    }
                     drop((kache, lease));
                     kept.emit(home, &entry.target);
                     return Outcome::Skipped {
@@ -6492,6 +6554,13 @@ fn finish_one(
                     };
                 }
                 Err(error) => {
+                    for (_, _, recorded, path) in &found {
+                        kept.add(
+                            path,
+                            size_of(path, *recorded),
+                            "the processes can't be scanned",
+                        );
+                    }
                     drop((kache, lease));
                     kept.emit(home, &entry.target);
                     return Outcome::Skipped {
@@ -6508,7 +6577,7 @@ fn finish_one(
             // A copy that fails its check stays aside with its record. It is
             // never deleted, and it is never put back.
             found.retain(|(dir, name, recorded, path)| {
-                let Err(error) = verify_trim_aside(dir, name, *recorded, &mut work) else {
+                let Err(error) = verify_trim_aside(dir, name, *recorded, &mut work, true) else {
                     return true;
                 };
                 let reason = match error {
@@ -6516,7 +6585,7 @@ fn finish_one(
                     TrimAsideError::MarkerCheck | TrimAsideError::Read(_) => FAILED,
                 };
                 errors.push(reason.to_owned());
-                kept.add(path, size_of(path, Some(*recorded)), reason);
+                kept.add(path, size_of(path, *recorded), reason);
                 false
             });
             found.retain(|(dir, _, recorded, aside)| {
@@ -6525,14 +6594,14 @@ fn finish_one(
                     .is_some_and(|parent| parent_still(parent, dir));
                 if !same_parent {
                     errors.push(PARENT_CHANGED.to_owned());
-                    kept.add(aside, size_of(aside, Some(*recorded)), PARENT_CHANGED);
+                    kept.add(aside, size_of(aside, *recorded), PARENT_CHANGED);
                 }
                 same_parent
             });
             // Measured before the locks were taken (see `size_of`).
             let sizes: Vec<u64> = found
                 .iter()
-                .map(|(_, _, recorded, p)| size_of(p, Some(*recorded)))
+                .map(|(_, _, recorded, p)| size_of(p, *recorded).unwrap_or(0))
                 .collect();
             drop((kache, lease));
             // The locks are let go: now the kept asides are reported.
@@ -7084,6 +7153,57 @@ mod tests {
                 fs::remove_file(&lock).unwrap();
             });
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn the_live_trim_check_lists_a_directory_before_it_looks_at_its_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for name in ["a", "b"] {
+            fs::create_dir_all(root.join("copy").join(name)).unwrap();
+            fs::write(root.join("copy").join(name).join("data"), b"x").unwrap();
+        }
+        let dir = Dir::open(&root).unwrap();
+        let ids = crate::target::ids(&root.join("copy")).unwrap();
+        let marker = root.join("copy/a").join(crate::target::MARKER);
+        // The live check (not streamed): the directory is listed, and then
+        // each entry is looked at. A marker that appears in an entry while
+        // the directory was being listed is found.
+        let mut seen = Vec::new();
+        let error = super::verify_live_trim_aside_hooked(
+            &dir,
+            OsStr::new("copy"),
+            ids,
+            &mut Work::new(0),
+            &mut |point| {
+                seen.push(point.to_owned());
+                if point == "listed" {
+                    fs::write(&marker, b"marker").unwrap();
+                }
+            },
+        );
+        assert!(matches!(error, Err(super::TrimAsideError::MarkerCheck)));
+        let listed = seen.iter().position(|point| point == "listed");
+        let first_child = seen
+            .iter()
+            .position(|point| point.starts_with("after-child:"));
+        assert!(
+            listed.is_some() && (first_child.is_none() || listed < first_child),
+            "{seen:?}"
+        );
+        // The streamed check (a recovery) never lists a directory first.
+        fs::remove_file(&marker).unwrap();
+        let mut seen = Vec::new();
+        super::verify_trim_aside_hooked(
+            &dir,
+            OsStr::new("copy"),
+            ids,
+            &mut Work::new(0),
+            true,
+            &mut |point| seen.push(point.to_owned()),
+        )
+        .unwrap_or_else(|_| panic!("a copy with no marker passes"));
+        assert!(!seen.iter().any(|point| point == "listed"), "{seen:?}");
     }
 
     #[test]
