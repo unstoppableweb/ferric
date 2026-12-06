@@ -1421,6 +1421,82 @@ fn a_parent_swapped_for_a_symlink_after_the_checks_never_redirects_a_trim() {
 }
 
 #[test]
+fn trim_recovery_checks_each_aside_before_deletion() {
+    for case in ["clean", "marker", "replacement", "old name taken"] {
+        let lab = lab(1);
+        lab.build(0);
+        let home = lab.sb.home();
+        let target = lab.target(0);
+        let id = lab.id(&target);
+        let incremental = target.join("debug/incremental");
+        let original = incremental.join("w-old");
+        let aside = incremental.join(".w-old.ferric-trim-1-1");
+        fs::create_dir_all(original.join("nested")).unwrap();
+        fs::write(original.join("nested/data"), b"data").unwrap();
+        let recorded = ferric::target::ids(&original).unwrap();
+        fs::rename(&original, &aside).unwrap();
+        let pending = ferric::target::Pending::Trimming {
+            items: vec![(original.clone(), aside.clone())],
+            ids: vec![Some(recorded)],
+        };
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        entry.state = "trimming".to_owned();
+        entry.pending = Some(pending.clone());
+        write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+
+        let marker = Path::new("nested").join(ferric::target::MARKER);
+        if matches!(case, "marker" | "old name taken") {
+            fs::write(aside.join(&marker), b"marker").unwrap();
+        }
+        if case == "replacement" {
+            fs::rename(&aside, lab.sb.root.join("saved-copy")).unwrap();
+            fs::create_dir(&aside).unwrap();
+            fs::write(aside.join("foreign"), b"foreign").unwrap();
+        }
+        if case == "old name taken" {
+            fs::create_dir(&original).unwrap();
+            fs::write(original.join("new-data"), b"new").unwrap();
+        }
+
+        let mut pruner = prune_cli(&lab, "live", &["--apply"], &[]);
+        assert_eq!(pruner.wait(), Some(0), "{case}: {}", pruner.stderr());
+        let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+        let outcome = &report["leftovers"][0]["outcome"];
+        let remaining = pending_of(&lab, &target);
+        match case {
+            "clean" => {
+                assert_eq!(outcome["result"], "done", "{report}");
+                assert!(!aside.exists());
+                assert!(!original.exists());
+                assert!(remaining.is_none());
+            }
+            "marker" => {
+                assert!(!aside.exists());
+                assert_eq!(ferric::target::ids(&original), Some(recorded));
+                assert!(original.join(&marker).is_file());
+                assert!(original.join("nested/data").is_file());
+                assert!(remaining.is_none());
+            }
+            "replacement" => {
+                assert_eq!(outcome["result"], "failed", "{report}");
+                assert_eq!(outcome["error"], "the trim aside does not match its record");
+                assert!(aside.join("foreign").is_file());
+                assert!(!original.exists());
+                assert_eq!(remaining, Some(pending));
+            }
+            "old name taken" => {
+                assert_eq!(outcome["result"], "failed", "{report}");
+                assert!(aside.join(&marker).is_file());
+                assert!(aside.join("nested/data").is_file());
+                assert_eq!(fs::read(original.join("new-data")).unwrap(), b"new");
+                assert_eq!(remaining, Some(pending));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn trim_recovery_never_follows_a_symlinked_parent() {
     let lab = lab(1);
     lab.build(0);

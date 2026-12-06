@@ -158,6 +158,7 @@ The event `prune.incremental_leftover_skipped` reports the target and its canoni
 ferric applies only the plan that the planner made. If the action or items change, ferric skips the plan and reports why. It checks for tampering with a hash and a random per-process key, not a cryptographic signature.
 ferric makes and applies a plan in the same process. A plan has no file form. Recovery after restart reads registry records, never a plan.
 A trim renames its items aside before deletion. After a pruner dies, the next `--apply` finishes work only from the registry record, not a directory name alone. This does not apply to `sweeping` records. ferric clears a record only after it syncs each directory that changed. If a trim item's directory is gone, ferric syncs the nearest directory that still exists.
+Recovery deletes a `trimming` aside only if the copy matches the record and a bounded marker check passes.
 
 ### Verify after the renames
 

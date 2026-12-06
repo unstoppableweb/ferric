@@ -948,6 +948,26 @@ impl Work {
     fn room_for(&self, extra: u64) -> bool {
         self.max == 0 || self.used.saturating_add(extra) <= self.max
     }
+
+    fn visit_nested(
+        &mut self,
+        dir: &crate::fsat::Dir,
+        visit: &mut dyn FnMut(&mut Work, &OsStr, u64) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let max = self.max;
+        if self.exhausted {
+            return Err(io::Error::other(format!("more than {max} entries")));
+        }
+        dir.visit_limited(u64::MAX, &mut |name, ino| {
+            if max != 0 && self.used.saturating_add(self.reserved) >= max {
+                self.exhausted = true;
+                return Err(io::Error::other(format!("more than {max} entries")));
+            }
+            self.used += 1;
+            visit(self, name, ino)
+        })?;
+        Ok(())
+    }
 }
 
 /// What one candidate holds, measured through directory descriptors
@@ -1573,7 +1593,7 @@ fn holds_marker_hooked(
     let Ok(parent) = crate::fsat::Dir::open(parent_path) else {
         return true;
     };
-    let held = marker_through(&parent, name, expected, work, hook);
+    let held = marker_through(&parent, name, expected, work, hook, false);
     // "None" counts only if the parent is still the one that was opened: a
     // candidate moved into a replacement parent is not missing.
     held || !parent_still(parent_path, &parent)
@@ -1584,45 +1604,60 @@ fn holds_marker_under(
     depth: usize,
     work: &mut Work,
     hook: &mut dyn FnMut(&str),
+    stream: bool,
 ) -> bool {
     if depth >= TREE_DEPTH {
         return true;
     }
-    // Past the work limit the listing itself stops: held.
-    let Ok(entries) = work.list(dir) else {
-        return true;
-    };
-    hook("listed");
-    for (name, ino) in entries {
-        if is_marker_name(&name) {
+    let marked = |work: &mut Work, name: &OsStr, ino, hook: &mut dyn FnMut(&str)| {
+        if is_marker_name(name) {
             return true;
         }
         // Gone, unreadable or another entry than the listed one: held.
-        let Ok(Some(st)) = dir.stat(&name) else {
+        let Ok(Some(st)) = dir.stat(name) else {
             return true;
         };
         if ino != 0 && ino != st.ids.1 {
             return true;
         }
         if st.is_dir && !st.is_link {
-            let Ok(child) = dir.child(&name) else {
+            let Ok(child) = dir.child(name) else {
                 return true;
             };
             if child.self_stat().map(|s| s.ids).ok() != Some(st.ids)
-                || holds_marker_under(&child, depth + 1, work, hook)
+                || holds_marker_under(&child, depth + 1, work, hook, stream)
             {
                 return true;
             }
             hook(&format!("after-child:{}", name.to_string_lossy()));
             // The child is still at its name, and nothing was added or
             // removed in it while it was scanned (its time is the same).
-            if !matches!(dir.stat(&name), Ok(Some(now)) if now.ids == st.ids && now.mtime == st.mtime)
+            if !matches!(dir.stat(name), Ok(Some(now)) if now.ids == st.ids && now.mtime == st.mtime)
             {
                 return true;
             }
         }
+        false
+    };
+    if stream {
+        return work
+            .visit_nested(dir, &mut |work, name, ino| {
+                if marked(work, name, ino, hook) {
+                    Err(io::Error::other("the marker check failed"))
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err();
     }
-    false
+    // Past the work limit the listing stops and the aside is kept.
+    let Ok(entries) = work.list(dir) else {
+        return true;
+    };
+    hook("listed");
+    entries
+        .into_iter()
+        .any(|(name, ino)| marked(work, &name, ino, hook))
 }
 
 /// [`holds_marker`] for the entry `name` of the open dir `parent` (the dir
@@ -1634,6 +1669,7 @@ fn marker_through(
     expected: Option<(u64, u64)>,
     work: &mut Work,
     hook: &mut dyn FnMut(&str),
+    stream: bool,
 ) -> bool {
     hook("before-lookup");
     let looked = parent.stat(name);
@@ -1643,7 +1679,7 @@ fn marker_through(
             Ok(dir) => {
                 if dir.self_stat().map(|s| s.ids).ok() != Some(st.ids)
                     || expected.is_some_and(|ids| ids != st.ids)
-                    || holds_marker_under(&dir, 0, work, hook)
+                    || holds_marker_under(&dir, 0, work, hook, stream)
                 {
                     return true;
                 }
@@ -3844,7 +3880,7 @@ impl<'w> Pass<'w> {
         if !st.is_dir {
             return Ok(());
         }
-        if marker_through(walk.dir, walk.name, walk.ids, self.work, &mut |_| {}) {
+        if marker_through(walk.dir, walk.name, walk.ids, self.work, &mut |_| {}, false) {
             return Err(format!(
                 "a ferric target marker is inside {}, or it can't be checked again",
                 walk.path.display()
@@ -5329,6 +5365,33 @@ fn roll_back(
     }
 }
 
+enum TrimAsideError {
+    Changed,
+    MarkerCheck,
+    Read(io::Error),
+}
+
+fn verify_trim_aside(
+    dir: &crate::fsat::Dir,
+    name: &OsStr,
+    expected: (u64, u64),
+    work: &mut Work,
+) -> Result<(), TrimAsideError> {
+    let Some(st) = dir.stat(name).map_err(TrimAsideError::Read)? else {
+        return Err(TrimAsideError::Changed);
+    };
+    if st.ids != expected {
+        return Err(TrimAsideError::Changed);
+    }
+    if st.is_dir
+        && !st.is_link
+        && marker_through(dir, name, Some(expected), work, &mut |_| {}, true)
+    {
+        return Err(TrimAsideError::MarkerCheck);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, reason = "one call site, in apply")]
 fn trim(
     home: &Home,
@@ -5648,44 +5711,35 @@ fn trim(
     let mut bad: Option<String> = None;
     for m in renamed.iter().chain(unsynced.iter()) {
         let here = m.item.path.display();
-        if m.seen.is_none() {
+        let Some((seen, _)) = m.seen else {
             bad = Some(format!(
                 "the identity of the renamed copy of {here} could not be read right after the \
                  rename"
             ));
             break;
-        }
+        };
         // W2 needs three identities to agree: the plan, the first observation
         // right after the rename, and the later one (below).
-        if m.seen.map(|(ids, _)| ids) != m.item.ids {
+        if Some(seen) != m.item.ids {
             bad = Some(format!(
                 "the renamed copy of {here} was another entry than the planned one when it was \
                  first seen after its rename"
             ));
             break;
         }
-        match m.dir.stat(&m.aside) {
-            Ok(Some(st)) if Some(st.ids) == m.item.ids => {
-                // A link (a dSYM link) is an entry like any other: its own
-                // identity is the planned one, and it has no marker walk.
-                if st.is_dir
-                    && !st.is_link
-                    && marker_through(&m.dir, &m.aside, m.item.ids, pass.work, &mut |_| {})
-                {
-                    bad = Some(format!(
-                        "a ferric target marker is inside the renamed copy of {here}, or it \
-                         can't be checked"
-                    ));
+        if let Err(error) = verify_trim_aside(&m.dir, &m.aside, seen, pass.work) {
+            bad = Some(match error {
+                TrimAsideError::Changed => {
+                    format!("the renamed copy of {here} isn't the planned entry")
                 }
-            }
-            Ok(_) => {
-                bad = Some(format!(
-                    "the renamed copy of {here} isn't the planned entry"
-                ))
-            }
-            Err(error) => bad = Some(format!("the renamed copy of {here} can't be read: {error}")),
-        }
-        if bad.is_some() {
+                TrimAsideError::MarkerCheck => format!(
+                    "a ferric target marker is inside the renamed copy of {here}, or it \
+                     can't be checked"
+                ),
+                TrimAsideError::Read(error) => {
+                    format!("the renamed copy of {here} can't be read: {error}")
+                }
+            });
             break;
         }
     }
@@ -6288,12 +6342,14 @@ fn finish_one(
             // and still the recorded entry. One that is gone needs nothing.
             // One that is there but doesn't match (or can't be reached) is
             // left alone, and so is the record, for a later pass.
+            const ASIDE_CHANGED: &str = "the trim aside does not match its record";
             let mut found = Vec::new();
             let mut unmatched = 0usize;
+            let mut errors = Vec::new();
             // Directories of asides already gone: synced before the record
             // goes, so a power loss can't bring one back without a record.
             let mut gone_in = Vec::new();
-            for (index, (_, aside)) in items.iter().enumerate() {
+            for (index, (original, aside)) in items.iter().enumerate() {
                 let recorded = ids.get(index).copied().flatten();
                 let reached = aside
                     .parent()
@@ -6309,8 +6365,9 @@ fn finish_one(
                     Ok((dir, name)) => match (dir.ids(name), recorded) {
                         (Ok(None), _) => gone_in.push(dir),
                         (Ok(Some((now, _))), Some(recorded)) if now == recorded => {
-                            found.push((dir, name.to_os_string(), recorded, aside.as_path()));
+                            found.push((dir, name, recorded, aside.as_path(), original.as_path()));
                         }
+                        (Ok(Some(_)), Some(_)) => errors.push(ASIDE_CHANGED.to_owned()),
                         _ => unmatched += 1,
                     },
                     // Its directory is gone (or a symlink): if nothing is at
@@ -6325,9 +6382,9 @@ fn finish_one(
                 }
             }
             let before = found.len();
-            found.retain(|(_, _, _, p)| mount_reason(p).is_none());
+            found.retain(|(_, _, _, p, _)| mount_reason(p).is_none());
             unmatched += before - found.len();
-            let paths = scan_roots(found.iter().map(|(_, _, _, p)| *p));
+            let paths = scan_roots(found.iter().map(|(_, _, _, p, _)| *p));
             match in_use(&paths, false) {
                 Ok(None) => {}
                 Ok(Some(why)) => return Outcome::Skipped { reason: why },
@@ -6337,15 +6394,52 @@ fn finish_one(
                     };
                 }
             }
+            let mut work = Work::new(locked_work_limit());
+            found.retain(|(dir, name, recorded, aside, original)| {
+                let Err(error) = verify_trim_aside(dir, name, *recorded, &mut work) else {
+                    return true;
+                };
+                if !matches!(error, TrimAsideError::Changed)
+                    && let Some(parent) = aside.parent()
+                    && original.parent() == Some(parent)
+                    && let Some(old_name) = original.file_name()
+                    && parent_still(parent, dir)
+                    && matches!(dir.ids(name), Ok(Some((now, _))) if now == *recorded)
+                    && dir.rename_new(name, old_name).is_ok()
+                {
+                    if dir.sync().is_err() {
+                        errors.push("the restored trim aside could not be synced".to_owned());
+                    }
+                } else {
+                    errors.push(
+                        match error {
+                            TrimAsideError::Changed => ASIDE_CHANGED,
+                            TrimAsideError::MarkerCheck | TrimAsideError::Read(_) => {
+                                "the trim aside failed verification and was not restored"
+                            }
+                        }
+                        .to_owned(),
+                    );
+                }
+                false
+            });
+            found.retain(|(dir, _, _, aside, _)| {
+                let same_parent = aside
+                    .parent()
+                    .is_some_and(|parent| parent_still(parent, dir));
+                if !same_parent {
+                    errors.push("the trim aside parent changed".to_owned());
+                }
+                same_parent
+            });
             // Measured before the locks were taken (see `size_of`).
-            let sizes: Vec<u64> = found.iter().map(|(_, _, _, p)| size_of(p)).collect();
+            let sizes: Vec<u64> = found.iter().map(|(_, _, _, p, _)| size_of(p)).collect();
             drop((kache, lease));
             let mut freed = 0u64;
-            let mut errors = Vec::new();
             // Asides the day's cap stopped (or never started): the record
             // stays, for a pass on a later day.
             let mut deferred = 0usize;
-            for ((dir, name, recorded, path), size) in found.iter().zip(sizes) {
+            for ((dir, name, recorded, path, _), size) in found.iter().zip(sizes) {
                 if pacer.exhausted() {
                     deferred += 1;
                     continue;
@@ -6411,7 +6505,7 @@ fn finish_one(
                     ),
                 }
             } else if errors.is_empty()
-                && found.iter().all(|(dir, _, _, _)| dir.sync().is_ok())
+                && found.iter().all(|(dir, _, _, _, _)| dir.sync().is_ok())
                 && gone_in.iter().all(|dir| dir.sync().is_ok())
             {
                 clear_pending(home, &entry.id, |p| p == pending);
