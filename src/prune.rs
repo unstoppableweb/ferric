@@ -3500,6 +3500,8 @@ fn cargo_lock_paths(
     let mut locks = Vec::new();
     let mut absent = Vec::new();
     let mut dirs = 0;
+    // The scan stays on the device of the root.
+    let root_device = root.self_stat()?.ids.0;
     let mut level: Vec<PathBuf> = vec![PathBuf::new()];
     for depth in 0..=3 {
         let mut next = Vec::new();
@@ -3536,7 +3538,18 @@ fn cargo_lock_paths(
                     return Err(io::Error::other("injected listing error"));
                 }
                 match dir.stat(name)? {
-                    Some(st) if st.is_dir && !st.is_link => next.push(rel.join(name)),
+                    Some(st) if st.is_dir && !st.is_link => {
+                        // (Debug builds, the contract tests: this dir is
+                        // on another device.)
+                        #[cfg(debug_assertions)]
+                        let injected = crate::fault::active("lock-scan-other-device");
+                        #[cfg(not(debug_assertions))]
+                        let injected = false;
+                        if st.ids.0 != root_device || injected {
+                            return Err(io::Error::other("a mount point is in the target"));
+                        }
+                        next.push(rel.join(name));
+                    }
                     _ => {}
                 }
                 Ok(())
