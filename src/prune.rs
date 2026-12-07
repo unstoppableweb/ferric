@@ -4384,8 +4384,15 @@ fn aside_in_use(
         }
     };
     let ours = AsideVeto::Ours;
-    if exists_no_follow(&aside.join("Cargo.toml")) || exists_no_follow(&aside.join(".git")) {
-        return Some(ours("source appeared in it".to_owned()));
+    // A test pause point.
+    crate::fault::pause("prune.aside-identity-checked");
+    // The sources are looked for in the directory that was checked.
+    for name in ["Cargo.toml", ".git"] {
+        match dir.stat(OsStr::new(name)) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Some(ours("source appeared in it".to_owned())),
+            Err(error) => return Some(ours(format!("source can't be checked: {error}"))),
+        }
     }
     let locks = match held {
         Some(held) => verify_cargo_locks(&dir, work, held),
