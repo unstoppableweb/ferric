@@ -6544,7 +6544,7 @@ fn finish_one(
                 });
                 if !placed {
                     return Outcome::Skipped {
-                        reason: "its worktree directory changed during the check".to_owned(),
+                        reason: "its worktree directory did not pass the last check".to_owned(),
                     };
                 }
                 // Its removal (or the rename that never happened) is on
@@ -6923,7 +6923,7 @@ fn finish_one(
                     if all_bound() {
                         Ok(held)
                     } else {
-                        Err(io::Error::other("the target changed during the check"))
+                        Err(io::Error::other("the target did not pass the last check"))
                     }
                 })
             };
@@ -7009,7 +7009,7 @@ fn finish_one(
             }
             // The same check runs again right before the record is cleared.
             if !all_bound() {
-                errors.push("the target changed during the check".to_owned());
+                errors.push("the target did not pass the last check".to_owned());
             }
             let errors = recovery_notes(&errors, unmatched, &kept);
             if errors.is_empty() && deferred > 0 {
