@@ -3481,12 +3481,28 @@ fn ids_below(root: &crate::fsat::Dir, rel: &Path) -> io::Result<(u64, u64)> {
     dir.self_stat().map(|stat| stat.ids)
 }
 
+/// The directory `rel` below `root`, opened one name at a time. Each directory
+/// that is opened must be on the device of `root`.
 fn cargo_lock_dir(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat::Dir> {
+    let root_device = root.self_stat()?.ids.0;
+    let on_device = |dir: crate::fsat::Dir| -> io::Result<crate::fsat::Dir> {
+        // (Debug builds, the contract tests: this dir is on another device.)
+        #[cfg(debug_assertions)]
+        let injected = crate::fault::active("lock-open-other-device");
+        #[cfg(not(debug_assertions))]
+        let injected = false;
+        if dir.self_stat()?.ids.0 != root_device || injected {
+            return Err(io::Error::other("a mount point is in the target"));
+        }
+        Ok(dir)
+    };
     let mut parts = rel.iter();
     let first = parts
         .next()
         .ok_or_else(|| io::Error::other("expected a directory below the target"))?;
-    parts.try_fold(root.child(first)?, |dir, name| dir.child(name))
+    parts.try_fold(on_device(root.child(first)?)?, |dir, name| {
+        on_device(dir.child(name)?)
+    })
 }
 
 /// Finds the lock names and identities in the target root and at depths 1 to
