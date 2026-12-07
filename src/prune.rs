@@ -6550,7 +6550,14 @@ fn finish_one(
                 // Its removal (or the rename that never happened) is on
                 // disk before the record goes.
                 if w.sync().is_ok() {
-                    clear_pending(home, &entry.id, |p| p == pending);
+                    // A test pause point.
+                    crate::fault::pause("prune.recovery-record-clear");
+                    clear_pending(home, &entry.id, |p| {
+                        p == pending
+                            && aside.file_name().is_some_and(|name| {
+                                parent_still(&entry.worktree, &w) && matches!(w.ids(name), Ok(None))
+                            })
+                    });
                 }
                 return Outcome::Done { bytes: 0 };
             }
@@ -6675,6 +6682,8 @@ fn finish_one(
             // A test pause point.
             crate::fault::pause("prune.recovery-root-opened");
             let mut found = Vec::new();
+            // The open parent of every copy is part of the final check.
+            let mut rejected = Vec::new();
             let mut unmatched = 0usize;
             // An open or a lookup that failed for another reason than a copy that
             // is not there: it leaves every copy and the record.
@@ -6722,11 +6731,13 @@ fn finish_one(
                         (Ok(Some((now, _))), Some(_)) => {
                             errors.push(ASIDE_CHANGED.to_owned());
                             kept.add(aside, size_of(aside, now), ASIDE_CHANGED);
+                            rejected.push((dir, name, now, aside.as_path()));
                         }
                         // No recorded identity: the entry that was just read.
                         (Ok(Some((now, _))), None) => {
                             unmatched += 1;
                             kept.add(aside, size_of(aside, now), CANT_CHECK);
+                            rejected.push((dir, name, now, aside.as_path()));
                         }
                         // A lookup that failed: not a mismatch of the record.
                         (Err(_), _) => {
@@ -6766,7 +6777,6 @@ fn finish_one(
                 };
             }
             // The parent of each copy is checked at the end.
-            let mut rejected = Vec::new();
             for item in std::mem::take(&mut found) {
                 if mount_reason(item.3).is_none() {
                     found.push(item);
@@ -6892,7 +6902,17 @@ fn finish_one(
                                 && target::ids(&entry.target) == root_ids
                                 && ids_below(root, rel).is_ok_and(|ids| ids == own.ids)
                         }),
-                        Err(_) => at == entry.worktree,
+                        // The worktree directory: only when the target root did not
+                        // open, or the target root is still the one that was opened.
+                        Err(_) => {
+                            at == entry.worktree
+                                && match &lock_root {
+                                    Ok(_) => {
+                                        root_ids.is_some() && target::ids(&entry.target) == root_ids
+                                    }
+                                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                                }
+                        }
                     };
                     placed
                         && parent_still(at, dir)
@@ -7025,7 +7045,9 @@ fn finish_one(
                 && found.iter().all(|(dir, _, _, _)| dir.sync().is_ok())
                 && gone_in.iter().all(|(dir, _, _)| dir.sync().is_ok())
             {
-                clear_pending(home, &entry.id, |p| p == pending);
+                // A test pause point.
+                crate::fault::pause("prune.recovery-record-clear");
+                clear_pending(home, &entry.id, |p| p == pending && all_bound());
                 let _ = bytes;
                 Outcome::Done { bytes: freed }
             } else if freed > 0 {
