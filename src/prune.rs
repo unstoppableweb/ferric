@@ -476,47 +476,39 @@ fn mount_reason(path: &Path) -> Option<String> {
     }
 }
 
-/// The nearest ancestor of `path` that opens as a directory, from the
-/// target `t` (through real directories only) up to the worktree that
-/// holds it. `None`: not one opens.
-fn nearest_dir(t: &Path, path: &Path) -> Option<crate::fsat::Dir> {
-    for ancestor in path.ancestors().skip(1) {
-        let Ok(rel) = ancestor.strip_prefix(t) else {
-            break;
-        };
-        if let Ok(dir) = crate::fsat::Dir::open_under(t, rel) {
-            return Some(dir);
+/// The directory that shows nothing is at `path` below the target `t`, and
+/// its path when it is inside the target (`None` for the worktree directory,
+/// when the target itself is gone). The proof is by the descriptors of real
+/// directories only: each parent is opened without a symlink, and the first
+/// name that is not there ends the walk. A symlink, a file, or an error on
+/// the way is not proof (`None`).
+fn absent_under(t: &Path, path: &Path) -> Option<(crate::fsat::Dir, Option<PathBuf>)> {
+    let rel = path.strip_prefix(t).ok()?;
+    let mut dir = match crate::fsat::Dir::open(t) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // The target is gone: its worktree shows that.
+            let worktree = crate::fsat::Dir::open(t.parent()?).ok()?;
+            return matches!(worktree.ids(t.file_name()?), Ok(None)).then_some((worktree, None));
         }
-    }
-    t.parent().and_then(|w| crate::fsat::Dir::open(w).ok())
-}
-
-/// Whether nothing is at `path` below the target `t`, by the descriptors of
-/// real directories only: each parent is opened without a symlink, and the
-/// first name that is not there ends the walk. A symlink, a file, or an
-/// error on the way is not proof.
-fn absent_under(t: &Path, path: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(t) else {
-        return false;
+        Err(_) => return None,
     };
-    let Ok(mut dir) = crate::fsat::Dir::open(t) else {
-        return false;
-    };
+    let mut at = t.to_path_buf();
     let mut parts = rel.components().peekable();
     while let Some(part) = parts.next() {
         let std::path::Component::Normal(name) = part else {
-            return false;
+            return None;
         };
         match dir.ids(name) {
-            Ok(None) => return true,
-            Ok(Some((_, true))) if parts.peek().is_some() => match dir.child(name) {
-                Ok(next) => dir = next,
-                Err(_) => return false,
-            },
-            _ => return false,
+            Ok(None) => return Some((dir, Some(at))),
+            Ok(Some((_, true))) if parts.peek().is_some() => {
+                dir = dir.child(name).ok()?;
+                at.push(name);
+            }
+            _ => return None,
         }
     }
-    false
+    None
 }
 
 fn exists_no_follow(path: &Path) -> bool {
@@ -6720,21 +6712,18 @@ fn finish_one(
                             kept.add(aside, None, FAILED);
                         }
                     },
-                    // Its directory is gone (or a symlink): if nothing is at
-                    // the path, there is nothing left of it. The nearest
-                    // directory that still exists recorded that removal:
-                    // it is synced too, before the record goes.
-                    Err(_) if absent_under(&entry.target, aside) => {
-                        match nearest_dir(&entry.target, aside) {
-                            Some(dir) => gone_in.push((dir, None)),
-                            None => unmatched += 1,
+                    // Its directory is gone (or a symlink): if the directories
+                    // show nothing at the path, there is nothing left of it.
+                    // The directory that showed it recorded that removal: it
+                    // is synced too, before the record goes.
+                    Err(_) => match absent_under(&entry.target, aside) {
+                        Some(proof) => gone_in.push(proof),
+                        None => {
+                            open_failed = true;
+                            unmatched += 1;
+                            kept.add(aside, None, CANT_CHECK);
                         }
-                    }
-                    Err(_) => {
-                        open_failed = true;
-                        unmatched += 1;
-                        kept.add(aside, None, CANT_CHECK);
-                    }
+                    },
                 }
             }
             // A test pause point.
@@ -6753,14 +6742,17 @@ fn finish_one(
                         .join("; "),
                 };
             }
-            found.retain(|(_, _, recorded, p)| {
-                if mount_reason(p).is_none() {
-                    return true;
+            // The parent of each copy is checked at the end.
+            let mut rejected = Vec::new();
+            for item in std::mem::take(&mut found) {
+                if mount_reason(item.3).is_none() {
+                    found.push(item);
+                    continue;
                 }
                 unmatched += 1;
-                kept.add(p, size_of(p, *recorded), CANT_CHECK);
-                false
-            });
+                kept.add(item.3, size_of(item.3, item.2), CANT_CHECK);
+                rejected.push(item);
+            }
             let paths = scan_roots(found.iter().map(|(_, _, _, p)| *p));
             match in_use(&paths, false) {
                 Ok(None) => {}
@@ -6801,9 +6793,11 @@ fn finish_one(
             let mut work = Work::new(locked_work_limit());
             // A copy that fails its check stays aside with its record. It is
             // never deleted, and it is never put back.
-            found.retain(|(dir, name, recorded, path)| {
+            for item in std::mem::take(&mut found) {
+                let (dir, name, recorded, path) = &item;
                 let Err(error) = verify_trim_aside(dir, name, *recorded, &mut work, true) else {
-                    return true;
+                    found.push(item);
+                    continue;
                 };
                 let reason = match error {
                     TrimAsideError::Changed => ASIDE_CHANGED,
@@ -6817,25 +6811,28 @@ fn finish_one(
                     TrimAsideError::Changed | TrimAsideError::Read(_) => None,
                 };
                 kept.add(path, bytes, reason);
-                false
-            });
+                rejected.push(item);
+            }
+            // The parent of every copy that was found.
             let mut parent_changed = false;
-            found.retain(|(dir, _, _, aside)| {
-                let same_parent = aside
+            for (dir, _, _, aside) in found.iter().chain(&rejected) {
+                if !aside
                     .parent()
-                    .is_some_and(|parent| parent_still(parent, dir));
-                if !same_parent {
+                    .is_some_and(|parent| parent_still(parent, dir))
+                {
                     parent_changed = true;
                     errors.push(PARENT_CHANGED.to_owned());
-                    // The parent is another directory now: not measured.
-                    kept.add(aside, None, PARENT_CHANGED);
                 }
-                same_parent
-            });
+            }
             // A parent that changed leaves every copy and the record.
             if parent_changed {
-                for (_, _, recorded, path) in &found {
-                    kept.add(path, size_of(path, *recorded), PARENT_CHANGED);
+                for (dir, _, recorded, path) in &found {
+                    // A parent that is another directory now: not measured.
+                    let same = path
+                        .parent()
+                        .is_some_and(|parent| parent_still(parent, dir));
+                    let bytes = if same { size_of(path, *recorded) } else { None };
+                    kept.add(path, bytes, PARENT_CHANGED);
                 }
                 drop((kache, lease));
                 kept.emit(home, &entry.target);

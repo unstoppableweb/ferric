@@ -2268,6 +2268,129 @@ fn trim_recovery_keeps_every_copy_when_a_parent_changes() {
 }
 
 #[test]
+fn trim_recovery_counts_the_parent_of_every_found_copy() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let mut items = Vec::new();
+    let mut ids = Vec::new();
+    let mut asides = Vec::new();
+    for (parent, name) in [
+        (target.clone(), "w-direct"),
+        (target.join("debug/incremental"), "w-nested"),
+    ] {
+        let original = parent.join(name);
+        let aside = parent.join(format!(".{name}.ferric-trim-1-1"));
+        fs::create_dir_all(original.join("nested")).unwrap();
+        fs::write(original.join("nested/data"), b"data").unwrap();
+        ids.push(ferric::target::ids(&original));
+        fs::rename(&original, &aside).unwrap();
+        items.push((original, aside.clone()));
+        asides.push(aside);
+    }
+    let pending = ferric::target::Pending::Trimming { items, ids };
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(pending.clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let pauses = lab.sb.root.join("pauses-recovery-every-parent");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.recovery-parents-opened:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        reached(&pauses, "prune.recovery-parents-opened"),
+        "{}",
+        prune_out(&lab)
+    );
+    // The case: the parent of one copy changes.
+    let incremental = target.join("debug/incremental");
+    let saved = lab.sb.root.join("saved-incremental-every");
+    fs::rename(&incremental, &saved).unwrap();
+    let moved = saved.join(".w-nested.ferric-trim-1-1");
+    fs::remove_dir_all(&moved).unwrap();
+    fs::create_dir_all(&moved).unwrap();
+    fs::create_dir_all(incremental.join(".w-nested.ferric-trim-1-1")).unwrap();
+    go(&pauses, "prune.recovery-parents-opened");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    // Both copies and the record stay.
+    assert!(
+        asides[0].join("nested/data").is_file(),
+        "{}",
+        prune_out(&lab)
+    );
+    assert_eq!(pending_of(&lab, &target), Some(pending));
+}
+
+#[test]
+fn trim_recovery_syncs_only_the_directory_that_showed_the_absence() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let incremental = target.join("debug/incremental");
+    fs::create_dir_all(&incremental).unwrap();
+    let original = incremental.join("x/w-old");
+    let aside = incremental.join("x/.w-old.ferric-trim-1-1");
+    let pending = ferric::target::Pending::Trimming {
+        items: vec![(original, aside.clone())],
+        ids: vec![Some((1, 2))],
+    };
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(pending.clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let pauses = lab.sb.root.join("pauses-recovery-absence");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.recovery-parents-opened:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(
+        reached(&pauses, "prune.recovery-parents-opened"),
+        "{}",
+        prune_out(&lab)
+    );
+    // The case: a directory above the name changes.
+    fs::rename(&incremental, lab.sb.root.join("saved-incremental-absence")).unwrap();
+    fs::create_dir_all(&aside).unwrap();
+    fs::write(aside.join("kept"), b"kept").unwrap();
+    go(&pauses, "prune.recovery-parents-opened");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(aside.join("kept").is_file(), "the copy stays");
+    assert_eq!(pending_of(&lab, &target), Some(pending));
+}
+
+#[test]
+fn trim_recovery_clears_its_record_when_the_worktree_shows_no_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let incremental = t.join("debug/incremental");
+    let pending = ferric::target::Pending::Trimming {
+        items: vec![(
+            incremental.join("w-old"),
+            incremental.join(".w-old.ferric-trim-1-1"),
+        )],
+        ids: vec![Some((1, 2))],
+    };
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "trimming".to_owned();
+    entry.pending = Some(pending);
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    fs::remove_dir_all(&t).unwrap();
+    let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    assert!(
+        matches!(&done[0].1, Outcome::Done { .. }),
+        "{:?}",
+        done[0].1
+    );
+    assert_eq!(pending_of(&lab, &t), None);
+}
+
+#[test]
 fn trim_recovery_checks_a_copy_directly_under_the_target_too() {
     let lab = lab(1);
     lab.build(0);
@@ -2456,11 +2579,7 @@ fn trim_recovery_keeps_its_record_when_a_copy_is_not_proved_gone() {
         items: vec![(inc.join("w-old"), aside.clone())],
         ids: vec![ids],
     });
-    fs::write(
-        home.targets_dir().join(format!("{id}.json")),
-        serde_json::to_vec(&entry).unwrap(),
-    )
-    .unwrap();
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
     // The case: the name shows nothing, but not by directory opens.
     let outside = lab.sb.root.join("outside");
     fs::create_dir_all(&outside).unwrap();
