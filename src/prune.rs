@@ -6503,6 +6503,9 @@ fn finish_one(
             crate::fault::pause("prune.recovery-root-opened");
             let mut found = Vec::new();
             let mut unmatched = 0usize;
+            // An open or a lookup that failed for another reason than a copy that
+            // is not there: it leaves every copy and the record.
+            let mut open_failed = false;
             let mut errors = Vec::new();
             // The asides that stay aside with their record (not deleted): how
             // many, and their bytes.
@@ -6521,6 +6524,14 @@ fn finish_one(
                         let rel = parent
                             .strip_prefix(&entry.target)
                             .map_err(|_| io::Error::other("outside the target"))?;
+                        // (Debug builds, the contract tests: the open of the last
+                        // parent fails.)
+                        #[cfg(debug_assertions)]
+                        if crate::fault::active("recovery-parent-open-error")
+                            && index + 1 == items.len()
+                        {
+                            return Err(io::Error::other("injected open error"));
+                        }
                         Ok((crate::fsat::Dir::open_under(&entry.target, rel)?, name))
                     });
                 match reached {
@@ -6542,6 +6553,7 @@ fn finish_one(
                         }
                         // A lookup that failed: not a mismatch of the record.
                         (Err(_), _) => {
+                            open_failed = true;
                             errors.push(FAILED.to_owned());
                             kept.add(aside, None, FAILED);
                         }
@@ -6555,6 +6567,7 @@ fn finish_one(
                         None => unmatched += 1,
                     },
                     Err(_) => {
+                        open_failed = true;
                         unmatched += 1;
                         kept.add(aside, None, CANT_CHECK);
                     }
@@ -6562,6 +6575,20 @@ fn finish_one(
             }
             // A test pause point.
             crate::fault::pause("prune.recovery-parents-opened");
+            // A copy that can't be opened leaves every copy and the record.
+            if open_failed {
+                let why = "a trim aside can't be opened".to_owned();
+                for (_, _, recorded, path) in &found {
+                    kept.add(path, size_of(path, *recorded), &why);
+                }
+                drop((kache, lease));
+                kept.emit(home, &entry.target);
+                return Outcome::Skipped {
+                    reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
+                        .concat()
+                        .join("; "),
+                };
+            }
             found.retain(|(_, _, recorded, p)| {
                 if mount_reason(p).is_none() {
                     return true;
@@ -6646,8 +6673,7 @@ fn finish_one(
             let mut lock_work = Work::new(locked_work_limit());
             // The target root and the directories reached through it are checked
             // before a copy is deleted and before the record is cleared.
-            let reached_gone = gone_in.iter().any(|(_, path)| path.is_some());
-            let locks = if found.is_empty() && !reached_gone {
+            let locks = if found.is_empty() && gone_in.is_empty() {
                 Ok(false)
             } else {
                 // A test pause point.
@@ -6680,6 +6706,10 @@ fn finish_one(
                             Err(io::Error::other("the target changed during the check"))
                         }
                     }),
+                    // The target is not there: no lock to probe.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound && found.is_empty() => {
+                        Ok(false)
+                    }
                     Err(error) => Err(io::Error::other(error.to_string())),
                 }
             };
