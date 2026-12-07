@@ -4347,7 +4347,24 @@ pub fn apply_paced(
     }
 }
 
-/// Step 4.3's checks of an aside copy: `Some(why)` when it must not be
+/// Why an aside copy must not be deleted.
+enum AsideVeto {
+    /// It is the renamed directory: it may go back to its name.
+    Ours(String),
+    /// It is not proven to be the renamed directory: it never goes back to
+    /// the name of the target.
+    NotOurs(String),
+}
+
+impl AsideVeto {
+    fn reason(&self) -> &str {
+        match self {
+            AsideVeto::Ours(why) | AsideVeto::NotOurs(why) => why,
+        }
+    }
+}
+
+/// Step 4.3's checks of an aside copy: `Some(veto)` when it must not be
 /// deleted.
 fn aside_in_use(
     aside: &Path,
@@ -4355,29 +4372,43 @@ fn aside_in_use(
     in_use: InUse<'_>,
     work: &mut Work,
     held: Option<&[CargoLock]>,
-) -> Option<String> {
-    if exists_no_follow(&aside.join("Cargo.toml")) || exists_no_follow(&aside.join(".git")) {
-        return Some("source appeared in it".to_owned());
-    }
+) -> Option<AsideVeto> {
+    // The identity first: what is found at the name is the directory that was
+    // renamed, or nothing else in it is looked at.
     let dir = match cargo_lock_root(aside, Some(ids)) {
         Ok(dir) => dir,
-        Err(error) => return Some(format!("it isn't the renamed directory: {error}")),
+        Err(error) => {
+            return Some(AsideVeto::NotOurs(format!(
+                "it isn't the renamed directory: {error}"
+            )));
+        }
     };
+    let ours = AsideVeto::Ours;
+    // A test pause point.
+    crate::fault::pause("prune.aside-identity-checked");
+    // The sources are looked for in the directory that was checked.
+    for name in ["Cargo.toml", ".git"] {
+        match dir.stat(OsStr::new(name)) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Some(ours("source appeared in it".to_owned())),
+            Err(error) => return Some(ours(format!("source can't be checked: {error}"))),
+        }
+    }
     let locks = match held {
         Some(held) => verify_cargo_locks(&dir, work, held),
         None => match cargo_lock_probe(&dir, work) {
             Ok(false) => Ok(()),
-            Ok(true) => return Some("a cargo holds its .cargo-lock".to_owned()),
+            Ok(true) => return Some(ours("a cargo holds its .cargo-lock".to_owned())),
             Err(error) => Err(error),
         },
     };
     if let Err(error) = locks {
-        return Some(format!("its .cargo-lock can't be checked: {error}"));
+        return Some(ours(format!("its .cargo-lock can't be checked: {error}")));
     }
     match in_use(&[aside], true) {
         Ok(None) => None,
-        Ok(Some(why)) => Some(why),
-        Err(error) => Some(format!("processes can't be scanned: {error}")),
+        Ok(Some(why)) => Some(ours(why)),
+        Err(error) => Some(ours(format!("processes can't be scanned: {error}"))),
     }
 }
 
@@ -4540,8 +4571,17 @@ fn delete(
     // 4.3 and 4.4: the aside copy is in use: rename it back (still holding
     // the lease, so a waiting builder never sees a half-state), or, if T
     // exists again, leave it for a person as a durable conflict.
-    if let Some(why) = aside_in_use(&aside, ids, in_use, &mut work, Some(&cargo_locks.locks)) {
-        if matches!(w.ids(t_name), Ok(None)) && w.rename_new(&aside_name, t_name).is_ok() {
+    if let Some(veto) = aside_in_use(&aside, ids, in_use, &mut work, Some(&cargo_locks.locks)) {
+        let why = veto.reason().to_owned();
+        // A test pause point.
+        crate::fault::pause("prune.aside-vetoed");
+        // It goes back only if it is still the renamed directory at its name.
+        let may_go_back = matches!(veto, AsideVeto::Ours(_))
+            && matches!(w.ids(&aside_name), Ok(Some((now, true))) if now == ids);
+        if may_go_back
+            && matches!(w.ids(t_name), Ok(None))
+            && w.rename_new(&aside_name, t_name).is_ok()
+        {
             // The rename back reaches the disk before the record goes: a
             // crash can't leave the record cleared and T still aside.
             if let Err(error) = w.sync() {
@@ -6426,14 +6466,16 @@ fn finish_one(
                     reason: format!("{} doesn't match its record: unmanaged", aside.display()),
                 };
             }
-            if let Some(why) = aside_in_use(
+            if let Some(veto) = aside_in_use(
                 aside,
                 recorded,
                 in_use,
                 &mut Work::new(locked_work_limit()),
                 None,
             ) {
-                return Outcome::Skipped { reason: why };
+                return Outcome::Skipped {
+                    reason: veto.reason().to_owned(),
+                };
             }
             if let Some(why) = mount_reason(aside) {
                 return Outcome::Skipped { reason: why };
