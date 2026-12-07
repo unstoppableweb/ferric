@@ -3481,17 +3481,37 @@ fn ids_below(root: &crate::fsat::Dir, rel: &Path) -> io::Result<(u64, u64)> {
     dir.self_stat().map(|stat| stat.ids)
 }
 
+/// The device that a check saw. (Debug builds, the contract tests: the fault
+/// `fault` makes it another one.)
+fn seen_device(device: u64, fault: &str) -> u64 {
+    #[cfg(debug_assertions)]
+    if crate::fault::active(fault) {
+        return device ^ 1;
+    }
+    let _ = fault;
+    device
+}
+
 /// The directory `rel` below `root`, opened one name at a time. Each directory
 /// that is opened must be on the device of `root`.
 fn cargo_lock_dir(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat::Dir> {
-    let root_device = root.self_stat()?.ids.0;
-    let on_device = |dir: crate::fsat::Dir| -> io::Result<crate::fsat::Dir> {
-        // (Debug builds, the contract tests: this dir is on another device.)
-        #[cfg(debug_assertions)]
-        let injected = crate::fault::active("lock-open-other-device");
-        #[cfg(not(debug_assertions))]
-        let injected = false;
-        if dir.self_stat()?.ids.0 != root_device || injected {
+    cargo_lock_dir_on(root, rel, root.self_stat()?.ids.0)
+}
+
+/// [`cargo_lock_dir`], with the device of `root` that the caller has read.
+fn cargo_lock_dir_on(
+    root: &crate::fsat::Dir,
+    rel: &Path,
+    root_device: u64,
+) -> io::Result<crate::fsat::Dir> {
+    let mut dir_at = 0usize;
+    let mut on_device = |dir: crate::fsat::Dir| -> io::Result<crate::fsat::Dir> {
+        let mut seen = seen_device(dir.self_stat()?.ids.0, "lock-open-other-device");
+        if dir_at > 0 {
+            seen = seen_device(seen, "lock-open-other-device-late");
+        }
+        dir_at += 1;
+        if seen != root_device {
             return Err(io::Error::other("a mount point is in the target"));
         }
         Ok(dir)
@@ -3500,9 +3520,11 @@ fn cargo_lock_dir(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat
     let first = parts
         .next()
         .ok_or_else(|| io::Error::other("expected a directory below the target"))?;
-    parts.try_fold(on_device(root.child(first)?)?, |dir, name| {
-        on_device(dir.child(name)?)
-    })
+    let mut dir = on_device(root.child(first)?)?;
+    for name in parts {
+        dir = on_device(dir.child(name)?)?;
+    }
+    Ok(dir)
 }
 
 /// Finds the lock names and identities in the target root and at depths 1 to
@@ -3526,10 +3548,14 @@ fn cargo_lock_paths(
             let dir = if depth == 0 {
                 root
             } else {
-                child = cargo_lock_dir(root, &rel)?;
+                child = cargo_lock_dir_on(root, &rel, root_device)?;
                 &child
             };
             if let Some(stat) = dir.stat(OsStr::new(".cargo-lock"))? {
+                // The lock file is on the device of the root, too.
+                if seen_device(stat.ids.0, "lock-file-other-device") != root_device {
+                    return Err(io::Error::other("a mount point is in the target"));
+                }
                 if cap.is_some_and(|cap| locks.len() == cap) {
                     return Err(io::Error::other("too many locks to hold"));
                 }
@@ -3555,13 +3581,7 @@ fn cargo_lock_paths(
                 }
                 match dir.stat(name)? {
                     Some(st) if st.is_dir && !st.is_link => {
-                        // (Debug builds, the contract tests: this dir is
-                        // on another device.)
-                        #[cfg(debug_assertions)]
-                        let injected = crate::fault::active("lock-scan-other-device");
-                        #[cfg(not(debug_assertions))]
-                        let injected = false;
-                        if st.ids.0 != root_device || injected {
+                        if seen_device(st.ids.0, "lock-scan-other-device") != root_device {
                             return Err(io::Error::other("a mount point is in the target"));
                         }
                         next.push(rel.join(name));
