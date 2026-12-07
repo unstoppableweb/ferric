@@ -4565,8 +4565,12 @@ fn delete(
     // the lease, so a waiting builder never sees a half-state), or, if T
     // exists again, leave it for a person as a durable conflict.
     if let Some(veto) = aside_in_use(&aside, ids, in_use, &mut work, Some(&cargo_locks.locks)) {
-        let may_go_back = matches!(veto, AsideVeto::Ours(_));
         let why = veto.reason().to_owned();
+        // A test pause point.
+        crate::fault::pause("prune.aside-vetoed");
+        // It goes back only if it is still the renamed directory at its name.
+        let may_go_back = matches!(veto, AsideVeto::Ours(_))
+            && matches!(w.ids(&aside_name), Ok(Some((now, true))) if now == ids);
         if may_go_back
             && matches!(w.ids(t_name), Ok(None))
             && w.rename_new(&aside_name, t_name).is_ok()

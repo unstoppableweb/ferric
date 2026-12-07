@@ -695,6 +695,44 @@ fn another_directory_at_the_aside_name_is_never_put_back_as_the_target() {
 }
 
 #[test]
+fn another_directory_at_the_aside_name_after_the_checks_is_never_put_back_as_the_target() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    // A source file in the copy makes the check veto it.
+    let pauses = lab.sb.root.join("pauses-other-aside-late");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.renamed:{0},prune.aside-vetoed:{0}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.renamed"));
+    let aside = aside_copy(&lab);
+    fs::write(aside.join("Cargo.toml"), b"[package]").unwrap();
+    go(&pauses, "prune.renamed");
+    assert!(reached(&pauses, "prune.aside-vetoed"));
+    // Another directory takes the name of the copy after the checks.
+    let saved = lab.sb.root.join("saved-copy-late");
+    fs::rename(&aside, &saved).unwrap();
+    fs::create_dir(&aside).unwrap();
+    fs::write(aside.join("other"), b"other").unwrap();
+    go(&pauses, "prune.aside-vetoed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    // It is not put back as the target: it stays for a person.
+    assert!(!t.exists(), "{report}");
+    assert!(aside.join("other").is_file(), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+    assert_eq!(entry.state, "conflict", "{report}");
+}
+
+#[test]
 fn a_leftover_copy_with_more_locks_than_the_cap_is_still_probed() {
     let lab = lab(1);
     lab.build(0);
