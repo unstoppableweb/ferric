@@ -209,7 +209,7 @@ ferric uses this order:
 
 Recovery of a leftover whole-target copy holds the lease and Kache's lock, but keeps no set of Cargo locks. It probes each `.cargo-lock` of the copy one by one and lets each go at once, with no limit on their number. A lock that is gone, or is another file than the scanned one, fails the probe, and the copy stays for a later pass.
 
-If any check fails, ferric does not delete the copy. It renames the copy back. If a target already exists at that name, ferric leaves the aside as a `conflict` for a person. It never deletes a conflict automatically.
+If any check fails, ferric does not delete the copy. It renames the copy back. If a target already exists at that name, ferric leaves the aside as a `conflict` for a person. A copy that is not the directory that ferric renamed is never renamed back: it is left as a `conflict`, whatever else is wrong with it. It never deletes a conflict automatically.
 Only if all checks pass does ferric record `deleted` and release both locks. Before it deletes the copy, it checks the entire copy for `.git` again. Someone could have added a checkout after planning. If ferric finds `.git`, the copy stays as a `conflict`. ferric retries a failed conflict write.
 
 ferric leaves symlink items, such as a `.dSYM` link, out of the process scan. A symlink is never an executable or a cwd.

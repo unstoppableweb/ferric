@@ -655,6 +655,46 @@ fn a_profile_created_before_the_verify_of_the_renamed_copy_puts_the_target_back(
 }
 
 #[test]
+fn another_directory_at_the_aside_name_is_never_put_back_as_the_target() {
+    for source in [false, true] {
+        let lab = lab(1);
+        lab.build(0);
+        let t = lab.target(0);
+        let pauses = lab.sb.root.join("pauses-other-aside");
+        fs::create_dir_all(&pauses).unwrap();
+        let spec = format!("prune.renamed:{}", pauses.display());
+        let mut pruner = prune_cli(
+            &lab,
+            "surplus",
+            &["--apply"],
+            &[
+                ("FERRIC_TEST_PAUSE", &spec),
+                ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+            ],
+        );
+        assert!(reached(&pauses, "prune.renamed"));
+        // Another directory takes the name of the renamed copy.
+        let aside = aside_copy(&lab);
+        let saved = lab.sb.root.join("saved-copy");
+        fs::rename(&aside, &saved).unwrap();
+        fs::create_dir(&aside).unwrap();
+        fs::write(aside.join("other"), b"other").unwrap();
+        if source {
+            fs::write(aside.join("Cargo.toml"), b"[package]").unwrap();
+        }
+        go(&pauses, "prune.renamed");
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        let report = prune_out(&lab);
+        // It is not put back as the target: it stays for a person.
+        assert!(!t.exists(), "source={source}: {report}");
+        assert!(aside.join("other").is_file(), "source={source}: {report}");
+        assert!(saved.is_dir(), "source={source}: {report}");
+        let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
+        assert_eq!(entry.state, "conflict", "source={source}: {report}");
+    }
+}
+
+#[test]
 fn a_leftover_copy_with_more_locks_than_the_cap_is_still_probed() {
     let lab = lab(1);
     lab.build(0);
