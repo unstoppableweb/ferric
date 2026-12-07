@@ -3586,6 +3586,15 @@ fn cargo_lock_paths(
                         }
                         next.push(rel.join(name));
                     }
+                    // A lock file that the listing sees is on the device of the
+                    // root, too.
+                    Some(st)
+                        if name == OsStr::new(".cargo-lock")
+                            && seen_device(st.ids.0, "lock-listed-file-other-device")
+                                != root_device =>
+                    {
+                        return Err(io::Error::other("a mount point is in the target"));
+                    }
                     _ => {}
                 }
                 Ok(())

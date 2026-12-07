@@ -8183,6 +8183,51 @@ fn a_lock_file_on_another_device_stops_the_lock_scan_of_a_delete() {
     );
 }
 
+#[test]
+fn a_listed_lock_file_on_another_device_stops_the_lock_scan_of_a_trim() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::write(t.join("debug/.cargo-lock"), []).unwrap();
+    let all = pass_target(&t, &["debug"], 2);
+    let report = sweep_cli(
+        &lab,
+        &[("FERRIC_TEST_FAULT", "lock-listed-file-other-device")],
+    );
+    for dir in &all {
+        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+    }
+    assert!(
+        report.contains("a mount point is in the target"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_listed_lock_file_on_another_device_stops_the_lock_scan_of_a_delete() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    fs::write(t.join("debug/.cargo-lock"), []).unwrap();
+    let old = ferric::target::ids(&t).unwrap();
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,lock-listed-file-other-device",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(ferric::target::ids(&t), Some(old), "{report}");
+    assert!(
+        report.contains("a mount point is in the target"),
+        "{report}"
+    );
+}
+
 /// The directories that the lock scan looks at in `dir`, itself included
 /// (the target root and three levels below it), and how many of them hold a
 /// `.cargo-lock`.
