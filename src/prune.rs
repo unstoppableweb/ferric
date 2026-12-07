@@ -6494,6 +6494,23 @@ fn finish_one(
             if let Some(why) = mount_reason(aside) {
                 return Outcome::Skipped { reason: why };
             }
+            // The rename of the copy is on disk before anything of it is
+            // removed; if that can't be made sure, the copy and the record
+            // stay for a later pass.
+            // (Debug builds, the contract tests: this sync fails once.)
+            #[cfg(debug_assertions)]
+            let synced = if crate::fault::active("recovery-worktree-sync-error") {
+                Err(io::Error::other("injected sync error"))
+            } else {
+                w.sync()
+            };
+            #[cfg(not(debug_assertions))]
+            let synced = w.sync();
+            if let Err(error) = synced {
+                return Outcome::Skipped {
+                    reason: format!("the worktree directory can't be synced: {error}"),
+                };
+            }
             drop((kache, lease));
             // As in a delete: a checkout in the copy keeps it for a person.
             if let Err(why) = walk_for_git(aside) {
