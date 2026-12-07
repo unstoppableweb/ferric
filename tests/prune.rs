@@ -2470,11 +2470,11 @@ fn trim_recovery_keeps_its_record_when_a_copy_is_not_proved_gone() {
     let _ = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
     assert!(
         moved.join(".w-old.ferric-trim-1-1").exists(),
-        "recovery removed a copy it never reached"
+        "the copy stays"
     );
     assert!(
         ferric::target::entry(&home, &id).unwrap().pending.is_some(),
-        "a path that shows no copy cleared the record of one that is there"
+        "the record stays"
     );
 }
 
