@@ -782,6 +782,33 @@ fn the_source_check_looks_in_the_directory_that_was_checked() {
 }
 
 #[test]
+fn a_rename_that_cannot_be_made_durable_goes_back_before_the_locks_are_let_go() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let old = ferric::target::ids(&t).unwrap();
+    let id = lab.id(&t);
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,delete-rename-sync-error#1",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    // The copy is not deleted: it is back at the name of the target, and the
+    // record is undone.
+    assert_eq!(ferric::target::ids(&t), Some(old), "{report}");
+    let entry = ferric::target::entry(&lab.sb.home(), &id).unwrap();
+    assert_eq!(entry.state, "active", "{report}");
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+    assert!(report.contains("renamed_back"), "{report}");
+}
+
+#[test]
 fn a_leftover_copy_with_more_locks_than_the_cap_is_still_probed() {
     let lab = lab(1);
     lab.build(0);

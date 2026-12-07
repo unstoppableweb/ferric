@@ -4561,17 +4561,31 @@ fn delete(
     }
     crate::fault::trace("prune.aside-renamed");
     // The rename reaches the disk before anything is deleted.
-    if let Err(error) = w.sync() {
-        return Outcome::Failed {
-            error: format!("sync the aside rename: {error}"),
-        };
-    }
-    crate::fault::trace("prune.aside-synced");
-    crate::fault::pause("prune.renamed");
+    // (Debug builds, the contract tests: this sync fails once.)
+    #[cfg(debug_assertions)]
+    let synced = if crate::fault::active("delete-rename-sync-error") {
+        Err(io::Error::other("injected sync error"))
+    } else {
+        w.sync()
+    };
+    #[cfg(not(debug_assertions))]
+    let synced = w.sync();
+    // A rename that is not durable is a veto like the others: the copy goes
+    // back, or stays as a conflict, while the locks are still held.
+    let veto = match synced {
+        Err(error) => Some(AsideVeto::Ours(format!(
+            "the rename can't be made durable: {error}"
+        ))),
+        Ok(()) => {
+            crate::fault::trace("prune.aside-synced");
+            crate::fault::pause("prune.renamed");
+            aside_in_use(&aside, ids, in_use, &mut work, Some(&cargo_locks.locks))
+        }
+    };
     // 4.3 and 4.4: the aside copy is in use: rename it back (still holding
     // the lease, so a waiting builder never sees a half-state), or, if T
     // exists again, leave it for a person as a durable conflict.
-    if let Some(veto) = aside_in_use(&aside, ids, in_use, &mut work, Some(&cargo_locks.locks)) {
+    if let Some(veto) = veto {
         let why = veto.reason().to_owned();
         // A test pause point.
         crate::fault::pause("prune.aside-vetoed");
