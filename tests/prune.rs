@@ -2244,13 +2244,13 @@ fn trim_recovery_keeps_every_copy_when_a_parent_changes() {
         "{}",
         prune_out(&lab)
     );
-    // The path of one parent names another directory.
+    // The case: the parent of one copy changes.
     let incremental = target.join("debug/incremental");
     fs::rename(&incremental, lab.sb.root.join("saved-incremental")).unwrap();
     fs::create_dir_all(incremental.join(".w-nested.ferric-trim-1-1")).unwrap();
     go(&pauses, "prune.recovery-parents-opened");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
-    // The other copy is not deleted either, and the record stays.
+    // Both copies and the record stay.
     assert!(
         asides[0].join("nested/data").is_file(),
         "{}",
@@ -2446,7 +2446,6 @@ fn trim_recovery_keeps_its_record_when_a_copy_is_not_proved_gone() {
     let home = lab.sb.home();
     let t = lab.target(0);
     let id = lab.id(&t);
-    // A pruner died after renaming an item aside.
     let inc = t.join("debug/incremental");
     let aside = inc.join(".w-old.ferric-trim-1-1");
     fs::create_dir_all(&aside).unwrap();
@@ -2462,14 +2461,13 @@ fn trim_recovery_keeps_its_record_when_a_copy_is_not_proved_gone() {
         serde_json::to_vec(&entry).unwrap(),
     )
     .unwrap();
-    // Its parent moved, and the old name is a symlink to an empty directory.
+    // The case: the name shows nothing, but not by directory opens.
     let outside = lab.sb.root.join("outside");
     fs::create_dir_all(&outside).unwrap();
     let moved = t.join("debug/incremental-moved");
     fs::rename(&inc, &moved).unwrap();
     std::os::unix::fs::symlink(&outside, &inc).unwrap();
     let _ = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
-    // The copy is still where the parent moved to.
     assert!(
         moved.join(".w-old.ferric-trim-1-1").exists(),
         "recovery removed a copy it never reached"
