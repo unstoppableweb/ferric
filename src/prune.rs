@@ -3461,6 +3461,26 @@ fn held_names_unchanged(
     Ok(())
 }
 
+/// The identity of the directory `rel` below the open dir `root`, opened one
+/// plain name at a time. An empty `rel` is `root` itself.
+fn ids_below(root: &crate::fsat::Dir, rel: &Path) -> io::Result<(u64, u64)> {
+    let mut names = Vec::new();
+    for part in rel.components() {
+        match part {
+            std::path::Component::Normal(name) => names.push(name),
+            std::path::Component::CurDir => {}
+            _ => return Err(io::Error::other("not a plain path below the target")),
+        }
+    }
+    let Some((first, rest)) = names.split_first() else {
+        return root.self_stat().map(|stat| stat.ids);
+    };
+    let dir = rest
+        .iter()
+        .try_fold(root.child(first)?, |dir, name| dir.child(name))?;
+    dir.self_stat().map(|stat| stat.ids)
+}
+
 fn cargo_lock_dir(root: &crate::fsat::Dir, rel: &Path) -> io::Result<crate::fsat::Dir> {
     let mut parts = rel.iter();
     let first = parts
@@ -6472,15 +6492,28 @@ fn finish_one(
             const CANT_CHECK: &str = "the trim aside can't be checked";
             const FAILED: &str = "the trim aside failed verification and was not deleted";
             const PARENT_CHANGED: &str = "the trim aside parent changed";
+            // The probe goes through the target root that was opened first.
+            let lock_root = crate::fsat::Dir::open(&entry.target);
+            let root_ids = lock_root
+                .as_ref()
+                .ok()
+                .and_then(|root| root.self_stat().ok())
+                .map(|stat| stat.ids);
+            // A test pause point.
+            crate::fault::pause("prune.recovery-root-opened");
             let mut found = Vec::new();
             let mut unmatched = 0usize;
+            // An open or a lookup that failed for another reason than a copy that
+            // is not there: it leaves every copy and the record.
+            let mut open_failed = false;
             let mut errors = Vec::new();
             // The asides that stay aside with their record (not deleted): how
             // many, and their bytes.
             let mut kept = KeptAsides::default();
             // Directories of asides already gone: synced before the record
             // goes, so a power loss can't bring one back without a record.
-            let mut gone_in = Vec::new();
+            // A directory that was reached through the target root keeps its path.
+            let mut gone_in: Vec<(crate::fsat::Dir, Option<PathBuf>)> = Vec::new();
             for (index, (_, aside)) in items.iter().enumerate() {
                 let recorded = ids.get(index).copied().flatten();
                 let reached = aside
@@ -6491,11 +6524,21 @@ fn finish_one(
                         let rel = parent
                             .strip_prefix(&entry.target)
                             .map_err(|_| io::Error::other("outside the target"))?;
+                        // (Debug builds, the contract tests: the open of the last
+                        // parent fails.)
+                        #[cfg(debug_assertions)]
+                        if crate::fault::active("recovery-parent-open-error")
+                            && index + 1 == items.len()
+                        {
+                            return Err(io::Error::other("injected open error"));
+                        }
                         Ok((crate::fsat::Dir::open_under(&entry.target, rel)?, name))
                     });
                 match reached {
                     Ok((dir, name)) => match (dir.ids(name), recorded) {
-                        (Ok(None), _) => gone_in.push(dir),
+                        (Ok(None), _) => {
+                            gone_in.push((dir, aside.parent().map(Path::to_path_buf)));
+                        }
                         (Ok(Some((now, _))), Some(recorded)) if now == recorded => {
                             found.push((dir, name, recorded, aside.as_path()));
                         }
@@ -6510,6 +6553,7 @@ fn finish_one(
                         }
                         // A lookup that failed: not a mismatch of the record.
                         (Err(_), _) => {
+                            open_failed = true;
                             errors.push(FAILED.to_owned());
                             kept.add(aside, None, FAILED);
                         }
@@ -6519,14 +6563,31 @@ fn finish_one(
                     // directory that still exists recorded that removal:
                     // it is synced too, before the record goes.
                     Err(_) if provably_absent(aside) => match nearest_dir(&entry.target, aside) {
-                        Some(dir) => gone_in.push(dir),
+                        Some(dir) => gone_in.push((dir, None)),
                         None => unmatched += 1,
                     },
                     Err(_) => {
+                        open_failed = true;
                         unmatched += 1;
                         kept.add(aside, None, CANT_CHECK);
                     }
                 }
+            }
+            // A test pause point.
+            crate::fault::pause("prune.recovery-parents-opened");
+            // A copy that can't be opened leaves every copy and the record.
+            if open_failed {
+                let why = "a trim aside can't be opened".to_owned();
+                for (_, _, recorded, path) in &found {
+                    kept.add(path, size_of(path, *recorded), &why);
+                }
+                drop((kache, lease));
+                kept.emit(home, &entry.target);
+                return Outcome::Skipped {
+                    reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
+                        .concat()
+                        .join("; "),
+                };
             }
             found.retain(|(_, _, recorded, p)| {
                 if mount_reason(p).is_none() {
@@ -6605,6 +6666,70 @@ fn finish_one(
                 }
                 same_parent
             });
+            // A copy that would be deleted: no cargo holds a `.cargo-lock` of
+            // the target. The locks are probed one by one and let go at
+            // once. A lock that is held, or that can't be checked, leaves
+            // every copy and the record for a later pass.
+            let mut lock_work = Work::new(locked_work_limit());
+            // The target root and the directories reached through it are checked
+            // before a copy is deleted and before the record is cleared.
+            let locks = if found.is_empty() && gone_in.is_empty() {
+                Ok(false)
+            } else {
+                // A test pause point.
+                crate::fault::pause("prune.recovery-lock-probe");
+                match &lock_root {
+                    Ok(root) => cargo_lock_probe(root, &mut lock_work).and_then(|held| {
+                        // A directory that was found by its path is also the
+                        // directory that the root leads to.
+                        let bound = |dir: &crate::fsat::Dir, parent: &Path| {
+                            let Ok(rel) = parent.strip_prefix(&entry.target) else {
+                                return false;
+                            };
+                            let Ok(own) = dir.self_stat() else {
+                                return false;
+                            };
+                            parent_still(parent, dir)
+                                && ids_below(root, rel).is_ok_and(|ids| ids == own.ids)
+                        };
+                        let same = root_ids.is_some()
+                            && target::ids(&entry.target) == root_ids
+                            && found.iter().all(|(dir, _, _, aside)| {
+                                aside.parent().is_some_and(|parent| bound(dir, parent))
+                            })
+                            && gone_in.iter().all(|(dir, path)| {
+                                path.as_deref().is_none_or(|path| bound(dir, path))
+                            });
+                        if same {
+                            Ok(held)
+                        } else {
+                            Err(io::Error::other("the target changed during the check"))
+                        }
+                    }),
+                    // The target is not there: no lock to probe.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound && found.is_empty() => {
+                        Ok(false)
+                    }
+                    Err(error) => Err(io::Error::other(error.to_string())),
+                }
+            };
+            let why = match locks {
+                Ok(false) => None,
+                Ok(true) => Some("a cargo holds a .cargo-lock".to_owned()),
+                Err(error) => Some(format!("a .cargo-lock can't be checked: {error}")),
+            };
+            if let Some(why) = why {
+                for (_, _, recorded, path) in &found {
+                    kept.add(path, size_of(path, *recorded), &why);
+                }
+                drop((kache, lease));
+                kept.emit(home, &entry.target);
+                return Outcome::Skipped {
+                    reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
+                        .concat()
+                        .join("; "),
+                };
+            }
             // Measured before the locks were taken (see `size_of`).
             let sizes: Vec<u64> = found
                 .iter()
@@ -6680,7 +6805,7 @@ fn finish_one(
                 }
             } else if errors.is_empty()
                 && found.iter().all(|(dir, _, _, _)| dir.sync().is_ok())
-                && gone_in.iter().all(|dir| dir.sync().is_ok())
+                && gone_in.iter().all(|(dir, _)| dir.sync().is_ok())
             {
                 clear_pending(home, &entry.id, |p| p == pending);
                 let _ = bytes;
