@@ -476,8 +476,6 @@ fn mount_reason(path: &Path) -> Option<String> {
     }
 }
 
-/// Whether nothing is at `path` (lstat says `NotFound`). Any other error
-/// (a permission, an I/O error) is not proof of absence.
 /// The nearest ancestor of `path` that opens as a directory, from the
 /// target `t` (through real directories only) up to the worktree that
 /// holds it. `None`: not one opens.
@@ -493,8 +491,32 @@ fn nearest_dir(t: &Path, path: &Path) -> Option<crate::fsat::Dir> {
     t.parent().and_then(|w| crate::fsat::Dir::open(w).ok())
 }
 
-fn provably_absent(path: &Path) -> bool {
-    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+/// Whether nothing is at `path` below the target `t`, by the descriptors of
+/// real directories only: each parent is opened without a symlink, and the
+/// first name that is not there ends the walk. A symlink, a file, or an
+/// error on the way is not proof.
+fn absent_under(t: &Path, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(t) else {
+        return false;
+    };
+    let Ok(mut dir) = crate::fsat::Dir::open(t) else {
+        return false;
+    };
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return false;
+        };
+        match dir.ids(name) {
+            Ok(None) => return true,
+            Ok(Some((_, true))) if parts.peek().is_some() => match dir.child(name) {
+                Ok(next) => dir = next,
+                Err(_) => return false,
+            },
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn exists_no_follow(path: &Path) -> bool {
@@ -6502,12 +6524,21 @@ fn finish_one(
             ino,
             generation,
         } => {
-            if provably_absent(aside) {
+            // Absent by the worktree's own descriptor (never through a
+            // symlink): that same descriptor is synced before the record goes.
+            let gone_in_worktree = match (
+                aside.parent() == Some(entry.worktree.as_path()),
+                aside.file_name(),
+                crate::fsat::Dir::open(&entry.worktree),
+            ) {
+                (true, Some(name), Ok(w)) if matches!(w.ids(name), Ok(None)) => Some(w),
+                _ => None,
+            };
+            if let Some(w) = gone_in_worktree {
                 drop((kache, lease));
                 // Its removal (or the rename that never happened) is on
                 // disk before the record goes.
-                let synced = crate::fsat::Dir::open(&entry.worktree).and_then(|w| w.sync());
-                if synced.is_ok() {
+                if w.sync().is_ok() {
                     clear_pending(home, &entry.id, |p| p == pending);
                 }
                 return Outcome::Done { bytes: 0 };
@@ -6693,10 +6724,12 @@ fn finish_one(
                     // the path, there is nothing left of it. The nearest
                     // directory that still exists recorded that removal:
                     // it is synced too, before the record goes.
-                    Err(_) if provably_absent(aside) => match nearest_dir(&entry.target, aside) {
-                        Some(dir) => gone_in.push((dir, None)),
-                        None => unmatched += 1,
-                    },
+                    Err(_) if absent_under(&entry.target, aside) => {
+                        match nearest_dir(&entry.target, aside) {
+                            Some(dir) => gone_in.push((dir, None)),
+                            None => unmatched += 1,
+                        }
+                    }
                     Err(_) => {
                         open_failed = true;
                         unmatched += 1;
@@ -6786,17 +6819,35 @@ fn finish_one(
                 kept.add(path, bytes, reason);
                 false
             });
+            let mut parent_changed = false;
             found.retain(|(dir, _, _, aside)| {
                 let same_parent = aside
                     .parent()
                     .is_some_and(|parent| parent_still(parent, dir));
                 if !same_parent {
+                    parent_changed = true;
                     errors.push(PARENT_CHANGED.to_owned());
                     // The parent is another directory now: not measured.
                     kept.add(aside, None, PARENT_CHANGED);
                 }
                 same_parent
             });
+            // A parent that changed leaves every copy and the record.
+            if parent_changed {
+                for (_, _, recorded, path) in &found {
+                    kept.add(path, size_of(path, *recorded), PARENT_CHANGED);
+                }
+                drop((kache, lease));
+                kept.emit(home, &entry.target);
+                return Outcome::Skipped {
+                    reason: [
+                        vec![PARENT_CHANGED.to_owned()],
+                        recovery_notes(&errors, unmatched, &kept),
+                    ]
+                    .concat()
+                    .join("; "),
+                };
+            }
             // A copy that would be deleted: no cargo holds a `.cargo-lock` of
             // the target. The locks are probed one by one and let go at
             // once. A lock that is held, or that can't be checked, leaves
