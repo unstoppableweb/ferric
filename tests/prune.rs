@@ -782,6 +782,111 @@ fn the_source_check_looks_in_the_directory_that_was_checked() {
 }
 
 #[test]
+fn a_rename_that_cannot_be_made_durable_goes_back_before_the_locks_are_let_go() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let old = ferric::target::ids(&t).unwrap();
+    let id = lab.id(&t);
+    let home = lab.sb.home();
+    fs::write(t.join("debug/.cargo-lock"), []).unwrap();
+    let pauses = lab.sb.root.join("pauses-not-durable");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.aside-vetoed:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            (
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,delete-rename-sync-error#1",
+            ),
+        ],
+    );
+    assert!(
+        reached(&pauses, "prune.aside-vetoed"),
+        "{}",
+        prune_out(&lab)
+    );
+    // The copy is aside and is about to go back: the lease, Kache's lock and
+    // the lock of the profile are all still held.
+    assert!(
+        ferric::lease::try_exclusive(&home, &id).is_ok_and(|lease| lease.is_none()),
+        "the lease was let go"
+    );
+    fs::create_dir_all(home.kache_store()).unwrap();
+    let kache = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home.kache_store().join("target-use.lock"))
+        .unwrap();
+    assert!(
+        matches!(kache.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "Kache's lock was let go"
+    );
+    let held = fs::File::open(aside_copy(&lab).join("debug/.cargo-lock")).unwrap();
+    assert!(
+        matches!(held.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+        "the .cargo-lock was let go"
+    );
+    go(&pauses, "prune.aside-vetoed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    // The copy is not deleted: it is back at the name of the target, and the
+    // record is undone.
+    assert_eq!(ferric::target::ids(&t), Some(old), "{report}");
+    let entry = ferric::target::entry(&home, &id).unwrap();
+    assert_eq!(entry.state, "active", "{report}");
+    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+    assert!(report.contains("renamed_back"), "{report}");
+}
+
+#[test]
+fn a_leftover_copy_is_not_removed_before_the_worktree_directory_is_synced() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let t = lab.target(0);
+    let id = lab.id(&t);
+    let (dev, ino) = ferric::target::ids(&t).unwrap();
+    let aside = lab.worktrees[0].join(".target.ferric-removing-recovery-1");
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.generation += 1;
+    entry.state = "deleting".to_owned();
+    entry.pending = Some(ferric::target::Pending::Deleting {
+        aside: aside.clone(),
+        dev,
+        ino,
+        generation: entry.generation,
+    });
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    fs::rename(&t, &aside).unwrap();
+    // The directory sync of the worktree fails, once.
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,recovery-worktree-sync-error#1",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    // The copy is not removed, and the record stays for a later pass.
+    assert!(aside.join("debug").is_dir(), "{report}");
+    assert!(
+        ferric::target::entry(&home, &id).is_some_and(|entry| entry.pending.is_some()),
+        "{report}"
+    );
+    assert!(report.contains("can't be synced"), "{report}");
+}
+
+#[test]
 fn a_leftover_copy_with_more_locks_than_the_cap_is_still_probed() {
     let lab = lab(1);
     lab.build(0);
