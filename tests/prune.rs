@@ -3048,6 +3048,42 @@ fn trim_recovery_counts_a_delete_that_failed_after_it_started() {
 }
 
 #[test]
+fn trim_recovery_keeps_a_refused_item_whose_entry_is_missing() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = one_copy_record(&lab);
+    let pauses = lab.sb.root.join("pauses-recovery-missing-entry");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.recovery-lock-probe:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(
+        reached(&pauses, "prune.recovery-lock-probe"),
+        "{}",
+        prune_out(&lab)
+    );
+    // The case: no entry is at the name.
+    fs::rename(&aside, lab.sb.root.join("kept-copy-missing")).unwrap();
+    go(&pauses, "prune.recovery-lock-probe");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(
+        pending_of(&lab, &target),
+        Some(pending),
+        "the record stays: {report}"
+    );
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(report.contains("1 not measured"), "{report}");
+}
+
+#[test]
 fn trim_recovery_reports_a_busy_lease_at_the_clear() {
     let lab = lab(1);
     lab.build(0);

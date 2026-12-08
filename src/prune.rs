@@ -6209,67 +6209,20 @@ fn trim(
             },
         );
     }
-    // The items that stay aside: the failed ones and the refused ones.
-    let not_trimmed: Vec<(&Item, &String)> = failures
-        .iter()
-        .map(|(i, e)| (*i, e))
-        .chain(refused.iter().map(|(i, e)| (*i, e)))
-        .collect();
-    let outcome = if failures.is_empty() && !refused.is_empty() && done.is_empty() && bytes == 0 {
-        // Nothing was deleted and nothing failed after it started: the copies
-        // stay aside with the record.
-        Outcome::Skipped {
-            reason: format!(
-                "{} of {} items stay aside: {}",
-                refused.len(),
-                items.len(),
-                refused
-                    .iter()
-                    .map(|(i, e)| format!("{}: {e}", i.path.display()))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
-        }
-    } else if failures.is_empty() && refused.is_empty() && !deferred.is_empty() {
-        Outcome::Deferred {
-            bytes,
-            reason: format!(
-                "{} of {} items wait aside: {}",
-                deferred.len(),
-                items.len(),
-                pacer.stop_reason()
-            ),
-        }
-    } else if failures.is_empty() && refused.is_empty() {
-        Outcome::Done { bytes }
-    } else if bytes > 0 {
-        Outcome::Partial {
-            bytes,
-            error: format!(
-                "{} of {} items not trimmed: {}",
-                not_trimmed.len(),
-                items.len(),
-                not_trimmed
-                    .iter()
-                    .map(|(i, e)| format!("{}: {e}", i.path.display()))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
-        }
-    } else {
-        Outcome::Failed {
-            error: format!(
-                "{} of {} items not trimmed ({bytes} bytes freed): {}",
-                not_trimmed.len(),
-                items.len(),
-                not_trimmed
-                    .iter()
-                    .map(|(i, e)| format!("{}: {e}", i.path.display()))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ),
-        }
-    };
+    let outcome = trim_outcome(
+        items.len(),
+        bytes,
+        done.len(),
+        (!deferred.is_empty()).then(|| (deferred.len(), pacer.stop_reason())),
+        &failures
+            .iter()
+            .map(|(i, e)| (i.path.as_path(), e.as_str()))
+            .collect::<Vec<_>>(),
+        &refused
+            .iter()
+            .map(|(i, e)| (i.path.as_path(), e.as_str()))
+            .collect::<Vec<_>>(),
+    );
     match (outcome, clear_note) {
         (Outcome::Done { bytes }, Some(note)) => Outcome::Partial {
             bytes,
@@ -6283,6 +6236,75 @@ fn trim(
             error: format!("{error}; {note}"),
         },
         (outcome, _) => outcome,
+    }
+}
+
+/// The outcome of the delete step of a trim: the items that were deleted
+/// (`done`), the ones that wait for the day's cap (`deferred`: how many and
+/// why), the ones whose delete started and failed (`failures`), and the ones
+/// that the lookup refused before any delete started (`refused`). A refused
+/// item frees no bytes; it stays aside with the record.
+fn trim_outcome(
+    items: usize,
+    bytes: u64,
+    done: usize,
+    deferred: Option<(usize, String)>,
+    failures: &[(&Path, &str)],
+    refused: &[(&Path, &str)],
+) -> Outcome {
+    let list = |entries: &[(&Path, &str)]| {
+        entries
+            .iter()
+            .map(|(path, why)| format!("{}: {why}", path.display()))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    if failures.is_empty() && refused.is_empty() {
+        return match deferred {
+            Some((count, why)) => Outcome::Deferred {
+                bytes,
+                reason: format!("{count} of {items} items wait aside: {why}"),
+            },
+            None => Outcome::Done { bytes },
+        };
+    }
+    if failures.is_empty() {
+        let stay = format!(
+            "{} of {items} items stay aside: {}",
+            refused.len(),
+            list(refused)
+        );
+        // Nothing was deleted and nothing failed after it started: the copies
+        // stay aside with the record.
+        if deferred.is_none() && done == 0 && bytes == 0 {
+            return Outcome::Skipped { reason: stay };
+        }
+        // The day's cap stop stays in the outcome, with the refused items.
+        if let Some((count, why)) = deferred {
+            return Outcome::Deferred {
+                bytes,
+                reason: format!("{count} of {items} items wait aside: {why}; {stay}"),
+            };
+        }
+    }
+    let not_trimmed: Vec<(&Path, &str)> = failures.iter().chain(refused).copied().collect();
+    if bytes > 0 {
+        Outcome::Partial {
+            bytes,
+            error: format!(
+                "{} of {items} items not trimmed: {}",
+                not_trimmed.len(),
+                list(&not_trimmed)
+            ),
+        }
+    } else {
+        Outcome::Failed {
+            error: format!(
+                "{} of {items} items not trimmed ({bytes} bytes freed): {}",
+                not_trimmed.len(),
+                list(&not_trimmed)
+            ),
+        }
     }
 }
 
@@ -7044,17 +7066,25 @@ fn finish_one(
                 let before = pacer.counted();
                 // A refusal before the delete starts is not a failed delete: no
                 // bytes are freed, and the copy stays aside with its record.
-                let removed = match dir.ids(name) {
-                    Ok(Some((now, _))) if now == *recorded => {
+                let looked = dir.ids(name);
+                let removed = match &looked {
+                    Ok(Some((now, _))) if now == recorded => {
                         Some(paced_remove(dir, name, *recorded, pacer))
                     }
                     _ => None,
                 };
                 let result = match removed {
                     None => {
-                        kept.add(path, Some(size), ASIDE_CHANGED);
+                        // The entry at the name is not the one that was measured:
+                        // its size is not known.
+                        let why = if looked.is_err() {
+                            CANT_CHECK
+                        } else {
+                            ASIDE_CHANGED
+                        };
+                        kept.add(path, None, why);
                         Outcome::Skipped {
-                            reason: ASIDE_CHANGED.to_owned(),
+                            reason: why.to_owned(),
                         }
                     }
                     Some(Ok(())) => {
@@ -7497,7 +7527,39 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{ClearFailure, Pass, Pending, Work};
+    use super::{ClearFailure, Outcome, Pass, Pending, Work, trim_outcome};
+    use std::path::Path;
+
+    #[test]
+    fn a_trim_reports_the_day_cap_stop_with_a_refused_item() {
+        let refused = [(Path::new("/t/a"), "the aside isn't the renamed entry")];
+        let outcome = trim_outcome(2, 0, 0, Some((1, "the day cap".to_owned())), &[], &refused);
+        assert!(
+            matches!(&outcome, Outcome::Deferred { reason, .. }
+                if reason.contains("the day cap") && reason.contains("/t/a")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_trim_reports_only_refused_items_as_a_skip() {
+        let refused = [(Path::new("/t/a"), "the aside isn't the renamed entry")];
+        let outcome = trim_outcome(1, 0, 0, None, &[], &refused);
+        assert!(
+            matches!(&outcome, Outcome::Skipped { reason } if reason.contains("1 of 1 items stay aside")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_trim_reports_a_refused_item_next_to_a_deleted_one_as_partial() {
+        let refused = [(Path::new("/t/a"), "the aside isn't the renamed entry")];
+        let outcome = trim_outcome(2, 10, 1, None, &[], &refused);
+        assert!(
+            matches!(&outcome, Outcome::Partial { bytes: 10, error } if error.contains("1 of 2 items not trimmed")),
+            "{outcome:?}"
+        );
+    }
     use crate::fsat::Dir;
     use std::ffi::OsStr;
     use std::fs;
