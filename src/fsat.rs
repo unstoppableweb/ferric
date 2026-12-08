@@ -95,6 +95,30 @@ impl Stat {
     }
 }
 
+/// A removal that a check refused before it removed any entries.
+#[derive(Debug)]
+struct RefusedBeforeRemoval(io::Error);
+
+impl std::fmt::Display for RefusedBeforeRemoval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for RefusedBeforeRemoval {}
+
+fn refused(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), RefusedBeforeRemoval(error))
+}
+
+/// Returns true if a check refused removal before it removed any entries.
+#[must_use]
+pub fn is_refusal(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<RefusedBeforeRemoval>())
+}
+
 impl Dir {
     /// Opens the absolute, canonical `path` as a directory: from `/`, one
     /// component at a time, never through a symlink at any level.
@@ -391,17 +415,17 @@ impl Dir {
         expected: (u64, u64),
         mut step: Option<&mut Step<'s>>,
     ) -> io::Result<()> {
-        let Some((ids, is_dir)) = self.ids(name)? else {
+        let Some((ids, is_dir)) = self.ids(name).map_err(refused)? else {
             return Ok(());
         };
         if is_dir {
             crate::fault::pause("fsat.before-open");
-            let child = self.child(name)?;
-            if child.own_ids()? != expected {
-                return Err(io::Error::other(format!(
+            let child = self.child(name).map_err(refused)?;
+            if child.own_ids().map_err(refused)? != expected {
+                return Err(refused(io::Error::other(format!(
                     "{} isn't the expected directory",
                     Path::new(name).display()
-                )));
+                ))));
             }
             child.empty(step.as_deref_mut())?;
             let c = single(name)?;
@@ -414,10 +438,10 @@ impl Dir {
             Ok(())
         } else {
             if ids != expected {
-                return Err(io::Error::other(format!(
+                return Err(refused(io::Error::other(format!(
                     "{} isn't the expected entry",
                     Path::new(name).display()
-                )));
+                ))));
             }
             // A file: unlinked, never recursed into. If `name` changed into
             // a directory meanwhile, unlinkat refuses it.

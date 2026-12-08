@@ -1021,6 +1021,9 @@ pub struct Measure {
     pub newest: SystemTime,
     /// A ferric target marker is somewhere under it (a name, without case).
     pub marker: bool,
+    /// A lenient walk skipped an entry or a subtree: the figures are a lower
+    /// bound.
+    pub skipped: bool,
 }
 
 /// Why a measure failed, and where: the exact path (nested ones included)
@@ -1117,6 +1120,7 @@ fn measure_stat(
             largest: st.bytes,
             newest: st.mtime,
             marker: false,
+            skipped: false,
         });
     }
     if depth >= opts.max_depth {
@@ -1163,6 +1167,7 @@ fn measure_stat(
         largest: 0,
         newest: st.mtime,
         marker: false,
+        skipped: false,
     };
     // The entries that are not dirs, as they were read: a strict walk reads
     // them again at the end (a write after the read is a change seen).
@@ -1177,6 +1182,7 @@ fn measure_stat(
         macro_rules! bad {
             ($reason:expr) => {{
                 if opts.lenient {
+                    total.skipped = true;
                     continue;
                 }
                 return failed(&child_path, $reason);
@@ -1187,6 +1193,10 @@ fn measure_stat(
             && let Err(e) = walk_fault("sweep-measure-stat")
         {
             bad!(format!("could not be read: {e}"));
+        }
+        // Simulate an incomplete measurement in debug tests.
+        if opts.lenient && depth >= 1 && crate::fault::active("measure-skip-child") {
+            bad!("could not be read: injected measure-skip-child failure");
         }
         let seen = match dir.stat(child) {
             Ok(Some(seen)) => seen,
@@ -1205,9 +1215,13 @@ fn measure_stat(
         }
         let sub = match measure_stat(&dir, child, seen, &child_path, depth + 1, opts, work, hook) {
             Ok(sub) => sub,
-            Err(_) if opts.lenient => continue,
+            Err(_) if opts.lenient => {
+                total.skipped = true;
+                continue;
+            }
             Err(failure) => return Err(failure),
         };
+        total.skipped |= sub.skipped;
         total.bytes = total.bytes.saturating_add(sub.bytes);
         total.files = total.files.saturating_add(sub.files);
         total.largest = total.largest.max(sub.largest);
@@ -6131,6 +6145,9 @@ fn trim(
         match removed {
             None => {}
             Some(Ok(())) => done.push(m.item),
+            Some(Err(error)) if crate::fsat::is_refusal(&error) => {
+                refused.push((m.item, error.to_string()));
+            }
             Some(Err(error)) if crate::pace::is_stop(&error) => {
                 let part = pacer.counted() - before;
                 deferred_freed += part;
@@ -6259,12 +6276,12 @@ fn trim_outcome(
             .collect::<Vec<_>>()
             .join("; ")
     };
+    let waiting = deferred
+        .as_ref()
+        .map(|(count, why)| format!("{count} of {items} items wait aside: {why}"));
     if failures.is_empty() && refused.is_empty() {
-        return match deferred {
-            Some((count, why)) => Outcome::Deferred {
-                bytes,
-                reason: format!("{count} of {items} items wait aside: {why}"),
-            },
+        return match waiting {
+            Some(reason) => Outcome::Deferred { bytes, reason },
             None => Outcome::Done { bytes },
         };
     }
@@ -6276,32 +6293,35 @@ fn trim_outcome(
         );
         // Nothing was deleted and nothing failed after it started: the copies
         // stay aside with the record.
-        if deferred.is_none() && done == 0 && bytes == 0 {
+        if waiting.is_none() && done == 0 {
             return Outcome::Skipped { reason: stay };
         }
         // The day's cap stop stays in the outcome, with the refused items.
-        if let Some((count, why)) = deferred {
+        if let Some(waiting) = waiting {
             return Outcome::Deferred {
                 bytes,
-                reason: format!("{count} of {items} items wait aside: {why}; {stay}"),
+                reason: format!("{waiting}; {stay}"),
             };
         }
     }
     let not_trimmed: Vec<(&Path, &str)> = failures.iter().chain(refused).copied().collect();
-    if bytes > 0 {
+    let count = not_trimmed.len();
+    let also = waiting
+        .as_ref()
+        .map_or_else(String::new, |waiting| format!("; {waiting}"));
+    // A completed removal or a positive byte count records progress.
+    if done > 0 || bytes > 0 {
         Outcome::Partial {
             bytes,
             error: format!(
-                "{} of {items} items not trimmed: {}",
-                not_trimmed.len(),
+                "{count} of {items} items not trimmed: {}{also}",
                 list(&not_trimmed)
             ),
         }
     } else {
         Outcome::Failed {
             error: format!(
-                "{} of {items} items not trimmed ({bytes} bytes freed): {}",
-                not_trimmed.len(),
+                "{count} of {items} items not trimmed ({bytes} bytes freed): {}{also}",
                 list(&not_trimmed)
             ),
         }
@@ -6546,6 +6566,7 @@ fn finish_one(
             } else {
                 measure_any(p, TREE_ESTIMATE, &mut |_| {})
                     .ok()
+                    .filter(|m| !m.skipped)
                     .map(|m| (m.ids, m.bytes))
             };
             (p.clone(), measured)
@@ -7087,6 +7108,12 @@ fn finish_one(
                             reason: why.to_owned(),
                         }
                     }
+                    Some(Err(error)) if crate::fsat::is_refusal(&error) => {
+                        kept.add(path, None, CANT_CHECK);
+                        Outcome::Skipped {
+                            reason: error.to_string(),
+                        }
+                    }
                     Some(Ok(())) => {
                         freed += size;
                         removed_names.push(index);
@@ -7131,6 +7158,8 @@ fn finish_one(
             }
             // No failure of its own: only copies that stay aside.
             let only_kept = errors.is_empty() && unmatched == 0;
+            // A completed removal or a positive byte count records progress.
+            let removed_any = freed > 0 || !removed_names.is_empty();
             let errors = recovery_notes(&errors, unmatched, &kept);
             if errors.is_empty() && deferred > 0 {
                 Outcome::Deferred {
@@ -7153,7 +7182,7 @@ fn finish_one(
                 .flatten()
             {
                 let note = format!("a directory could not be synced: {failed}");
-                if freed > 0 {
+                if removed_any {
                     Outcome::Partial {
                         bytes: freed,
                         error: note,
@@ -7192,7 +7221,7 @@ fn finish_one(
                 };
                 match stopped {
                     None => Outcome::Done { bytes: freed },
-                    Some(note) if freed > 0 => Outcome::Partial {
+                    Some(note) if removed_any => Outcome::Partial {
                         bytes: freed,
                         error: note,
                     },
@@ -7201,7 +7230,7 @@ fn finish_one(
                     }
                     Some(note) => Outcome::Failed { error: note },
                 }
-            } else if freed > 0 {
+            } else if removed_any {
                 Outcome::Partial {
                     bytes: freed,
                     error: errors.join("; "),
@@ -7537,6 +7566,26 @@ mod tests {
         assert!(
             matches!(&outcome, Outcome::Deferred { reason, .. }
                 if reason.contains("the day cap") && reason.contains("/t/a")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_trim_reports_partial_for_a_removed_empty_item_and_a_kept_item() {
+        let refused = [(Path::new("/t/a"), "the aside isn't the renamed entry")];
+        let outcome = trim_outcome(2, 0, 1, None, &[], &refused);
+        assert!(
+            matches!(&outcome, Outcome::Partial { bytes: 0, .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_trim_keeps_the_day_cap_reason_when_a_removal_fails() {
+        let failed = [(Path::new("/t/a"), "delete the aside: an error")];
+        let outcome = trim_outcome(2, 5, 0, Some((1, "the day cap".to_owned())), &failed, &[]);
+        assert!(
+            matches!(&outcome, Outcome::Partial { error, .. } if error.contains("the day cap")),
             "{outcome:?}"
         );
     }

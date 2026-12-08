@@ -3084,6 +3084,84 @@ fn trim_recovery_keeps_a_refused_item_whose_entry_is_missing() {
 }
 
 #[test]
+fn trim_recovery_keeps_a_copy_when_removal_is_refused() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = one_copy_record(&lab);
+    let pauses = lab.sb.root.join("pauses-recovery-helper-refusal");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("fsat.before-open:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "fsat.before-open"), "{}", prune_out(&lab));
+    fs::rename(&aside, lab.sb.root.join("kept-copy-helper")).unwrap();
+    fs::create_dir_all(aside.join("other")).unwrap();
+    go(&pauses, "fsat.before-open");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(aside.join("other").is_dir(), "the copy stays: {report}");
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+}
+
+#[test]
+fn a_trim_keeps_a_copy_when_removal_is_refused() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (incremental, _old, report) = trim_with_faults(
+        &lab,
+        "none",
+        Some("fsat.before-open"),
+        &|incremental: &Path, _old: &Path| {
+            for aside in trim_asides(incremental) {
+                let name = aside.file_name().unwrap().to_owned();
+                fs::rename(&aside, incremental.join("kept-copy-helper-live")).unwrap();
+                fs::create_dir_all(incremental.join(&name).join("other")).unwrap();
+            }
+        },
+    );
+    let asides = trim_asides(&incremental);
+    assert_eq!(asides.len(), 1, "{report}");
+    assert!(asides[0].join("other").is_dir(), "the copy stays: {report}");
+    assert!(pending_of(&lab, &t).is_some(), "the record stays: {report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+}
+
+#[test]
+fn trim_recovery_keeps_a_copy_with_an_incomplete_measurement() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = one_copy_record(&lab);
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,measure-skip-child",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(
+        aside.join("nested/data").is_file(),
+        "the copy stays: {report}"
+    );
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(report.contains("1 not measured"), "{report}");
+}
+
+#[test]
 fn trim_recovery_reports_a_busy_lease_at_the_clear() {
     let lab = lab(1);
     lab.build(0);
