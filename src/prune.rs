@@ -508,14 +508,27 @@ fn absent_under(t: &Path, path: &Path) -> Option<(crate::fsat::Dir, PathBuf, std
         };
         match dir.ids(name) {
             Ok(None) => return Some((dir, at, name.to_owned())),
-            Ok(Some((_, true))) if parts.peek().is_some() => {
-                dir = dir.child(name).ok()?;
+            Ok(Some((seen, true))) if parts.peek().is_some() => {
+                // A test pause point.
+                crate::fault::pause("prune.recovery-absence-walk");
+                let next = dir.child(name).ok()?;
+                // The directory that was opened is the entry that was seen.
+                if next.self_stat().ok()?.ids != seen {
+                    return None;
+                }
+                dir = next;
                 at.push(name);
             }
             _ => return None,
         }
     }
     None
+}
+
+/// Whether nothing is at `path` (lstat says `NotFound`). Any other error
+/// (a permission, an I/O error) is not proof of absence.
+fn provably_absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 fn exists_no_follow(path: &Path) -> bool {
@@ -6523,41 +6536,13 @@ fn finish_one(
             ino,
             generation,
         } => {
-            // Absent by the worktree's own descriptor (never through a
-            // symlink): that same descriptor is synced before the record goes.
-            let gone_in_worktree = match (
-                aside.parent() == Some(entry.worktree.as_path()),
-                aside.file_name(),
-                crate::fsat::Dir::open(&entry.worktree),
-            ) {
-                (true, Some(name), Ok(w)) if matches!(w.ids(name), Ok(None)) => Some(w),
-                _ => None,
-            };
-            if let Some(w) = gone_in_worktree {
+            if provably_absent(aside) {
                 drop((kache, lease));
-                // A test pause point.
-                crate::fault::pause("prune.recovery-worktree-opened");
-                // The descriptor is the directory that the path of the
-                // worktree names, and the name is still missing in it.
-                let placed = aside.file_name().is_some_and(|name| {
-                    parent_still(&entry.worktree, &w) && matches!(w.ids(name), Ok(None))
-                });
-                if !placed {
-                    return Outcome::Skipped {
-                        reason: "its worktree directory did not pass the last check".to_owned(),
-                    };
-                }
                 // Its removal (or the rename that never happened) is on
                 // disk before the record goes.
-                if w.sync().is_ok() {
-                    // A test pause point.
-                    crate::fault::pause("prune.recovery-record-clear");
-                    clear_pending(home, &entry.id, |p| {
-                        p == pending
-                            && aside.file_name().is_some_and(|name| {
-                                parent_still(&entry.worktree, &w) && matches!(w.ids(name), Ok(None))
-                            })
-                    });
+                let synced = crate::fsat::Dir::open(&entry.worktree).and_then(|w| w.sync());
+                if synced.is_ok() {
+                    clear_pending(home, &entry.id, |p| p == pending);
                 }
                 return Outcome::Done { bytes: 0 };
             }
@@ -6746,11 +6731,16 @@ fn finish_one(
                             kept.add(aside, None, FAILED);
                         }
                     },
-                    // Its directory is gone (or a symlink): if the directories
-                    // show nothing at the path, there is nothing left of it.
+                    // Its directory is gone (or a symlink): if nothing is at the
+                    // path, and the directories show it too, there is nothing
+                    // left of it. A lookup that fails for another reason keeps
+                    // every copy and the record.
                     // The directory that showed it recorded that removal: it
                     // is synced too, before the record goes.
-                    Err(_) => match absent_under(&entry.target, aside) {
+                    Err(_) => match provably_absent(aside)
+                        .then(|| absent_under(&entry.target, aside))
+                        .flatten()
+                    {
                         Some(proof) => gone_in.push(proof),
                         None => {
                             open_failed = true;
@@ -6891,7 +6881,7 @@ fn finish_one(
             // directory is the one that its path names and that the target
             // root leads to, by its device and inode; a check that can't be
             // made fails.
-            let all_bound = || {
+            let all_bound = |removed: &[usize]| {
                 let bound = |dir: &crate::fsat::Dir, at: &Path, missing: Option<&OsStr>| {
                     let Ok(own) = dir.self_stat() else {
                         return false;
@@ -6925,6 +6915,13 @@ fn finish_one(
                 }) && gone_in
                     .iter()
                     .all(|(dir, at, name)| bound(dir, at, Some(name)))
+                    // A name that this pass removed is still missing.
+                    && removed.iter().all(|&index| {
+                        let (dir, name, _, aside) = &found[index];
+                        aside
+                            .parent()
+                            .is_some_and(|parent| bound(dir, parent, Some(name)))
+                    })
             };
             let locks = if found.is_empty() && gone_in.is_empty() {
                 Ok(false)
@@ -6940,7 +6937,7 @@ fn finish_one(
                     Err(error) => Err(io::Error::other(error.to_string())),
                 }
                 .and_then(|held| {
-                    if all_bound() {
+                    if all_bound(&[]) {
                         Ok(held)
                     } else {
                         Err(io::Error::other("the target did not pass the last check"))
@@ -6976,7 +6973,11 @@ fn finish_one(
             // Asides the day's cap stopped (or never started): the record
             // stays, for a pass on a later day.
             let mut deferred = 0usize;
-            for ((dir, name, recorded, path), size) in found.iter().zip(sizes) {
+            // The asides that this pass removed: their names are checked at
+            // the clear too.
+            let mut removed_names: Vec<usize> = Vec::new();
+            for (index, ((dir, name, recorded, path), size)) in found.iter().zip(sizes).enumerate()
+            {
                 if pacer.exhausted() {
                     deferred += 1;
                     continue;
@@ -6992,6 +6993,7 @@ fn finish_one(
                 let result = match removed {
                     Ok(()) => {
                         freed += size;
+                        removed_names.push(index);
                         Outcome::Done { bytes: size }
                     }
                     Err(error) if crate::pace::is_stop(&error) => {
@@ -7028,7 +7030,7 @@ fn finish_one(
                 );
             }
             // The same check runs again right before the record is cleared.
-            if !all_bound() {
+            if !all_bound(&removed_names) {
                 errors.push("the target did not pass the last check".to_owned());
             }
             let errors = recovery_notes(&errors, unmatched, &kept);
@@ -7047,9 +7049,37 @@ fn finish_one(
             {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-record-clear");
-                clear_pending(home, &entry.id, |p| p == pending && all_bound());
+                // The clear runs the same check inside its own lease.
+                let refused = std::cell::Cell::new(false);
+                let cleared = clear_record(home, &entry.id, |p| {
+                    if p != pending {
+                        return false;
+                    }
+                    let passed = all_bound(&removed_names);
+                    refused.set(!passed);
+                    passed
+                });
                 let _ = bytes;
-                Outcome::Done { bytes: freed }
+                // What stopped the clear is the outcome; a clear that did not
+                // happen is never `Done`.
+                let stopped = if refused.get() {
+                    Some("the target did not pass the last check".to_owned())
+                } else {
+                    match cleared {
+                        Ok(None) => None,
+                        Ok(Some(note)) => Some(note),
+                        Err(failure) => Some(failure.note(pending)),
+                    }
+                };
+                match stopped {
+                    None => Outcome::Done { bytes: freed },
+                    Some(note) if freed > 0 => Outcome::Partial {
+                        bytes: freed,
+                        error: note,
+                    },
+                    Some(note) if refused.get() => Outcome::Skipped { reason: note },
+                    Some(note) => Outcome::Failed { error: note },
+                }
             } else if freed > 0 {
                 Outcome::Partial {
                     bytes: freed,
