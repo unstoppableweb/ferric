@@ -95,6 +95,35 @@ impl Stat {
     }
 }
 
+/// A removal that failed without removing any entries.
+#[derive(Debug)]
+struct RefusedBeforeRemoval(io::Error);
+
+impl std::fmt::Display for RefusedBeforeRemoval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for RefusedBeforeRemoval {}
+
+fn refused(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), RefusedBeforeRemoval(error))
+}
+
+/// Returns true for a removal failure with no entries removed.
+#[must_use]
+pub fn is_refusal(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<RefusedBeforeRemoval>())
+}
+
+pub(crate) enum Removal {
+    Removed,
+    AlreadyAbsent,
+}
+
 impl Dir {
     /// Opens the absolute, canonical `path` as a directory: from `/`, one
     /// component at a time, never through a symlink at any level.
@@ -389,10 +418,39 @@ impl Dir {
         &self,
         name: &OsStr,
         expected: (u64, u64),
-        mut step: Option<&mut Step<'s>>,
+        step: Option<&mut Step<'s>>,
     ) -> io::Result<()> {
+        self.remove_expected_outcome(name, expected, step)
+            .map(|_| ())
+    }
+
+    pub(crate) fn remove_expected_outcome<'s>(
+        &self,
+        name: &OsStr,
+        expected: (u64, u64),
+        step: Option<&mut Step<'s>>,
+    ) -> io::Result<Removal> {
+        let mut unlinked = false;
+        self.remove_expected_inner(name, expected, step, &mut unlinked)
+            .map_err(|error| {
+                if unlinked || crate::pace::is_stop(&error) {
+                    error
+                } else {
+                    refused(error)
+                }
+            })
+    }
+
+    fn remove_expected_inner<'s>(
+        &self,
+        name: &OsStr,
+        expected: (u64, u64),
+        mut step: Option<&mut Step<'s>>,
+        unlinked: &mut bool,
+    ) -> io::Result<Removal> {
+        crate::fault::pause("fsat.before-lookup");
         let Some((ids, is_dir)) = self.ids(name)? else {
-            return Ok(());
+            return Ok(Removal::AlreadyAbsent);
         };
         if is_dir {
             crate::fault::pause("fsat.before-open");
@@ -403,7 +461,7 @@ impl Dir {
                     Path::new(name).display()
                 )));
             }
-            child.empty(step.as_deref_mut())?;
+            child.empty(step.as_deref_mut(), unlinked)?;
             let c = single(name)?;
             // An empty directory only: if `name` changed to another one, it
             // is not empty, and nothing is removed.
@@ -411,7 +469,6 @@ impl Dir {
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(())
         } else {
             if ids != expected {
                 return Err(io::Error::other(format!(
@@ -430,17 +487,20 @@ impl Dir {
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), 0) } < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(())
         }
+        Ok(Removal::Removed)
     }
 
     /// Deletes everything in this directory, through its descriptor. Never
     /// crosses into another file system: an entry on another device (a
     /// mount point) stops the delete.
-    fn empty<'s>(&self, mut step: Option<&mut Step<'s>>) -> io::Result<()> {
+    fn empty<'s>(&self, mut step: Option<&mut Step<'s>>, unlinked: &mut bool) -> io::Result<()> {
         let dev = self.own_ids()?.0;
+        if crate::fault::active("fsat-remove-list-error") {
+            return Err(io::Error::other("injected removal listing error"));
+        }
         for entry in self.names()? {
-            self.remove_tree(&entry, dev, step.as_deref_mut())?;
+            self.remove_tree(&entry, dev, step.as_deref_mut(), unlinked)?;
         }
         Ok(())
     }
@@ -472,6 +532,7 @@ impl Dir {
         name: &OsStr,
         dev: u64,
         mut step: Option<&mut Step<'s>>,
+        unlinked: &mut bool,
     ) -> io::Result<()> {
         let Some((ids, is_dir)) = self.ids(name)? else {
             return Ok(());
@@ -494,11 +555,12 @@ impl Dir {
                     Path::new(name).display()
                 )));
             }
-            child.empty(step.as_deref_mut())?;
+            child.empty(step.as_deref_mut(), unlinked)?;
             // SAFETY: a valid descriptor and C string.
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
                 return Err(io::Error::last_os_error());
             }
+            *unlinked = true;
         } else {
             if let Some(step) = step {
                 step(self.allocated_at(&c)?)?;
@@ -507,6 +569,7 @@ impl Dir {
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), 0) } < 0 {
                 return Err(io::Error::last_os_error());
             }
+            *unlinked = true;
             // Debug builds only: a failure right after a confirmed unlink,
             // so tests of a partial delete don't depend on readdir order.
             if crate::fault::active("fsat-fail-after-unlink") {
