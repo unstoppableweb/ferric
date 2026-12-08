@@ -476,23 +476,57 @@ fn mount_reason(path: &Path) -> Option<String> {
     }
 }
 
-/// Whether nothing is at `path` (lstat says `NotFound`). Any other error
-/// (a permission, an I/O error) is not proof of absence.
-/// The nearest ancestor of `path` that opens as a directory, from the
-/// target `t` (through real directories only) up to the worktree that
-/// holds it. `None`: not one opens.
-fn nearest_dir(t: &Path, path: &Path) -> Option<crate::fsat::Dir> {
-    for ancestor in path.ancestors().skip(1) {
-        let Ok(rel) = ancestor.strip_prefix(t) else {
-            break;
+/// The directory that shows nothing is at `path` below the target `t`, with
+/// its path and the name that it showed missing (the worktree directory and
+/// the name of the target, when the target itself is gone). The proof is by
+/// the descriptors of real directories only: each parent is opened without a
+/// symlink, and the first name that is not there ends the walk. A symlink, a
+/// file, or an error on the way is not proof (`None`).
+fn absent_under(t: &Path, path: &Path) -> Option<(crate::fsat::Dir, PathBuf, std::ffi::OsString)> {
+    let rel = path.strip_prefix(t).ok()?;
+    let mut dir = match crate::fsat::Dir::open(t) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // The target is gone: its worktree shows that.
+            let worktree = crate::fsat::Dir::open(t.parent()?).ok()?;
+            let name = t.file_name()?;
+            return matches!(worktree.ids(name), Ok(None)).then(|| {
+                (
+                    worktree,
+                    t.parent().map(Path::to_path_buf).unwrap_or_default(),
+                    name.to_owned(),
+                )
+            });
+        }
+        Err(_) => return None,
+    };
+    let mut at = t.to_path_buf();
+    let mut parts = rel.components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(name) = part else {
+            return None;
         };
-        if let Ok(dir) = crate::fsat::Dir::open_under(t, rel) {
-            return Some(dir);
+        match dir.ids(name) {
+            Ok(None) => return Some((dir, at, name.to_owned())),
+            Ok(Some((seen, true))) if parts.peek().is_some() => {
+                // A test pause point.
+                crate::fault::pause("prune.recovery-absence-walk");
+                let next = dir.child(name).ok()?;
+                // The directory that was opened is the entry that was seen.
+                if next.self_stat().ok()?.ids != seen {
+                    return None;
+                }
+                dir = next;
+                at.push(name);
+            }
+            _ => return None,
         }
     }
-    t.parent().and_then(|w| crate::fsat::Dir::open(w).ok())
+    None
 }
 
+/// Whether nothing is at `path` (lstat says `NotFound`). Any other error
+/// (a permission, an I/O error) is not proof of absence.
 fn provably_absent(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
@@ -6633,6 +6667,8 @@ fn finish_one(
             // A test pause point.
             crate::fault::pause("prune.recovery-root-opened");
             let mut found = Vec::new();
+            // The open parent of every copy is part of the final check.
+            let mut rejected = Vec::new();
             let mut unmatched = 0usize;
             // An open or a lookup that failed for another reason than a copy that
             // is not there: it leaves every copy and the record.
@@ -6644,7 +6680,7 @@ fn finish_one(
             // Directories of asides already gone: synced before the record
             // goes, so a power loss can't bring one back without a record.
             // A directory that was reached through the target root keeps its path.
-            let mut gone_in: Vec<(crate::fsat::Dir, Option<PathBuf>)> = Vec::new();
+            let mut gone_in: Vec<(crate::fsat::Dir, PathBuf, std::ffi::OsString)> = Vec::new();
             for (index, (_, aside)) in items.iter().enumerate() {
                 let recorded = ids.get(index).copied().flatten();
                 let reached = aside
@@ -6668,7 +6704,11 @@ fn finish_one(
                 match reached {
                     Ok((dir, name)) => match (dir.ids(name), recorded) {
                         (Ok(None), _) => {
-                            gone_in.push((dir, aside.parent().map(Path::to_path_buf)));
+                            gone_in.push((
+                                dir,
+                                aside.parent().map(Path::to_path_buf).unwrap_or_default(),
+                                name.to_owned(),
+                            ));
                         }
                         (Ok(Some((now, _))), Some(recorded)) if now == recorded => {
                             found.push((dir, name, recorded, aside.as_path()));
@@ -6676,11 +6716,13 @@ fn finish_one(
                         (Ok(Some((now, _))), Some(_)) => {
                             errors.push(ASIDE_CHANGED.to_owned());
                             kept.add(aside, size_of(aside, now), ASIDE_CHANGED);
+                            rejected.push((dir, name, now, aside.as_path()));
                         }
                         // No recorded identity: the entry that was just read.
                         (Ok(Some((now, _))), None) => {
                             unmatched += 1;
                             kept.add(aside, size_of(aside, now), CANT_CHECK);
+                            rejected.push((dir, name, now, aside.as_path()));
                         }
                         // A lookup that failed: not a mismatch of the record.
                         (Err(_), _) => {
@@ -6689,19 +6731,23 @@ fn finish_one(
                             kept.add(aside, None, FAILED);
                         }
                     },
-                    // Its directory is gone (or a symlink): if nothing is at
-                    // the path, there is nothing left of it. The nearest
-                    // directory that still exists recorded that removal:
-                    // it is synced too, before the record goes.
-                    Err(_) if provably_absent(aside) => match nearest_dir(&entry.target, aside) {
-                        Some(dir) => gone_in.push((dir, None)),
-                        None => unmatched += 1,
+                    // Its directory is gone (or a symlink): if nothing is at the
+                    // path, and the directories show it too, there is nothing
+                    // left of it. A lookup that fails for another reason keeps
+                    // every copy and the record.
+                    // The directory that showed it recorded that removal: it
+                    // is synced too, before the record goes.
+                    Err(_) => match provably_absent(aside)
+                        .then(|| absent_under(&entry.target, aside))
+                        .flatten()
+                    {
+                        Some(proof) => gone_in.push(proof),
+                        None => {
+                            open_failed = true;
+                            unmatched += 1;
+                            kept.add(aside, None, CANT_CHECK);
+                        }
                     },
-                    Err(_) => {
-                        open_failed = true;
-                        unmatched += 1;
-                        kept.add(aside, None, CANT_CHECK);
-                    }
                 }
             }
             // A test pause point.
@@ -6720,14 +6766,16 @@ fn finish_one(
                         .join("; "),
                 };
             }
-            found.retain(|(_, _, recorded, p)| {
-                if mount_reason(p).is_none() {
-                    return true;
+            // The parent of each copy is checked at the end.
+            for item in std::mem::take(&mut found) {
+                if mount_reason(item.3).is_none() {
+                    found.push(item);
+                    continue;
                 }
                 unmatched += 1;
-                kept.add(p, size_of(p, *recorded), CANT_CHECK);
-                false
-            });
+                kept.add(item.3, size_of(item.3, item.2), CANT_CHECK);
+                rejected.push(item);
+            }
             let paths = scan_roots(found.iter().map(|(_, _, _, p)| *p));
             match in_use(&paths, false) {
                 Ok(None) => {}
@@ -6768,9 +6816,11 @@ fn finish_one(
             let mut work = Work::new(locked_work_limit());
             // A copy that fails its check stays aside with its record. It is
             // never deleted, and it is never put back.
-            found.retain(|(dir, name, recorded, path)| {
+            for item in std::mem::take(&mut found) {
+                let (dir, name, recorded, path) = &item;
                 let Err(error) = verify_trim_aside(dir, name, *recorded, &mut work, true) else {
-                    return true;
+                    found.push(item);
+                    continue;
                 };
                 let reason = match error {
                     TrimAsideError::Changed => ASIDE_CHANGED,
@@ -6784,19 +6834,40 @@ fn finish_one(
                     TrimAsideError::Changed | TrimAsideError::Read(_) => None,
                 };
                 kept.add(path, bytes, reason);
-                false
-            });
-            found.retain(|(dir, _, _, aside)| {
-                let same_parent = aside
+                rejected.push(item);
+            }
+            // The parent of every copy that was found.
+            let mut parent_changed = false;
+            for (dir, _, _, aside) in found.iter().chain(&rejected) {
+                if !aside
                     .parent()
-                    .is_some_and(|parent| parent_still(parent, dir));
-                if !same_parent {
+                    .is_some_and(|parent| parent_still(parent, dir))
+                {
+                    parent_changed = true;
                     errors.push(PARENT_CHANGED.to_owned());
-                    // The parent is another directory now: not measured.
-                    kept.add(aside, None, PARENT_CHANGED);
                 }
-                same_parent
-            });
+            }
+            // A parent that changed leaves every copy and the record.
+            if parent_changed {
+                for (dir, _, recorded, path) in &found {
+                    // A parent that is another directory now: not measured.
+                    let same = path
+                        .parent()
+                        .is_some_and(|parent| parent_still(parent, dir));
+                    let bytes = if same { size_of(path, *recorded) } else { None };
+                    kept.add(path, bytes, PARENT_CHANGED);
+                }
+                drop((kache, lease));
+                kept.emit(home, &entry.target);
+                return Outcome::Skipped {
+                    reason: [
+                        vec![PARENT_CHANGED.to_owned()],
+                        recovery_notes(&errors, unmatched, &kept),
+                    ]
+                    .concat()
+                    .join("; "),
+                };
+            }
             // A copy that would be deleted: no cargo holds a `.cargo-lock` of
             // the target. The locks are probed one by one and let go at
             // once. A lock that is held, or that can't be checked, leaves
@@ -6804,45 +6875,76 @@ fn finish_one(
             let mut lock_work = Work::new(locked_work_limit());
             // The target root and the directories reached through it are checked
             // before a copy is deleted and before the record is cleared.
+            // Every observation is checked together: the open parent of each
+            // copy, each directory that showed a name
+            // missing (and that name), and the worktree directory. Each
+            // directory is the one that its path names and that the target
+            // root leads to, by its device and inode; a check that can't be
+            // made fails.
+            let all_bound = |removed: &[usize]| {
+                let bound = |dir: &crate::fsat::Dir, at: &Path, missing: Option<&OsStr>| {
+                    let Ok(own) = dir.self_stat() else {
+                        return false;
+                    };
+                    let placed = match at.strip_prefix(&entry.target) {
+                        // The path of the parent is read first, then the target
+                        // root that was opened.
+                        Ok(rel) => lock_root.as_ref().is_ok_and(|root| {
+                            root_ids.is_some()
+                                && target::ids(&entry.target) == root_ids
+                                && parent_still(at, dir)
+                                && ids_below(root, rel).is_ok_and(|ids| ids == own.ids)
+                        }),
+                        // The worktree directory: only when the target root did not
+                        // open, or the target root is still the one that was opened.
+                        Err(_) => {
+                            at == entry.worktree
+                                && parent_still(at, dir)
+                                && match &lock_root {
+                                    Ok(_) => {
+                                        root_ids.is_some() && target::ids(&entry.target) == root_ids
+                                    }
+                                    Err(error) => error.kind() == io::ErrorKind::NotFound,
+                                }
+                        }
+                    };
+                    placed && missing.is_none_or(|name| matches!(dir.ids(name), Ok(None)))
+                };
+                found.iter().chain(&rejected).all(|(dir, _, _, aside)| {
+                    aside
+                        .parent()
+                        .is_some_and(|parent| bound(dir, parent, None))
+                }) && gone_in
+                    .iter()
+                    .all(|(dir, at, name)| bound(dir, at, Some(name)))
+                    // A name that this pass removed is still missing.
+                    && removed.iter().all(|&index| {
+                        let (dir, name, _, aside) = &found[index];
+                        aside
+                            .parent()
+                            .is_some_and(|parent| bound(dir, parent, Some(name)))
+                    })
+            };
             let locks = if found.is_empty() && gone_in.is_empty() {
                 Ok(false)
             } else {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-lock-probe");
                 match &lock_root {
-                    Ok(root) => cargo_lock_probe(root, &mut lock_work).and_then(|held| {
-                        // A directory that was found by its path is also the
-                        // directory that the root leads to.
-                        let bound = |dir: &crate::fsat::Dir, parent: &Path| {
-                            let Ok(rel) = parent.strip_prefix(&entry.target) else {
-                                return false;
-                            };
-                            let Ok(own) = dir.self_stat() else {
-                                return false;
-                            };
-                            parent_still(parent, dir)
-                                && ids_below(root, rel).is_ok_and(|ids| ids == own.ids)
-                        };
-                        let same = root_ids.is_some()
-                            && target::ids(&entry.target) == root_ids
-                            && found.iter().all(|(dir, _, _, aside)| {
-                                aside.parent().is_some_and(|parent| bound(dir, parent))
-                            })
-                            && gone_in.iter().all(|(dir, path)| {
-                                path.as_deref().is_none_or(|path| bound(dir, path))
-                            });
-                        if same {
-                            Ok(held)
-                        } else {
-                            Err(io::Error::other("the target changed during the check"))
-                        }
-                    }),
+                    Ok(root) => cargo_lock_probe(root, &mut lock_work),
                     // The target is not there: no lock to probe.
                     Err(error) if error.kind() == io::ErrorKind::NotFound && found.is_empty() => {
                         Ok(false)
                     }
                     Err(error) => Err(io::Error::other(error.to_string())),
                 }
+                .and_then(|held| {
+                    if all_bound(&[]) {
+                        Ok(held)
+                    } else {
+                        Err(io::Error::other("the target did not pass the last check"))
+                    }
+                })
             };
             let why = match locks {
                 Ok(false) => None,
@@ -6873,7 +6975,11 @@ fn finish_one(
             // Asides the day's cap stopped (or never started): the record
             // stays, for a pass on a later day.
             let mut deferred = 0usize;
-            for ((dir, name, recorded, path), size) in found.iter().zip(sizes) {
+            // The asides that this pass removed: their names are checked at
+            // the clear too.
+            let mut removed_names: Vec<usize> = Vec::new();
+            for (index, ((dir, name, recorded, path), size)) in found.iter().zip(sizes).enumerate()
+            {
                 if pacer.exhausted() {
                     deferred += 1;
                     continue;
@@ -6889,6 +6995,7 @@ fn finish_one(
                 let result = match removed {
                     Ok(()) => {
                         freed += size;
+                        removed_names.push(index);
                         Outcome::Done { bytes: size }
                     }
                     Err(error) if crate::pace::is_stop(&error) => {
@@ -6924,6 +7031,10 @@ fn finish_one(
                     }),
                 );
             }
+            // The same check runs again right before the record is cleared.
+            if !all_bound(&removed_names) {
+                errors.push("the target did not pass the last check".to_owned());
+            }
             let errors = recovery_notes(&errors, unmatched, &kept);
             if errors.is_empty() && deferred > 0 {
                 Outcome::Deferred {
@@ -6934,13 +7045,66 @@ fn finish_one(
                         pacer.stop_reason()
                     ),
                 }
-            } else if errors.is_empty()
-                && found.iter().all(|(dir, _, _, _)| dir.sync().is_ok())
-                && gone_in.iter().all(|(dir, _)| dir.sync().is_ok())
+            } else if let Some(failed) = errors
+                .is_empty()
+                .then(|| {
+                    found
+                        .iter()
+                        .map(|(dir, _, _, _)| dir)
+                        .chain(gone_in.iter().map(|(dir, _, _)| dir))
+                        .find_map(|dir| dir.sync().err())
+                })
+                .flatten()
             {
-                clear_pending(home, &entry.id, |p| p == pending);
+                let note = format!("a directory could not be synced: {failed}");
+                if freed > 0 {
+                    Outcome::Partial {
+                        bytes: freed,
+                        error: note,
+                    }
+                } else {
+                    Outcome::Failed { error: note }
+                }
+            } else if errors.is_empty() {
+                // A test pause point.
+                crate::fault::pause("prune.recovery-record-clear");
+                // The clear runs the same check inside its own lease.
+                let refused = std::cell::Cell::new(false);
+                let changed = std::cell::Cell::new(false);
+                let cleared = clear_record(home, &entry.id, |p| {
+                    if p != pending {
+                        changed.set(true);
+                        return false;
+                    }
+                    let passed = all_bound(&removed_names);
+                    refused.set(!passed);
+                    passed
+                });
                 let _ = bytes;
-                Outcome::Done { bytes: freed }
+                // What stopped the clear is the outcome; a clear that did not
+                // happen is never `Done`.
+                let stopped = if refused.get() {
+                    Some("the target did not pass the last check".to_owned())
+                } else if changed.get() {
+                    Some("its record changed".to_owned())
+                } else {
+                    match cleared {
+                        Ok(None) => None,
+                        Ok(Some(note)) => Some(note),
+                        Err(failure) => Some(failure.note(pending)),
+                    }
+                };
+                match stopped {
+                    None => Outcome::Done { bytes: freed },
+                    Some(note) if freed > 0 => Outcome::Partial {
+                        bytes: freed,
+                        error: note,
+                    },
+                    Some(note) if refused.get() || changed.get() => {
+                        Outcome::Skipped { reason: note }
+                    }
+                    Some(note) => Outcome::Failed { error: note },
+                }
             } else if freed > 0 {
                 Outcome::Partial {
                     bytes: freed,
