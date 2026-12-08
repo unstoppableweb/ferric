@@ -6103,6 +6103,8 @@ fn trim(
     let mut done: Vec<&Item> = Vec::new();
     // Items whose delete started but failed: part of each may be gone.
     let mut maybe_freed = 0u64;
+    // Items that the lookup refused before any delete started: nothing is gone.
+    let mut refused: Vec<(&Item, String)> = Vec::new();
     // Items the day's cap stopped (or never started): they stay aside under
     // the record, for a pass on a later day; the bytes freed before it.
     let mut deferred: Vec<(&Item, u64)> = Vec::new();
@@ -6115,19 +6117,26 @@ fn trim(
         let before = pacer.counted();
         let removed = match m.dir.ids(&m.aside) {
             Ok(Some((now, _))) if Some(now) == m.item.ids => {
-                paced_remove(&m.dir, &m.aside, now, pacer)
+                Some(paced_remove(&m.dir, &m.aside, now, pacer))
             }
-            Ok(_) => Err(io::Error::other("the aside isn't the renamed entry")),
-            Err(error) => Err(error),
+            Ok(_) => {
+                refused.push((m.item, "the aside isn't the renamed entry".to_owned()));
+                None
+            }
+            Err(error) => {
+                refused.push((m.item, format!("the aside can't be checked: {error}")));
+                None
+            }
         };
         match removed {
-            Ok(()) => done.push(m.item),
-            Err(error) if crate::pace::is_stop(&error) => {
+            None => {}
+            Some(Ok(())) => done.push(m.item),
+            Some(Err(error)) if crate::pace::is_stop(&error) => {
                 let part = pacer.counted() - before;
                 deferred_freed += part;
                 deferred.push((m.item, part));
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 maybe_freed += m.item.bytes;
                 failures.push((m.item, format!("delete the aside: {error}")));
             }
@@ -6175,6 +6184,18 @@ fn trim(
             },
         );
     }
+    for (item, why) in &refused {
+        emit_action(
+            home,
+            plan,
+            "trim",
+            &item.path,
+            0,
+            &Outcome::Skipped {
+                reason: why.clone(),
+            },
+        );
+    }
     for (item, part) in &deferred {
         emit_action(
             home,
@@ -6188,7 +6209,28 @@ fn trim(
             },
         );
     }
-    let outcome = if failures.is_empty() && !deferred.is_empty() {
+    // The items that stay aside: the failed ones and the refused ones.
+    let not_trimmed: Vec<(&Item, &String)> = failures
+        .iter()
+        .map(|(i, e)| (*i, e))
+        .chain(refused.iter().map(|(i, e)| (*i, e)))
+        .collect();
+    let outcome = if failures.is_empty() && !refused.is_empty() && done.is_empty() && bytes == 0 {
+        // Nothing was deleted and nothing failed after it started: the copies
+        // stay aside with the record.
+        Outcome::Skipped {
+            reason: format!(
+                "{} of {} items stay aside: {}",
+                refused.len(),
+                items.len(),
+                refused
+                    .iter()
+                    .map(|(i, e)| format!("{}: {e}", i.path.display()))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+        }
+    } else if failures.is_empty() && refused.is_empty() && !deferred.is_empty() {
         Outcome::Deferred {
             bytes,
             reason: format!(
@@ -6198,16 +6240,16 @@ fn trim(
                 pacer.stop_reason()
             ),
         }
-    } else if failures.is_empty() {
+    } else if failures.is_empty() && refused.is_empty() {
         Outcome::Done { bytes }
     } else if bytes > 0 {
         Outcome::Partial {
             bytes,
             error: format!(
                 "{} of {} items not trimmed: {}",
-                failures.len(),
+                not_trimmed.len(),
                 items.len(),
-                failures
+                not_trimmed
                     .iter()
                     .map(|(i, e)| format!("{}: {e}", i.path.display()))
                     .collect::<Vec<_>>()
@@ -6218,9 +6260,9 @@ fn trim(
         Outcome::Failed {
             error: format!(
                 "{} of {} items not trimmed ({bytes} bytes freed): {}",
-                failures.len(),
+                not_trimmed.len(),
                 items.len(),
-                failures
+                not_trimmed
                     .iter()
                     .map(|(i, e)| format!("{}: {e}", i.path.display()))
                     .collect::<Vec<_>>()
@@ -6476,9 +6518,14 @@ fn finish_one(
         .iter()
         .filter(|p| exists_no_follow(p))
         .map(|p| {
-            let measured = measure_any(p, TREE_ESTIMATE, &mut |_| {})
-                .ok()
-                .map(|m| (m.ids, m.bytes));
+            // (Debug builds, the contract tests: no copy can be measured.)
+            let measured = if crate::fault::active("recovery-measure-error") {
+                None
+            } else {
+                measure_any(p, TREE_ESTIMATE, &mut |_| {})
+                    .ok()
+                    .map(|m| (m.ids, m.bytes))
+            };
             (p.clone(), measured)
         })
         .collect();
@@ -6872,6 +6919,16 @@ fn finish_one(
             // the target. The locks are probed one by one and let go at
             // once. A lock that is held, or that can't be checked, leaves
             // every copy and the record for a later pass.
+            // A copy whose size is not known is not deleted: it stays with the
+            // record, and its open parent stays in the final check.
+            for item in std::mem::take(&mut found) {
+                if size_of(item.3, item.2).is_some() {
+                    found.push(item);
+                    continue;
+                }
+                kept.add(item.3, None, "the trim aside can't be measured");
+                rejected.push(item);
+            }
             let mut lock_work = Work::new(locked_work_limit());
             // The target root and the directories reached through it are checked
             // before a copy is deleted and before the record is cleared.
@@ -6985,20 +7042,27 @@ fn finish_one(
                     continue;
                 }
                 let before = pacer.counted();
+                // A refusal before the delete starts is not a failed delete: no
+                // bytes are freed, and the copy stays aside with its record.
                 let removed = match dir.ids(name) {
                     Ok(Some((now, _))) if now == *recorded => {
-                        paced_remove(dir, name, *recorded, pacer)
+                        Some(paced_remove(dir, name, *recorded, pacer))
                     }
-                    Ok(_) => Err(io::Error::other("the aside changed")),
-                    Err(error) => Err(error),
+                    _ => None,
                 };
                 let result = match removed {
-                    Ok(()) => {
+                    None => {
+                        kept.add(path, Some(size), ASIDE_CHANGED);
+                        Outcome::Skipped {
+                            reason: ASIDE_CHANGED.to_owned(),
+                        }
+                    }
+                    Some(Ok(())) => {
                         freed += size;
                         removed_names.push(index);
                         Outcome::Done { bytes: size }
                     }
-                    Err(error) if crate::pace::is_stop(&error) => {
+                    Some(Err(error)) if crate::pace::is_stop(&error) => {
                         let part = pacer.counted() - before;
                         freed += part;
                         deferred += 1;
@@ -7009,7 +7073,7 @@ fn finish_one(
                     }
                     // Part of it may be gone: count it (an upper bound), so
                     // `kache gc` runs.
-                    Err(error) => {
+                    Some(Err(error)) => {
                         freed += size;
                         errors.push(format!("delete {}: {error}", path.display()));
                         Outcome::Partial {
@@ -7035,6 +7099,8 @@ fn finish_one(
             if !all_bound(&removed_names) {
                 errors.push("the target did not pass the last check".to_owned());
             }
+            // No failure of its own: only copies that stay aside.
+            let only_kept = errors.is_empty() && unmatched == 0;
             let errors = recovery_notes(&errors, unmatched, &kept);
             if errors.is_empty() && deferred > 0 {
                 Outcome::Deferred {
@@ -7109,6 +7175,10 @@ fn finish_one(
                 Outcome::Partial {
                     bytes: freed,
                     error: errors.join("; "),
+                }
+            } else if only_kept {
+                Outcome::Skipped {
+                    reason: errors.join("; "),
                 }
             } else {
                 Outcome::Failed {

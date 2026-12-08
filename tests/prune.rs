@@ -2933,6 +2933,121 @@ fn trim_recovery_reports_the_cause_of_a_directory_that_cannot_be_synced() {
 }
 
 #[test]
+fn trim_recovery_reports_a_refused_delete_as_kept() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = one_copy_record(&lab);
+    let pauses = lab.sb.root.join("pauses-recovery-refused");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("prune.recovery-lock-probe:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(
+        reached(&pauses, "prune.recovery-lock-probe"),
+        "{}",
+        prune_out(&lab)
+    );
+    // The case: the entry at the name is another one.
+    fs::rename(&aside, lab.sb.root.join("kept-copy-refused")).unwrap();
+    fs::create_dir_all(aside.join("other")).unwrap();
+    go(&pauses, "prune.recovery-lock-probe");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(aside.join("other").is_dir(), "the copy stays: {report}");
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "no bytes are freed: {report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    assert!(report.contains("trim asides stay aside"), "{report}");
+    let events_text = fs::read_to_string(lab.sb.home().events_path()).unwrap();
+    assert!(
+        events_text.lines().any(|line| line.contains("prune.action")
+            && line.contains(".w-old.ferric-trim-1-1")
+            && line.contains("\"bytes\":0")
+            && line.contains("skipped")),
+        "the refusal is reported as kept: {events_text}"
+    );
+}
+
+#[test]
+fn a_trim_reports_a_refused_delete_as_kept() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let (incremental, _old, report) = trim_with_faults(
+        &lab,
+        "none",
+        Some("prune.trim-promoted"),
+        &|incremental: &Path, _old: &Path| {
+            // The case: the entry at the name is another one.
+            for aside in trim_asides(incremental) {
+                let name = aside.file_name().unwrap().to_owned();
+                fs::rename(&aside, incremental.join("kept-copy-live")).unwrap();
+                fs::create_dir_all(incremental.join(&name).join("other")).unwrap();
+            }
+        },
+    );
+    let asides = trim_asides(&incremental);
+    assert_eq!(asides.len(), 1, "{report}");
+    assert!(asides[0].join("other").is_dir(), "the copy stays: {report}");
+    assert!(pending_of(&lab, &t).is_some(), "the record stays: {report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "no bytes are freed: {report}");
+}
+
+#[test]
+fn trim_recovery_keeps_a_copy_whose_size_is_not_known() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = one_copy_record(&lab);
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,recovery-measure-error",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(
+        aside.join("nested/data").is_file(),
+        "the copy stays: {report}"
+    );
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "nothing is freed: {report}");
+    assert!(report.contains("1 not measured"), "{report}");
+}
+
+#[test]
+fn trim_recovery_counts_a_delete_that_failed_after_it_started() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = one_copy_record(&lab);
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,fsat-fail-after-unlink",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert!(report.contains("\"result\": \"partial\""), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 1, "{report}");
+    let _ = aside;
+}
+
+#[test]
 fn trim_recovery_reports_a_busy_lease_at_the_clear() {
     let lab = lab(1);
     lab.build(0);
