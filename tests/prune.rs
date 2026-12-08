@@ -3162,6 +3162,99 @@ fn trim_recovery_keeps_a_copy_with_an_incomplete_measurement() {
 }
 
 #[test]
+fn trim_recovery_keeps_a_copy_when_its_entries_cannot_be_listed() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = one_copy_record(&lab);
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,fsat-remove-list-error",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(aside.join("nested/data").is_file(), "{report}");
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+}
+
+#[test]
+fn trim_recovery_keeps_a_copy_when_no_entry_was_removed() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = one_copy_record(&lab);
+    let pauses = lab.sb.root.join("pauses-recovery-nested-identity");
+    fs::create_dir_all(&pauses).unwrap();
+    let point = "fsat.nested-before-open";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, point), "{}", prune_out(&lab));
+    let saved = lab.sb.root.join("kept-nested");
+    fs::rename(aside.join("nested"), &saved).unwrap();
+    fs::create_dir(aside.join("nested")).unwrap();
+    fs::write(aside.join("nested/data"), b"replacement").unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(saved.join("data").is_file(), "{report}");
+    assert!(aside.join("nested/data").is_file(), "{report}");
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+}
+
+#[test]
+fn whole_target_recovery_counts_bytes_from_an_incomplete_measurement() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    fs::write(target.join("measured"), vec![42; 4096]).unwrap();
+    let id = lab.id(&target);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    let (dev, ino) = ferric::target::ids(&target).unwrap();
+    let aside = lab.worktrees[0].join(".target.ferric-removing-1-1");
+    fs::rename(&target, &aside).unwrap();
+    entry.generation += 1;
+    entry.state = "deleting".to_owned();
+    entry.pending = Some(ferric::target::Pending::Deleting {
+        aside: aside.clone(),
+        dev,
+        ino,
+        generation: entry.generation,
+    });
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,measure-skip-child",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(!aside.exists(), "{report}");
+    assert_eq!(pending_of(&lab, &target), None, "{report}");
+    assert!(report.contains("\"result\": \"done\""), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 1, "{report}");
+}
+
+#[test]
 fn trim_recovery_reports_a_busy_lease_at_the_clear() {
     let lab = lab(1);
     lab.build(0);
@@ -3891,6 +3984,16 @@ fn a_trim_item_deleted_partway_still_runs_kache_gc() {
         1,
         "kache gc didn't run: {}",
         prune_out(&lab)
+    );
+    let action = fs::read_to_string(lab.sb.home().events_path())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|event| event["kind"] == "prune.action" && event["path"] == item.to_str().unwrap())
+        .expect("the trim item action");
+    assert!(
+        action["bytes"].as_u64().is_some_and(|bytes| bytes > 0),
+        "{action}"
     );
     // The trim record stays (an aside was left): the next pass recovers it,
     // and fails the same way, partway.

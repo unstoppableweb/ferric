@@ -6195,7 +6195,7 @@ fn trim(
             plan,
             "trim",
             &item.path,
-            0,
+            item.bytes,
             &Outcome::Failed {
                 error: error.clone(),
             },
@@ -6556,6 +6556,7 @@ fn finish_one(
         }
     }
     // Measured before the locks: a deep walk never runs while builds wait.
+    let requires_complete_measurement = matches!(pending, Pending::Trimming { .. });
     let sizes: Vec<MeasuredPath> = paths
         .iter()
         .filter(|p| exists_no_follow(p))
@@ -6566,7 +6567,7 @@ fn finish_one(
             } else {
                 measure_any(p, TREE_ESTIMATE, &mut |_| {})
                     .ok()
-                    .filter(|m| !m.skipped)
+                    .filter(|m| !requires_complete_measurement || !m.skipped)
                     .map(|m| (m.ids, m.bytes))
             };
             (p.clone(), measured)
