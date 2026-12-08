@@ -119,6 +119,11 @@ pub fn is_refusal(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.is::<RefusedBeforeRemoval>())
 }
 
+pub(crate) enum Removal {
+    Removed,
+    AlreadyAbsent,
+}
+
 impl Dir {
     /// Opens the absolute, canonical `path` as a directory: from `/`, one
     /// component at a time, never through a symlink at any level.
@@ -415,6 +420,16 @@ impl Dir {
         expected: (u64, u64),
         step: Option<&mut Step<'s>>,
     ) -> io::Result<()> {
+        self.remove_expected_outcome(name, expected, step)
+            .map(|_| ())
+    }
+
+    pub(crate) fn remove_expected_outcome<'s>(
+        &self,
+        name: &OsStr,
+        expected: (u64, u64),
+        step: Option<&mut Step<'s>>,
+    ) -> io::Result<Removal> {
         let mut unlinked = false;
         self.remove_expected_inner(name, expected, step, &mut unlinked)
             .map_err(|error| {
@@ -432,9 +447,10 @@ impl Dir {
         expected: (u64, u64),
         mut step: Option<&mut Step<'s>>,
         unlinked: &mut bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<Removal> {
+        crate::fault::pause("fsat.before-lookup");
         let Some((ids, is_dir)) = self.ids(name)? else {
-            return Ok(());
+            return Ok(Removal::AlreadyAbsent);
         };
         if is_dir {
             crate::fault::pause("fsat.before-open");
@@ -453,7 +469,6 @@ impl Dir {
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(())
         } else {
             if ids != expected {
                 return Err(io::Error::other(format!(
@@ -472,8 +487,8 @@ impl Dir {
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), 0) } < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(())
         }
+        Ok(Removal::Removed)
     }
 
     /// Deletes everything in this directory, through its descriptor. Never

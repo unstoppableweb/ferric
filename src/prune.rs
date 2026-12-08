@@ -5011,11 +5011,11 @@ fn paced_remove(
     name: &std::ffi::OsStr,
     ids: (u64, u64),
     pacer: &mut Pacer<'_>,
-) -> io::Result<()> {
+) -> io::Result<crate::fsat::Removal> {
     if pacer.limited() {
-        dir.remove_expected_paced(name, ids, Some(&mut |bytes: u64| pacer.step(bytes)))
+        dir.remove_expected_outcome(name, ids, Some(&mut |bytes: u64| pacer.step(bytes)))
     } else {
-        dir.remove_expected(name, ids)
+        dir.remove_expected_outcome(name, ids, None)
     }
 }
 
@@ -5745,7 +5745,7 @@ fn trim(
         }
     };
     let mut moves: Vec<TrimMove<'_>> = Vec::new();
-    let mut failures: Vec<(&Item, String)> = Vec::new();
+    let mut failures: Vec<(&Item, String, u64)> = Vec::new();
     // One rule: in a SWEEP, a candidate that drops out after the selection and
     // before the record leaves the WHOLE target (nothing is recorded or
     // renamed). An ordinary aged trim skips only that item: its eligibility is
@@ -5758,7 +5758,7 @@ fn trim(
                     reason: format!("left alone: {}: {why}", $item.path.display()),
                 };
             }
-            failures.push(($item, why));
+            failures.push(($item, why, 0));
             continue;
         }};
     }
@@ -5953,12 +5953,13 @@ fn trim(
             failures.push((
                 m.item,
                 "it isn't the planned entry at the rename".to_owned(),
+                0,
             ));
             continue;
         }
         crate::fault::pause("prune.trim-renaming-item");
         match m.dir.rename_new(name, &m.aside) {
-            Err(error) => failures.push((m.item, format!("rename aside: {error}"))),
+            Err(error) => failures.push((m.item, format!("rename aside: {error}"), 0)),
             // The rename reaches the disk before anything is deleted.
             Ok(()) => {
                 // None when the read fails or the entry is gone: the verify
@@ -5988,7 +5989,7 @@ fn trim(
                     Ok(()) => renamed.push(m),
                     Err(error) => {
                         keep_record = true;
-                        failures.push((m.item, format!("sync the rename aside: {error}")));
+                        failures.push((m.item, format!("sync the rename aside: {error}"), 0));
                         unsynced.push(m);
                     }
                 }
@@ -6144,7 +6145,10 @@ fn trim(
         };
         match removed {
             None => {}
-            Some(Ok(())) => done.push(m.item),
+            Some(Ok(crate::fsat::Removal::Removed)) => done.push(m.item),
+            Some(Ok(crate::fsat::Removal::AlreadyAbsent)) => {
+                refused.push((m.item, "the aside is already absent".to_owned()));
+            }
             Some(Err(error)) if crate::fsat::is_refusal(&error) => {
                 refused.push((m.item, error.to_string()));
             }
@@ -6155,7 +6159,7 @@ fn trim(
             }
             Some(Err(error)) => {
                 maybe_freed += m.item.bytes;
-                failures.push((m.item, format!("delete the aside: {error}")));
+                failures.push((m.item, format!("delete the aside: {error}"), m.item.bytes));
             }
         }
     }
@@ -6189,13 +6193,13 @@ fn trim(
             &Outcome::Done { bytes: item.bytes },
         );
     }
-    for (item, error) in &failures {
+    for (item, error, bytes) in &failures {
         emit_action(
             home,
             plan,
             "trim",
             &item.path,
-            item.bytes,
+            *bytes,
             &Outcome::Failed {
                 error: error.clone(),
             },
@@ -6233,7 +6237,7 @@ fn trim(
         (!deferred.is_empty()).then(|| (deferred.len(), pacer.stop_reason())),
         &failures
             .iter()
-            .map(|(i, e)| (i.path.as_path(), e.as_str()))
+            .map(|(i, e, _)| (i.path.as_path(), e.as_str()))
             .collect::<Vec<_>>(),
         &refused
             .iter()
@@ -6714,7 +6718,7 @@ fn finish_one(
                 Err(error) => Err(error),
             };
             match removed {
-                Ok(()) => {
+                Ok(_) => {
                     if w.sync().is_ok() {
                         clear_pending(home, &entry.id, |p| p == pending);
                     }
@@ -7115,10 +7119,17 @@ fn finish_one(
                             reason: error.to_string(),
                         }
                     }
-                    Some(Ok(())) => {
+                    Some(Ok(crate::fsat::Removal::Removed)) => {
                         freed += size;
                         removed_names.push(index);
                         Outcome::Done { bytes: size }
+                    }
+                    Some(Ok(crate::fsat::Removal::AlreadyAbsent)) => {
+                        let why = "the aside is already absent";
+                        kept.add(path, None, why);
+                        Outcome::Skipped {
+                            reason: why.to_owned(),
+                        }
                     }
                     Some(Err(error)) if crate::pace::is_stop(&error) => {
                         let part = pacer.counted() - before;
