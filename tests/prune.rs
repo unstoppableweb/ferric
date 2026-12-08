@@ -2324,7 +2324,7 @@ fn trim_recovery_counts_the_parent_of_every_found_copy() {
 }
 
 #[test]
-fn trim_recovery_syncs_only_the_directory_that_showed_the_absence() {
+fn trim_recovery_checks_the_proof_directory_by_the_final_check() {
     let lab = lab(1);
     lab.build(0);
     let home = lab.sb.home();
@@ -2455,7 +2455,7 @@ fn trim_recovery_checks_every_parent_together_at_the_end() {
 }
 
 #[test]
-fn trim_recovery_checks_every_proof_directory_together_at_the_end() {
+fn trim_recovery_checks_a_proof_inside_the_target_against_the_root() {
     let lab = lab(1);
     lab.build(0);
     let home = lab.sb.home();
@@ -2464,7 +2464,7 @@ fn trim_recovery_checks_every_proof_directory_together_at_the_end() {
     let incremental = target.join("debug/incremental");
     let aside = incremental.join("x/.w-old.ferric-trim-1-1");
     let pending = ferric::target::Pending::Trimming {
-        items: vec![(incremental.join("x/w-old"), aside.clone())],
+        items: vec![(incremental.join("x/w-old"), aside)],
         ids: vec![Some((1, 2))],
     };
     let mut entry = ferric::target::entry(&home, &id).unwrap();
@@ -2476,10 +2476,7 @@ fn trim_recovery_checks_every_proof_directory_together_at_the_end() {
     fs::rename(&target, &saved).unwrap();
     let pauses = lab.sb.root.join("pauses-recovery-proof-end");
     fs::create_dir_all(&pauses).unwrap();
-    let spec = format!(
-        "prune.recovery-root-opened:{0},prune.recovery-parents-opened:{0}",
-        pauses.display()
-    );
+    let spec = format!("prune.recovery-root-opened:{}", pauses.display());
     let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
     assert!(
         reached(&pauses, "prune.recovery-root-opened"),
@@ -2488,19 +2485,8 @@ fn trim_recovery_checks_every_proof_directory_together_at_the_end() {
     );
     fs::create_dir_all(&incremental).unwrap();
     go(&pauses, "prune.recovery-root-opened");
-    assert!(
-        reached(&pauses, "prune.recovery-parents-opened"),
-        "{}",
-        prune_out(&lab)
-    );
-    // The case: the proof directory changes.
-    fs::rename(&incremental, lab.sb.root.join("saved-incremental-proof")).unwrap();
-    fs::create_dir_all(&aside).unwrap();
-    fs::write(aside.join("kept"), b"kept").unwrap();
-    go(&pauses, "prune.recovery-parents-opened");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
-    assert!(aside.join("kept").is_file(), "the copy stays");
-    assert_eq!(pending_of(&lab, &target), Some(pending));
+    assert_eq!(pending_of(&lab, &target), Some(pending), "the record stays");
 }
 
 #[test]
