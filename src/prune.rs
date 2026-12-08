@@ -6887,15 +6887,19 @@ fn finish_one(
                         return false;
                     };
                     let placed = match at.strip_prefix(&entry.target) {
+                        // The path of the parent is read first, then the target
+                        // root that was opened.
                         Ok(rel) => lock_root.as_ref().is_ok_and(|root| {
                             root_ids.is_some()
                                 && target::ids(&entry.target) == root_ids
+                                && parent_still(at, dir)
                                 && ids_below(root, rel).is_ok_and(|ids| ids == own.ids)
                         }),
                         // The worktree directory: only when the target root did not
                         // open, or the target root is still the one that was opened.
                         Err(_) => {
                             at == entry.worktree
+                                && parent_still(at, dir)
                                 && match &lock_root {
                                     Ok(_) => {
                                         root_ids.is_some() && target::ids(&entry.target) == root_ids
@@ -6904,9 +6908,7 @@ fn finish_one(
                                 }
                         }
                     };
-                    placed
-                        && parent_still(at, dir)
-                        && missing.is_none_or(|name| matches!(dir.ids(name), Ok(None)))
+                    placed && missing.is_none_or(|name| matches!(dir.ids(name), Ok(None)))
                 };
                 found.iter().chain(&rejected).all(|(dir, _, _, aside)| {
                     aside
@@ -7043,16 +7045,35 @@ fn finish_one(
                         pacer.stop_reason()
                     ),
                 }
-            } else if errors.is_empty()
-                && found.iter().all(|(dir, _, _, _)| dir.sync().is_ok())
-                && gone_in.iter().all(|(dir, _, _)| dir.sync().is_ok())
+            } else if let Some(failed) = errors
+                .is_empty()
+                .then(|| {
+                    found
+                        .iter()
+                        .map(|(dir, _, _, _)| dir)
+                        .chain(gone_in.iter().map(|(dir, _, _)| dir))
+                        .find_map(|dir| dir.sync().err())
+                })
+                .flatten()
             {
+                let note = format!("a directory could not be synced: {failed}");
+                if freed > 0 {
+                    Outcome::Partial {
+                        bytes: freed,
+                        error: note,
+                    }
+                } else {
+                    Outcome::Failed { error: note }
+                }
+            } else if errors.is_empty() {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-record-clear");
                 // The clear runs the same check inside its own lease.
                 let refused = std::cell::Cell::new(false);
+                let changed = std::cell::Cell::new(false);
                 let cleared = clear_record(home, &entry.id, |p| {
                     if p != pending {
+                        changed.set(true);
                         return false;
                     }
                     let passed = all_bound(&removed_names);
@@ -7064,6 +7085,8 @@ fn finish_one(
                 // happen is never `Done`.
                 let stopped = if refused.get() {
                     Some("the target did not pass the last check".to_owned())
+                } else if changed.get() {
+                    Some("its record changed".to_owned())
                 } else {
                     match cleared {
                         Ok(None) => None,
@@ -7077,7 +7100,9 @@ fn finish_one(
                         bytes: freed,
                         error: note,
                     },
-                    Some(note) if refused.get() => Outcome::Skipped { reason: note },
+                    Some(note) if refused.get() || changed.get() => {
+                        Outcome::Skipped { reason: note }
+                    }
                     Some(note) => Outcome::Failed { error: note },
                 }
             } else if freed > 0 {
