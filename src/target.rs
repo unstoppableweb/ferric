@@ -561,6 +561,7 @@ pub fn record(
         let generation = previous.as_ref().map_or(0, |old| old.generation);
         // A pruner's record survives a build: a conflict stays a conflict, and
         // a leftover aside copy can still be finished from its record.
+        let was_conflict = previous.as_ref().is_some_and(|old| old.state == "conflict");
         let (reg_id, pending) = previous.map_or((None, None), |old| (old.reg_id, old.pending));
         let reg_id = match reg_id {
             Some(reg_id) => reg_id,
@@ -568,6 +569,7 @@ pub fn record(
         };
         let state = match &pending {
             Some(Pending::Conflict { .. }) => "conflict",
+            Some(Pending::Claiming { .. }) if was_conflict => "conflict",
             _ => "active",
         };
         let entry = Entry {
