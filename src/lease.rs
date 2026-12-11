@@ -365,15 +365,10 @@ fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
         match ancestor.canonicalize() {
             Ok(canonical) => {
                 let suffix = abs.strip_prefix(ancestor).unwrap_or_else(|_| Path::new(""));
-                let mut components = suffix.components();
-                let mut first_normal = None;
-                for component in &mut components {
+                let mut normal_parts = Vec::new();
+                for component in suffix.components() {
                     match component {
-                        Component::Normal(name) => {
-                            if first_normal.is_none() {
-                                first_normal = Some(name);
-                            }
-                        }
+                        Component::Normal(name) => normal_parts.push(name),
                         _ => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidInput,
@@ -382,7 +377,7 @@ fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
                         }
                     }
                 }
-                if let Some(first) = first_normal {
+                if let Some(&first) = normal_parts.first() {
                     let parent_dir = crate::fsat::Dir::open(&canonical)?;
                     match parent_dir.stat(first)? {
                         Some(stat) if stat.is_link => {
@@ -397,7 +392,11 @@ fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
                         None => {}
                     }
                 }
-                return Ok(canonical.join(suffix));
+                let mut normalized = canonical;
+                for name in normal_parts {
+                    normalized.push(name);
+                }
+                return Ok(normalized);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 ancestor = ancestor.parent().ok_or_else(|| {

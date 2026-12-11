@@ -2095,11 +2095,6 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
             ProbeState::Unknown,
             Some("capacity file does not exist".to_owned()),
         )
-    } else if !slots.is_empty() && slots.iter().all(|s| s.state == ProbeState::NoRecord) {
-        (
-            ProbeState::NoRecord,
-            Some("slot files do not exist".to_owned()),
-        )
     } else if missing_active_slot {
         (
             ProbeState::Unknown,
@@ -2107,6 +2102,11 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
         )
     } else if has_busy {
         (ProbeState::Busy, None)
+    } else if !slots.is_empty() && slots.iter().all(|s| s.state == ProbeState::NoRecord) {
+        (
+            ProbeState::NoRecord,
+            Some("slot files do not exist".to_owned()),
+        )
     } else {
         (ProbeState::Free, None)
     };

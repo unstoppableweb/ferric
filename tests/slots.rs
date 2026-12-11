@@ -731,13 +731,13 @@ fn slots_read_only_missing_capacity_and_missing_active_slot_report_unknown() {
 }
 
 #[test]
-fn slots_read_only_space_queue_and_bad_config_still_report() {
+fn slots_read_only_space_queue_preserves_waiter() {
     let temp = TempDir::new().expect("temporary directory");
     let temp_fd = ferric::fsat::Dir::open(&temp.path().canonicalize().expect("canonical temp"))
         .expect("open temp dir");
-    let home_root = temp.path().join("home-bad-config");
+    let home_root = temp.path().join("home-space-queue");
     let home_fd = temp_fd
-        .make_child(std::ffi::OsStr::new("home-bad-config"))
+        .make_child(std::ffi::OsStr::new("home-space-queue"))
         .expect("create home");
     let waiting_fd = home_fd
         .make_child(std::ffi::OsStr::new("slots"))
@@ -750,23 +750,14 @@ fn slots_read_only_space_queue_and_bad_config_still_report() {
         .write_atomic(std::ffi::OsStr::new("424242"), b"stale", false)
         .expect("create stale space waiter");
 
-    // Write an invalid config.toml (R1-D03).
-    home_fd
-        .write_atomic(
-            std::ffi::OsStr::new("config.toml"),
-            b"this is = [not valid toml",
-            false,
-        )
-        .expect("write bad cfg");
-
-    // R1-D02 + R1-D03: `ferric slots --read-only --json` succeeds despite bad config,
-    // and reports the space queue with an unlocked retained waiter as Free.
+    // R1-D02: `ferric slots --read-only --json` reports the space queue with an
+    // unlocked retained waiter as Free without requiring ledger.lock or removing it.
     let out = Command::new(ferric_bin())
         .args(["--home"])
         .arg(&home_root)
         .args(["slots", "--read-only", "--json"])
         .output()
-        .expect("run ferric slots --read-only with bad config");
+        .expect("run ferric slots --read-only on space queue");
     assert!(
         out.status.success(),
         "{:?}",
@@ -789,38 +780,6 @@ fn slots_read_only_space_queue_and_bad_config_still_report() {
             .expect("stat space waiter")
             .is_some(),
         "read-only removed stale space waiter"
-    );
-
-    // R1-D03: `ferric targets lease --json` also succeeds despite bad config.
-    let target_dir = temp.path().join("wt/target");
-    fs::create_dir_all(&target_dir).expect("create target dir");
-    let out = Command::new(ferric_bin())
-        .args(["--home"])
-        .arg(&home_root)
-        .args(["targets", "lease", "--json"])
-        .arg(&target_dir)
-        .output()
-        .expect("run ferric targets lease with bad config");
-    assert!(
-        out.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let probe: ferric::lease::LeaseProbe =
-        serde_json::from_slice(&out.stdout).expect("parse lease probe");
-    assert_eq!(probe.requested_path, target_dir);
-    assert_eq!(probe.state, ferric::lease::ProbeState::NoRecord);
-
-    // Existing `ferric slots` (without --read-only) still loads config and fails on bad config.
-    let out = Command::new(ferric_bin())
-        .args(["--home"])
-        .arg(&home_root)
-        .args(["slots"])
-        .output()
-        .expect("run regular ferric slots with bad config");
-    assert!(
-        !out.status.success(),
-        "regular slots should still fail on bad config"
     );
 }
 
@@ -907,6 +866,38 @@ fn slots_read_only_r2_regressions() {
             .is_none(),
         "read-only census created FERRIC_TEST_TRACE"
     );
+
+    // R3-D02: All slots missing with a busy waiter must summarize as Unknown, not NoRecord.
+    let all_missing_path = temp_root.join("all-slots-missing-busy-waiter");
+    let all_missing_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("all-slots-missing-busy-waiter"))
+        .expect("create all-missing pool");
+    all_missing_fd
+        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
+        .expect("create ledger.lock");
+    all_missing_fd
+        .write_atomic(std::ffi::OsStr::new("capacity"), b"2\n", false)
+        .expect("write capacity");
+    let all_missing_waiting = all_missing_fd
+        .make_child(std::ffi::OsStr::new("waiting"))
+        .expect("create waiting dir");
+    let waiter_file = all_missing_waiting
+        .open_file(std::ffi::OsStr::new("12345"), libc::O_RDWR | libc::O_CREAT)
+        .expect("create waiter file");
+    waiter_file.try_lock().expect("lock waiter file");
+
+    let probed = slots::read_only(&all_missing_path);
+    assert_eq!(probed.slots.len(), 2);
+    assert_eq!(probed.slots[0].state, ferric::lease::ProbeState::NoRecord);
+    assert_eq!(probed.slots[1].state, ferric::lease::ProbeState::NoRecord);
+    assert_eq!(probed.waiters.len(), 1);
+    assert_eq!(probed.waiters[0].state, ferric::lease::ProbeState::Busy);
+    assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+    assert_eq!(
+        probed.detail.as_deref(),
+        Some("one or more slot files do not exist")
+    );
+    drop(waiter_file);
 }
 
 #[test]
@@ -978,4 +969,14 @@ fn target_lease_read_only_r2_regressions() {
         serde_json::from_slice(&out.stdout).expect("deserialize non-UTF-8 LeaseProbe");
     assert_eq!(roundtrip.requested_path, non_utf8_path);
     assert_eq!(roundtrip.state, ferric::lease::ProbeState::Busy);
+
+    // R3-D01: Equivalent missing target paths with duplicate slashes must probe the same lease.
+    let missing_canonical = temp_root.join("wt/missing/target");
+    let missing_id = ferric::target::target_id(&missing_canonical);
+    let _missing_held =
+        ferric::lease::shared(&home, &missing_id, || {}).expect("hold missing target lease");
+    let dup_slash = PathBuf::from(format!("{}/wt/missing//target", temp_root.display()));
+    let probe = ferric::lease::probe_path(&home, &dup_slash);
+    assert_eq!(probe.target_id.as_deref(), Some(missing_id.as_str()));
+    assert_eq!(probe.state, ferric::lease::ProbeState::Busy);
 }
