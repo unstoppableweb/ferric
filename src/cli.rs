@@ -281,7 +281,19 @@ pub fn run() -> ExitCode {
     };
     let sweep_worker = matches!(cli.command, Command::PruneSweep)
         && std::env::var_os(crate::sweep::WORKER_ENV).is_some_and(|v| v == "1");
-    match Config::load(&home).and_then(|cfg| execute(&home, &cfg, cli.command)) {
+    let result = match cli.command {
+        Command::Slots {
+            json,
+            read_only: true,
+            ..
+        } => slots_read_only(&home, json),
+        Command::Targets {
+            json: parent_json,
+            action: Some(TargetsAction::Lease { json, target }),
+        } => target_lease_read_only(&home, &target, parent_json || json),
+        command => Config::load(&home).and_then(|cfg| execute(&home, &cfg, command)),
+    };
+    match result {
         Ok(code) => code,
         Err(error) => {
             if sweep_worker {
@@ -988,7 +1000,7 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
     for pool in Pool::ALL {
         pools.push(slots::read_only(&home.pool_dir(pool)));
     }
-    let space = slots::read_only(&home.slots_dir().join("space"));
+    let space = slots::read_only_wait_queue(&home.slots_dir().join("space"));
     if space.state != crate::lease::ProbeState::NoRecord {
         pools.push(space);
     }

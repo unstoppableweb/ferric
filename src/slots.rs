@@ -2043,34 +2043,9 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
 
     drop(ledger_guard);
 
-    let mut waiters = Vec::new();
-    match sub(&pool_dir, "waiting") {
-        Ok(Some(waiting_dir)) => match waiting_dir.names() {
-            Ok(mut names) => {
-                names.sort();
-                for name in names {
-                    if name.to_str().is_none_or(|n| n.starts_with('.')) {
-                        continue;
-                    }
-                    if let Some(probed) = probe_lock_file(&waiting_dir, &name) {
-                        waiters.push(ReadOnlyWaiter {
-                            name: name.to_string_lossy().into_owned(),
-                            state: probed.state,
-                            record_state: probed.record_state,
-                            record: probed.record,
-                            detail: probed.detail,
-                        });
-                    }
-                }
-            }
-            Err(error) => {
-                unknown_detail.get_or_insert_with(|| format!("waiting: {error}"));
-            }
-        },
-        Ok(None) => {}
-        Err(error) => {
-            unknown_detail.get_or_insert_with(|| format!("waiting: {error}"));
-        }
+    let (waiters, _, waiting_err) = probe_waiters(&pool_dir);
+    if let Some(error) = waiting_err {
+        unknown_detail.get_or_insert(error);
     }
 
     let has_unknown = unknown_detail.is_some()
@@ -2080,8 +2055,11 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
     let has_busy = slots.iter().any(|s| s.state == ProbeState::Busy)
         || claims.iter().any(|c| c.state == ProbeState::Busy)
         || waiters.iter().any(|w| w.state == ProbeState::Busy);
-    let is_empty =
-        capacity.is_none() && slots.is_empty() && claims.is_empty() && waiters.is_empty();
+    let is_empty = ledger_state == ProbeState::NoRecord
+        && capacity.is_none()
+        && slots.is_empty()
+        && claims.is_empty()
+        && waiters.is_empty();
     let missing_active_slot = slots
         .iter()
         .any(|s| !s.draining && s.state == ProbeState::NoRecord);
@@ -2099,6 +2077,11 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
         (
             ProbeState::Unknown,
             Some("ledger.lock does not exist".to_owned()),
+        )
+    } else if capacity.is_none() {
+        (
+            ProbeState::Unknown,
+            Some("capacity file does not exist".to_owned()),
         )
     } else if !slots.is_empty() && slots.iter().all(|s| s.state == ProbeState::NoRecord) {
         (
@@ -2121,6 +2104,94 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
         capacity,
         slots,
         claims,
+        waiters,
+        detail,
+    }
+}
+
+fn probe_waiters(pool_dir: &Dir) -> (Vec<ReadOnlyWaiter>, bool, Option<String>) {
+    let mut waiters = Vec::new();
+    match sub(pool_dir, "waiting") {
+        Ok(Some(waiting_dir)) => match waiting_dir.names() {
+            Ok(mut names) => {
+                names.sort();
+                for name in names {
+                    if name.to_str().is_none_or(|n| n.starts_with('.')) {
+                        continue;
+                    }
+                    if let Some(probed) = probe_lock_file(&waiting_dir, &name) {
+                        waiters.push(ReadOnlyWaiter {
+                            name: name.to_string_lossy().into_owned(),
+                            state: probed.state,
+                            record_state: probed.record_state,
+                            record: probed.record,
+                            detail: probed.detail,
+                        });
+                    }
+                }
+                (waiters, true, None)
+            }
+            Err(error) => (waiters, true, Some(format!("waiting: {error}"))),
+        },
+        Ok(None) => (waiters, false, None),
+        Err(error) => (waiters, false, Some(format!("waiting: {error}"))),
+    }
+}
+
+/// Probes a waiter-only queue (`slots/space`) read-only at one instant.
+/// Never creates files or removes stale waiter records, and does not require
+/// `capacity` or `ledger.lock`.
+#[must_use]
+pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
+    let pool_name = dir
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let empty = |state: ProbeState, detail: String| ReadOnlyPool {
+        pool: pool_name.clone(),
+        state,
+        ledger: ProbeState::NoRecord,
+        capacity: None,
+        slots: Vec::new(),
+        claims: Vec::new(),
+        waiters: Vec::new(),
+        detail: Some(detail),
+    };
+
+    let pool_dir = match pool(dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return empty(
+                ProbeState::NoRecord,
+                "pool directory does not exist".to_owned(),
+            );
+        }
+        Err(error) => return empty(ProbeState::Unknown, error.to_string()),
+    };
+
+    let (waiters, waiting_exists, unknown_detail) = probe_waiters(&pool_dir);
+    let has_unknown =
+        unknown_detail.is_some() || waiters.iter().any(|w| w.state == ProbeState::Unknown);
+    let has_busy = waiters.iter().any(|w| w.state == ProbeState::Busy);
+    let (state, detail) = if has_unknown {
+        (ProbeState::Unknown, unknown_detail)
+    } else if has_busy {
+        (ProbeState::Busy, None)
+    } else if !waiting_exists {
+        (
+            ProbeState::NoRecord,
+            Some("waiting directory does not exist".to_owned()),
+        )
+    } else {
+        (ProbeState::Free, None)
+    };
+
+    ReadOnlyPool {
+        pool: pool_name,
+        state,
+        ledger: ProbeState::NoRecord,
+        capacity: None,
+        slots: Vec::new(),
+        claims: Vec::new(),
         waiters,
         detail,
     }
