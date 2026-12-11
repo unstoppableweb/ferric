@@ -1001,7 +1001,9 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
         pools.push(slots::read_only(&home.pool_dir(pool)));
     }
     let space = slots::read_only_wait_queue(&home.slots_dir().join("space"));
-    if space.state != crate::lease::ProbeState::NoRecord {
+    if space.state != crate::lease::ProbeState::NoRecord
+        || space.ledger != crate::lease::ProbeState::NoRecord
+    {
         pools.push(space);
     }
     if json {

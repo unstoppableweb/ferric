@@ -1788,7 +1788,8 @@ struct FileProbe {
 }
 
 /// Probes one existing lock file read-only with a shared non-blocking `flock`.
-/// Returns `None` when the file is absent (`NotFound`).
+/// Returns `None` when the file is absent (`NotFound`). Masks job-control stops
+/// while the probe lock may be held so a suspended census cannot retain it.
 fn probe_lock_file(dir: &Dir, name: &OsStr) -> Option<FileProbe> {
     let file = match dir.open_existing(name, false) {
         Ok(Some(file)) => file,
@@ -1802,7 +1803,18 @@ fn probe_lock_file(dir: &Dir, name: &OsStr) -> Option<FileProbe> {
             });
         }
     };
-    Some(match try_probe(&file, false) {
+    let _mask = match block_job_control_guard() {
+        Ok(mask) => mask,
+        Err(error) => {
+            return Some(FileProbe {
+                state: ProbeState::Unknown,
+                record_state: None,
+                record: None,
+                detail: Some(error.to_string()),
+            });
+        }
+    };
+    let probed = match try_probe(&file, false) {
         Ok(true) => {
             let _ = file.unlock();
             FileProbe {
@@ -1827,7 +1839,9 @@ fn probe_lock_file(dir: &Dir, name: &OsStr) -> Option<FileProbe> {
             record: None,
             detail: Some(error.to_string()),
         },
-    })
+    };
+    drop(file);
+    Some(probed)
 }
 
 /// Non-tracing shared ledger guard for the read-only census: releases the
@@ -2174,10 +2188,10 @@ pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
     let pool_name = dir
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let empty = |state: ProbeState, detail: String| ReadOnlyPool {
+    let empty = |state: ProbeState, ledger: ProbeState, detail: String| ReadOnlyPool {
         pool: pool_name.clone(),
         state,
-        ledger: ProbeState::NoRecord,
+        ledger,
         capacity: None,
         slots: Vec::new(),
         claims: Vec::new(),
@@ -2190,10 +2204,11 @@ pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return empty(
                 ProbeState::NoRecord,
+                ProbeState::NoRecord,
                 "pool directory does not exist".to_owned(),
             );
         }
-        Err(error) => return empty(ProbeState::Unknown, error.to_string()),
+        Err(error) => return empty(ProbeState::Unknown, ProbeState::Unknown, error.to_string()),
     };
 
     let ledger = match pool_dir.open_existing(OsStr::new("ledger.lock"), false) {
@@ -2202,6 +2217,7 @@ pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
         Ok(Some(file)) => {
             let Ok(_mask) = block_job_control_guard() else {
                 return empty(
+                    ProbeState::Unknown,
                     ProbeState::Unknown,
                     "ledger.lock: cannot mask job-control signals".to_owned(),
                 );
