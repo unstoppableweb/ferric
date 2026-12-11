@@ -4749,18 +4749,33 @@ fn delete(
         Err(error) => return Outcome::Failed { error },
     };
     let copy = &copies[0];
+    let copy_dir = copy.dir.as_ref().expect("claim dir");
+    let ent = OsStr::new(CLAIM_ENTRY);
+    let bound = || {
+        parent_still(&plan.worktree, &w)
+            && matches!(w.ids(&copy.dir_name), Ok(Some((now, true))) if now == copy.claim_ids)
+            && matches!(copy_dir.ids(ent), Ok(Some((now, true))) if now == ids)
+    };
     drop((cargo_locks, kache, lease));
     // A checkout that appeared in T since the plan's deep walk (a `git
     // worktree add` or a clone into it) went aside with it: keep the copy
     // for a person. No build can reach the copy by name, so this walk
     // costs builds nothing.
     crate::fault::pause("prune.unlocked");
+    if !bound() {
+        return Outcome::Skipped {
+            reason: "the aside copy changed".to_owned(),
+        };
+    }
     if let Err(why) = walk_dir_for_git(copy.dir_copy.as_ref().expect("dir copy"), &copy.path) {
         return conflict_after_unlock(home, plan, &copy.path, &why);
     }
+    if !bound() {
+        return Outcome::Skipped {
+            reason: "the aside copy changed".to_owned(),
+        };
+    }
     // The copy is still the renamed directory (in W, by its descriptor).
-    let copy_dir = copy.dir.as_ref().expect("claim dir");
-    let ent = OsStr::new(CLAIM_ENTRY);
     let removed = match copy_dir.ids(ent) {
         Ok(Some((now, true))) if now == ids => copy_dir.remove_expected(ent, ids),
         Ok(_) => Err(io::Error::other(
@@ -6554,7 +6569,10 @@ pub fn finish_leftovers_paced(
                 .collect::<Vec<_>>()
                 .join(", ");
             Outcome::Skipped {
-                reason: format!("a removal claim stays for a person to reconcile: {locations}"),
+                reason: format!(
+                    "removal claim may still be active. Before reconciling it, check that no prune \
+                     is running and read the claim record again. Recorded paths: {locations}"
+                ),
             }
         } else if let Pending::Sweeping {
             held: Some(why), ..
@@ -6942,8 +6960,9 @@ fn finish_one(
             let copy = claim_copy.dir_copy.as_ref().expect("dir copy");
             let ent = OsStr::new(CLAIM_ENTRY);
             let bound = || {
-                matches!(claim_dir.ids(ent), Ok(Some((now, true))) if now == recorded)
-                    && parent_still(&entry.worktree, &w)
+                parent_still(&entry.worktree, &w)
+                    && matches!(w.ids(&claim_copy.dir_name), Ok(Some((now, true))) if now == claim_copy.claim_ids)
+                    && matches!(claim_dir.ids(ent), Ok(Some((now, true))) if now == recorded)
             };
             drop((kache, lease));
             crate::fault::pause("prune.whole-recovery-before-git");

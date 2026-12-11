@@ -4350,6 +4350,40 @@ fn whole_target_delete_keeps_a_replaced_claim_directory() {
 }
 
 #[test]
+fn whole_target_delete_stops_when_the_claim_directory_moves_aside() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-moved-claim-dir");
+    fs::create_dir(&pauses).unwrap();
+    let point = "prune.unlocked";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, point), "{}", prune_out(&lab));
+    let claim_dir = claimed_path(&lab, &target).parent().unwrap().to_path_buf();
+    let saved = lab.sb.root.join("moved-claim-dir");
+    fs::rename(&claim_dir, &saved).unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(saved.join("copy/debug").is_dir(), "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
 fn a_delete_that_fails_partway_still_runs_kache_gc() {
     let lab = lab(1);
     lab.build(0);

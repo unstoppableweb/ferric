@@ -162,7 +162,7 @@ Recovery deletes a `trimming` aside only if the copy matches the record and a bo
 
 ### Held removal claims
 
-Before an ordinary removal deletes a copy, ferric creates an owner-only claim directory on the same filesystem. Under the held lease, ferric writes a `claiming` record with both locations and their expected identities before the exclusive rename. ferric verifies the claimed entry by descriptor and syncs both parent directories before it releases the lease and deletes the copy. If a check, sync, or removal fails, ferric keeps the claim record with both paths. Recovery reports both locations in a held removal claim. It keeps the claim and its copies for a person to reconcile. While a claim is held, downgrade only to ferric revision `4337261` or later. A downgrade to an earlier revision is unsupported.
+Whole-target deletion and recovery of a `deleting` record use an owner-only claim directory on the same filesystem. While holding the lease, ferric records both paths and their expected identities in a `claiming` record before it renames the copy. It verifies the claimed copy by descriptor and syncs both parent directories before it releases the lease. A failed check, sync, or removal can leave the claim record. If a build takes the lease after removal, ferric can also leave the record. Recovery reports both paths and skips the claim. Before reconciling it by hand, check that no prune is running and read the record again. A later `ferric prune --apply` can finish ordinary trim recovery (`trimming`). While a claim is held, downgrade only to ferric revision `4337261` or later.
 
 ### Verify after the renames
 
@@ -214,7 +214,7 @@ ferric uses this order:
 Recovery of a leftover whole-target copy holds the lease and Kache's lock, but keeps no set of Cargo locks. Before it removes the copy, it syncs the worktree directory; if that fails, the copy and the record stay for a later pass. It probes each `.cargo-lock` of the copy one by one and lets each go at once, with no limit on their number. A lock that is gone, or is another file than the scanned one, fails the probe, and the copy stays for a later pass.
 
 If any check fails, ferric does not delete the copy. A rename that cannot be made durable counts as a failed check. It renames the copy back. If a target already exists at that name, ferric leaves the aside as a `conflict` for a person. A copy that is not the directory that ferric renamed, as checked just before the rename back, is not renamed back: it is left as a `conflict`, whatever else is wrong with it. It never deletes a conflict automatically.
-Only if all checks pass does ferric record `deleted` and release both locks. Before it deletes the copy, it checks the entire copy for `.git` again. Someone could have added a checkout after planning. If ferric finds `.git`, the copy stays as a `conflict`. ferric retries a failed conflict write.
+When the checks pass, ferric writes a `claiming` record, moves the copy into an owner-only claim directory, verifies it by descriptor, and syncs both parent directories. It then releases both locks. Ferric checks the recorded identities of the worktree, claim directory, and copy before and after it scans the copy for `.git`. If ferric finds `.git` and the identities still match, it keeps the copy and records a `conflict` with both claim paths. Ferric retries a failed conflict write.
 
 ferric leaves symlink items, such as a `.dSYM` link, out of the process scan. A symlink is never an executable or a cwd.
 
