@@ -9,7 +9,7 @@
 
 use std::ffi::{CStr, CString, OsStr, OsString};
 use std::io;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path};
 
@@ -22,6 +22,12 @@ pub(crate) static FAIL_NEXT_DIR_SYNC: std::sync::atomic::AtomicBool =
 /// An open directory, reached without following a symlink.
 #[derive(Debug)]
 pub struct Dir(OwnedFd);
+
+impl AsFd for Dir {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
 
 fn cstr(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes())

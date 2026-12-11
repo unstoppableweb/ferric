@@ -306,14 +306,14 @@ fn ferric_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ferric"))
 }
 
-fn symlink_fixture(dir: &Path, name: &str) {
+fn symlink_fixture(dir: &ferric::fsat::Dir, name: &str) {
     use std::ffi::CString;
-    use std::os::fd::AsRawFd as _;
+    use std::os::fd::{AsFd as _, AsRawFd as _};
 
-    let dir = fs::File::open(dir).expect("open fixture directory");
     let name = CString::new(name).expect("entry name has no NUL");
-    // SAFETY: the fixture directory is open and both names are valid C strings.
-    let result = unsafe { libc::symlinkat(c"unused".as_ptr(), dir.as_raw_fd(), name.as_ptr()) };
+    // SAFETY: `dir` is an open checked directory descriptor and both names are valid C strings.
+    let result =
+        unsafe { libc::symlinkat(c"unused".as_ptr(), dir.as_fd().as_raw_fd(), name.as_ptr()) };
     assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
 }
 
@@ -351,10 +351,16 @@ fn slots_read_only_does_not_create_rewrite_or_remove_state() {
 
     // Pool without ledger.lock and with a stale waiter file:
     // must not create ledger.lock or remove the stale waiter.
+    let temp_fd = ferric::fsat::Dir::open(&temp.path().canonicalize().expect("canonical temp"))
+        .expect("open temp dir");
     let home = temp.path().join("home-no-ledger");
-    let build_dir = home.join("slots/build");
-    fs::create_dir_all(build_dir.join("waiting")).expect("create pool dirs");
-    let build_fd = ferric::fsat::Dir::open_last(&build_dir).expect("open build dir");
+    let build_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("home-no-ledger"))
+        .expect("create home")
+        .make_child(std::ffi::OsStr::new("slots"))
+        .expect("create slots")
+        .make_child(std::ffi::OsStr::new("build"))
+        .expect("create build");
     build_fd
         .write_atomic(std::ffi::OsStr::new("capacity"), b"2\n", false)
         .expect("write capacity");
@@ -363,8 +369,8 @@ fn slots_read_only_does_not_create_rewrite_or_remove_state() {
         .expect("create slot-0");
     // slot-1 is intentionally missing.
     let waiting_fd = build_fd
-        .child_owned(std::ffi::OsStr::new("waiting"))
-        .expect("open waiting dir");
+        .make_child(std::ffi::OsStr::new("waiting"))
+        .expect("create waiting dir");
     waiting_fd
         .write_atomic(std::ffi::OsStr::new("999999"), b"stale", false)
         .expect("create stale waiter");
@@ -426,7 +432,7 @@ fn slots_read_only_does_not_create_rewrite_or_remove_state() {
     build2_fd
         .unlink(std::ffi::OsStr::new(&other_name))
         .expect("remove other slot");
-    symlink_fixture(&build2, &other_name);
+    symlink_fixture(&build2_fd, &other_name);
 
     let owner_before = build2_fd
         .read_text(std::ffi::OsStr::new("ledger.owner"))
@@ -591,7 +597,7 @@ fn target_lease_read_only_distinguishes_states_without_creating_files() {
     leases_fd
         .unlink(std::ffi::OsStr::new(&lease_name))
         .expect("remove lease file");
-    symlink_fixture(&home.leases_dir(), &lease_name);
+    symlink_fixture(&leases_fd, &lease_name);
     let probe = ferric::lease::probe_path(&home, &target_dir);
     assert_eq!(probe.state, ferric::lease::ProbeState::Unknown);
     leases_fd
@@ -627,12 +633,15 @@ fn target_lease_read_only_distinguishes_states_without_creating_files() {
 #[test]
 fn slots_read_only_absent_ledger_never_reports_free() {
     let temp = TempDir::new().expect("temporary directory");
+    let temp_root = temp.path().canonicalize().expect("canonical temp");
+    let temp_fd = ferric::fsat::Dir::open(&temp_root).expect("open temp dir");
 
     // Empty pool directory without ledger.lock reports no_record.
-    let empty_pool = temp.path().join("empty-build");
-    fs::create_dir(&empty_pool).expect("create empty pool dir");
+    let empty_pool = temp_root.join("empty-build");
+    let empty_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("empty-build"))
+        .expect("create empty pool dir");
     let probed = slots::read_only(&empty_pool);
-    let empty_fd = ferric::fsat::Dir::open_last(&empty_pool).expect("open empty pool");
     assert!(
         empty_fd
             .stat(std::ffi::OsStr::new("ledger.lock"))
@@ -643,9 +652,10 @@ fn slots_read_only_absent_ledger_never_reports_free() {
     assert_eq!(probed.state, ferric::lease::ProbeState::NoRecord);
 
     // Pool directory with unlocked slot records but no ledger.lock reports unknown, never free.
-    let unledgered_pool = temp.path().join("unledgered-build");
-    fs::create_dir(&unledgered_pool).expect("create unledgered pool dir");
-    let pool_fd = ferric::fsat::Dir::open_last(&unledgered_pool).expect("open unledgered pool");
+    let unledgered_pool = temp_root.join("unledgered-build");
+    let pool_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("unledgered-build"))
+        .expect("create unledgered pool dir");
     pool_fd
         .write_atomic(std::ffi::OsStr::new("capacity"), b"1\n", false)
         .expect("write capacity");
@@ -668,11 +678,14 @@ fn slots_read_only_absent_ledger_never_reports_free() {
 #[test]
 fn slots_read_only_missing_capacity_and_missing_active_slot_report_unknown() {
     let temp = TempDir::new().expect("temporary directory");
+    let temp_root = temp.path().canonicalize().expect("canonical temp");
+    let temp_fd = ferric::fsat::Dir::open(&temp_root).expect("open temp dir");
 
     // R1-D01: Interrupted setup with ledger.lock and slot-0, but no capacity file.
-    let no_cap_pool = temp.path().join("no-capacity");
-    fs::create_dir(&no_cap_pool).expect("create no-cap pool");
-    let no_cap_fd = ferric::fsat::Dir::open_last(&no_cap_pool).expect("open no-cap pool");
+    let no_cap_pool = temp_root.join("no-capacity");
+    let no_cap_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("no-capacity"))
+        .expect("create no-cap pool");
     no_cap_fd
         .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
         .expect("create ledger.lock");
@@ -691,10 +704,10 @@ fn slots_read_only_missing_capacity_and_missing_active_slot_report_unknown() {
     );
 
     // R1-D04: Unlocked ledger.lock, capacity 2, slot-0 present, slot-1 absent.
-    let missing_slot_pool = temp.path().join("missing-active-slot");
-    fs::create_dir(&missing_slot_pool).expect("create missing-slot pool");
-    let missing_fd =
-        ferric::fsat::Dir::open_last(&missing_slot_pool).expect("open missing-slot pool");
+    let missing_slot_pool = temp_root.join("missing-active-slot");
+    let missing_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("missing-active-slot"))
+        .expect("create missing-slot pool");
     missing_fd
         .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
         .expect("create ledger.lock");
@@ -720,16 +733,31 @@ fn slots_read_only_missing_capacity_and_missing_active_slot_report_unknown() {
 #[test]
 fn slots_read_only_space_queue_and_bad_config_still_report() {
     let temp = TempDir::new().expect("temporary directory");
+    let temp_fd = ferric::fsat::Dir::open(&temp.path().canonicalize().expect("canonical temp"))
+        .expect("open temp dir");
     let home_root = temp.path().join("home-bad-config");
-    let space_waiting = home_root.join("slots/space/waiting");
-    fs::create_dir_all(&space_waiting).expect("create space waiting dir");
-    let waiting_fd = ferric::fsat::Dir::open_last(&space_waiting).expect("open space waiting dir");
+    let home_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("home-bad-config"))
+        .expect("create home");
+    let waiting_fd = home_fd
+        .make_child(std::ffi::OsStr::new("slots"))
+        .expect("create slots")
+        .make_child(std::ffi::OsStr::new("space"))
+        .expect("create space")
+        .make_child(std::ffi::OsStr::new("waiting"))
+        .expect("create space waiting");
     waiting_fd
         .write_atomic(std::ffi::OsStr::new("424242"), b"stale", false)
         .expect("create stale space waiter");
 
     // Write an invalid config.toml (R1-D03).
-    fs::write(home_root.join("config.toml"), "this is = [not valid toml").expect("write bad cfg");
+    home_fd
+        .write_atomic(
+            std::ffi::OsStr::new("config.toml"),
+            b"this is = [not valid toml",
+            false,
+        )
+        .expect("write bad cfg");
 
     // R1-D02 + R1-D03: `ferric slots --read-only --json` succeeds despite bad config,
     // and reports the space queue with an unlocked retained waiter as Free.
@@ -794,4 +822,160 @@ fn slots_read_only_space_queue_and_bad_config_still_report() {
         !out.status.success(),
         "regular slots should still fail on bad config"
     );
+}
+
+#[test]
+fn slots_read_only_r2_regressions() {
+    use std::io::Write as _;
+
+    let temp = TempDir::new().expect("temporary directory");
+    let temp_root = temp.path().canonicalize().expect("canonical temp");
+    let temp_fd = ferric::fsat::Dir::open(&temp_root).expect("open temp dir");
+
+    // R2-D01: Busy slot must not mask a missing active slot in pool summary.
+    let incomplete_path = temp_root.join("busy-incomplete");
+    let incomplete_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("busy-incomplete"))
+        .expect("create busy-incomplete pool");
+    incomplete_fd
+        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
+        .expect("create ledger.lock");
+    incomplete_fd
+        .write_atomic(std::ffi::OsStr::new("capacity"), b"2\n", false)
+        .expect("write capacity");
+    let mut slot0 = incomplete_fd
+        .open_file(std::ffi::OsStr::new("slot-0"), libc::O_RDWR | libc::O_CREAT)
+        .expect("create slot-0");
+    slot0.try_lock().expect("lock slot-0");
+    // R2-D03: Truncated legacy JSON (`Decoded::Legacy(None)`) must report RecordState::Unknown.
+    slot0
+        .write_all(b"{\"pid\"")
+        .expect("write truncated legacy");
+    // slot-1 is intentionally absent.
+
+    let probed = slots::read_only(&incomplete_path);
+    assert_eq!(probed.slots.len(), 2);
+    assert_eq!(probed.slots[0].state, ferric::lease::ProbeState::Busy);
+    assert_eq!(
+        probed.slots[0].record_state,
+        Some(slots::RecordState::Unknown)
+    );
+    assert_eq!(probed.slots[1].state, ferric::lease::ProbeState::NoRecord);
+    assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+    assert_eq!(
+        probed.detail.as_deref(),
+        Some("one or more slot files do not exist")
+    );
+    drop(slot0);
+
+    // R2-D05: Read-only slot census must not create or append to FERRIC_TEST_TRACE.
+    let trace_home = temp_root.join("trace-home");
+    let trace_home_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("trace-home"))
+        .expect("create trace home");
+    let trace_build_fd = trace_home_fd
+        .make_child(std::ffi::OsStr::new("slots"))
+        .expect("create slots")
+        .make_child(std::ffi::OsStr::new("build"))
+        .expect("create build");
+    trace_build_fd
+        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
+        .expect("create ledger.lock");
+    trace_build_fd
+        .write_atomic(std::ffi::OsStr::new("capacity"), b"1\n", false)
+        .expect("write capacity");
+    trace_build_fd
+        .write_atomic(std::ffi::OsStr::new("slot-0"), b"", false)
+        .expect("create slot-0");
+    let trace_file = temp_root.join("readonly-trace.log");
+    let out = Command::new(ferric_bin())
+        .args(["--home"])
+        .arg(&trace_home)
+        .args(["slots", "--read-only", "--json"])
+        .env("FERRIC_TEST_TRACE", &trace_file)
+        .output()
+        .expect("run ferric slots --read-only with trace env");
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        temp_fd
+            .stat(std::ffi::OsStr::new("readonly-trace.log"))
+            .expect("stat trace file")
+            .is_none(),
+        "read-only census created FERRIC_TEST_TRACE"
+    );
+}
+
+#[test]
+fn target_lease_read_only_r2_regressions() {
+    use std::ffi::{CString, OsString};
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+
+    let temp = TempDir::new().expect("temporary directory");
+    let temp_root = temp.path().canonicalize().expect("canonical temp");
+    let temp_fd = ferric::fsat::Dir::open(&temp_root).expect("open temp dir");
+    let home_root = temp_root.join("lease-home");
+    let _home_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("lease-home"))
+        .expect("create lease home");
+    let home = ferric::home::Home::at(&home_root);
+
+    // R2-D02: Dangling target symlink alias must report Unknown, not NoRecord.
+    let wt_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("wt"))
+        .expect("create wt dir");
+    let alias_target = CString::new("missing-target").expect("no NUL");
+    let alias_name = CString::new("alias").expect("no NUL");
+    // SAFETY: `wt_fd` is an open checked directory descriptor and both strings are valid C strings.
+    assert_eq!(
+        unsafe {
+            libc::symlinkat(
+                alias_target.as_ptr(),
+                wt_fd.as_fd().as_raw_fd(),
+                alias_name.as_ptr(),
+            )
+        },
+        0,
+        "{}",
+        std::io::Error::last_os_error()
+    );
+    let alias_path = temp_root.join("wt/alias");
+    let probe = ferric::lease::probe_path(&home, &alias_path);
+    assert_eq!(probe.state, ferric::lease::ProbeState::Unknown);
+
+    // R2-D04: Non-UTF-8 Unix target path serializes to JSON with explicit representation
+    // while hashing the original raw path bytes for target_id.
+    let mut raw_bytes = temp_root.as_os_str().as_bytes().to_vec();
+    raw_bytes.extend_from_slice(b"/wt/target-\xff");
+    let non_utf8_path = PathBuf::from(OsString::from_vec(raw_bytes));
+    let expected_id = ferric::target::target_id(&non_utf8_path);
+    let _held = ferric::lease::shared(&home, &expected_id, || {}).expect("hold shared lease");
+
+    let out = Command::new(ferric_bin())
+        .args(["--home"])
+        .arg(&home_root)
+        .args(["targets", "lease", "--json"])
+        .arg(&non_utf8_path)
+        .output()
+        .expect("run ferric targets lease --json on non-UTF-8 path");
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw_json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse lease json value");
+    assert_eq!(raw_json["state"], "busy");
+    assert_eq!(raw_json["target_id"], expected_id);
+    assert_eq!(raw_json["requested_path"]["encoding"], "unix_bytes_hex");
+    assert!(raw_json["requested_path"]["bytes_hex"].is_string());
+    assert!(raw_json["requested_path"]["lossy"].is_string());
+    let roundtrip: ferric::lease::LeaseProbe =
+        serde_json::from_slice(&out.stdout).expect("deserialize non-UTF-8 LeaseProbe");
+    assert_eq!(roundtrip.requested_path, non_utf8_path);
+    assert_eq!(roundtrip.state, ferric::lease::ProbeState::Busy);
 }

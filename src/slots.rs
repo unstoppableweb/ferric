@@ -1761,8 +1761,8 @@ fn classify_record(decoded: Decoded) -> (RecordState, Option<Entry>) {
     match decoded {
         Decoded::Valid(entry) => (RecordState::Valid, Some(entry)),
         Decoded::Empty => (RecordState::NoRecord, None),
-        Decoded::Legacy(_) => (RecordState::Legacy, None),
-        Decoded::Torn => (RecordState::Unknown, None),
+        Decoded::Legacy(Some(_)) => (RecordState::Legacy, None),
+        Decoded::Legacy(None) | Decoded::Torn => (RecordState::Unknown, None),
     }
 }
 
@@ -1816,10 +1816,24 @@ fn probe_lock_file(dir: &Dir, name: &OsStr) -> Option<FileProbe> {
     })
 }
 
+/// Non-tracing shared ledger guard for the read-only census: releases the
+/// lock and restores the signal mask without writing to `FERRIC_TEST_TRACE`.
+struct ReadOnlyLedger {
+    file: File,
+    mask: libc::sigset_t,
+}
+
+impl Drop for ReadOnlyLedger {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        restore_mask(&self.mask);
+    }
+}
+
 fn shared_ledger_readonly(
     pool_dir: &Dir,
     wait: Duration,
-) -> (ProbeState, Option<Ledger>, Option<String>) {
+) -> (ProbeState, Option<ReadOnlyLedger>, Option<String>) {
     let file = match pool_dir.open_existing(OsStr::new("ledger.lock"), false) {
         Ok(Some(file)) => file,
         Ok(None) => return (ProbeState::NoRecord, None, None),
@@ -1844,7 +1858,7 @@ fn shared_ledger_readonly(
     let deadline = Instant::now() + wait.min(ledger_wait());
     loop {
         match file.try_lock_shared() {
-            Ok(()) => return (ProbeState::Free, Some(Ledger { file, mask }), None),
+            Ok(()) => return (ProbeState::Free, Some(ReadOnlyLedger { file, mask }), None),
             Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -2066,8 +2080,6 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
 
     let (state, detail) = if has_unknown {
         (ProbeState::Unknown, unknown_detail)
-    } else if has_busy {
-        (ProbeState::Busy, None)
     } else if is_empty {
         (
             ProbeState::NoRecord,
@@ -2093,6 +2105,8 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
             ProbeState::Unknown,
             Some("one or more slot files do not exist".to_owned()),
         )
+    } else if has_busy {
+        (ProbeState::Busy, None)
     } else {
         (ProbeState::Free, None)
     };

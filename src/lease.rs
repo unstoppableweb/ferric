@@ -52,21 +52,147 @@ impl ProbeState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseProbe {
     /// The target path requested by the caller.
+    #[serde(with = "json_path")]
     pub requested_path: PathBuf,
     /// The resolved target path used to compute `target_id`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "json_opt_path",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub resolved_path: Option<PathBuf>,
     /// The target registry id for `resolved_path`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_id: Option<String>,
     /// The expected lease lock file path.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        with = "json_opt_path",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub lease_path: Option<PathBuf>,
     /// Probe state at this instant.
     pub state: ProbeState,
     /// Reason when `state` is `no_record` or `unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// JSON-safe serialization for `PathBuf`: valid UTF-8 paths serialize as plain
+/// strings; non-UTF-8 Unix paths serialize as an object reporting the
+/// `unix_bytes_hex` representation alongside lossy text.
+mod json_path {
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct NonUtf8Path {
+        encoding: String,
+        lossy: String,
+        bytes_hex: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Utf8(String),
+        Encoded(NonUtf8Path),
+    }
+
+    pub fn serialize<S>(path: &Path, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if let Some(text) = path.to_str() {
+            return serializer.serialize_str(text);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let bytes = path.as_os_str().as_bytes();
+            let mut bytes_hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut bytes_hex, "{byte:02x}");
+            }
+            NonUtf8Path {
+                encoding: "unix_bytes_hex".to_owned(),
+                lossy: path.to_string_lossy().into_owned(),
+                bytes_hex,
+            }
+            .serialize(serializer)
+        }
+        #[cfg(not(unix))]
+        {
+            serializer.serialize_str(&path.to_string_lossy())
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Repr::deserialize(deserializer)? {
+            Repr::Utf8(text) => Ok(PathBuf::from(text)),
+            Repr::Encoded(encoded) => {
+                if encoded.encoding != "unix_bytes_hex" {
+                    return Err(serde::de::Error::custom(format!(
+                        "unsupported path encoding {:?}",
+                        encoded.encoding
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::ffi::OsString;
+                    use std::os::unix::ffi::OsStringExt as _;
+                    let hex = encoded.bytes_hex.as_bytes();
+                    let (pairs, remainder) = hex.as_chunks::<2>();
+                    if !remainder.is_empty() {
+                        return Err(serde::de::Error::custom("odd hex byte length"));
+                    }
+                    let mut bytes = Vec::with_capacity(pairs.len());
+                    for pair in pairs {
+                        let text = std::str::from_utf8(pair)
+                            .map_err(|_| serde::de::Error::custom("invalid hex"))?;
+                        let byte = u8::from_str_radix(text, 16)
+                            .map_err(|_| serde::de::Error::custom("invalid hex"))?;
+                        bytes.push(byte);
+                    }
+                    Ok(PathBuf::from(OsString::from_vec(bytes)))
+                }
+                #[cfg(not(unix))]
+                {
+                    Ok(PathBuf::from(encoded.lossy))
+                }
+            }
+        }
+    }
+}
+
+mod json_opt_path {
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(path: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match path {
+            Some(path) => super::json_path::serialize(path, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Helper(#[serde(with = "super::json_path")] PathBuf);
+        Option::<Helper>::deserialize(deserializer).map(|opt| opt.map(|h| h.0))
+    }
 }
 
 /// The lease file of the target with registry id `id`.
@@ -239,14 +365,37 @@ fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
         match ancestor.canonicalize() {
             Ok(canonical) => {
                 let suffix = abs.strip_prefix(ancestor).unwrap_or_else(|_| Path::new(""));
-                if suffix
-                    .components()
-                    .any(|component| !matches!(component, Component::Normal(_)))
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "path has `.` or `..` in a missing component",
-                    ));
+                let mut components = suffix.components();
+                let mut first_normal = None;
+                for component in &mut components {
+                    match component {
+                        Component::Normal(name) => {
+                            if first_normal.is_none() {
+                                first_normal = Some(name);
+                            }
+                        }
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "path has `.` or `..` in a missing component",
+                            ));
+                        }
+                    }
+                }
+                if let Some(first) = first_normal {
+                    let parent_dir = crate::fsat::Dir::open(&canonical)?;
+                    match parent_dir.stat(first)? {
+                        Some(stat) if stat.is_link => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "path contains an unresolved symlink",
+                            ));
+                        }
+                        Some(_) => {
+                            return Err(io::Error::other("path changed during resolution"));
+                        }
+                        None => {}
+                    }
                 }
                 return Ok(canonical.join(suffix));
             }
