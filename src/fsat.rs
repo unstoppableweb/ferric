@@ -332,8 +332,12 @@ impl Dir {
     /// # Errors
     ///
     /// The rename failed, `to` exists, or this OS has no exclusive rename.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        self.rename_new_into(from, self, to)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn rename_new_into(&self, from: &OsStr, dir: &Dir, to: &OsStr) -> io::Result<()> {
         let (from, to) = (single(from)?, single(to)?);
         #[cfg(target_os = "macos")]
         // SAFETY: valid descriptors and C strings.
@@ -341,7 +345,7 @@ impl Dir {
             libc::renameatx_np(
                 self.fd(),
                 from.as_ptr(),
-                self.fd(),
+                dir.fd(),
                 to.as_ptr(),
                 libc::RENAME_EXCL,
             )
@@ -352,7 +356,7 @@ impl Dir {
             libc::renameat2(
                 self.fd(),
                 from.as_ptr(),
-                self.fd(),
+                dir.fd(),
                 to.as_ptr(),
                 libc::RENAME_NOREPLACE,
             )
@@ -363,14 +367,9 @@ impl Dir {
         Ok(())
     }
 
-    /// [`Dir::rename_new`] on an OS without an exclusive rename: refused.
-    ///
-    /// # Errors
-    ///
-    /// Always `Unsupported`.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
-        let _ = (from, to);
+    pub(crate) fn rename_new_into(&self, from: &OsStr, dir: &Dir, to: &OsStr) -> io::Result<()> {
+        let _ = (from, dir, to);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no exclusive rename on this OS",
@@ -463,6 +462,7 @@ impl Dir {
             }
             child.empty(step.as_deref_mut(), unlinked)?;
             let c = single(name)?;
+            crate::fault::pause("fsat.before-final-rmdir");
             // An empty directory only: if `name` changed to another one, it
             // is not empty, and nothing is removed.
             // SAFETY: a valid descriptor and C string.

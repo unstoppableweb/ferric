@@ -143,12 +143,34 @@ pub enum Pending {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         causes: Vec<String>,
     },
+    /// A removal pass holds these claims. Recovery leaves them for a person.
+    Claiming {
+        /// The prior record also names copies outside the claims.
+        previous: Box<Pending>,
+        /// Both locations and the identities checked by the pass.
+        claims: Vec<RemovalClaim>,
+    },
     /// An in-use aside copy couldn't be renamed back, because `T` exists
     /// again. It is never deleted automatically.
     Conflict {
         /// Where the aside copy is.
         aside: PathBuf,
     },
+}
+
+/// The recorded locations and identities of one removal claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalClaim {
+    /// The path before the claim.
+    pub aside: PathBuf,
+    /// The path in the private claim directory.
+    pub claimed: PathBuf,
+    /// The copy's device and inode.
+    pub ids: (u64, u64),
+    /// The aside parent's device and inode.
+    pub parent_ids: (u64, u64),
+    /// The claim directory's device and inode.
+    pub claim_ids: (u64, u64),
 }
 
 /// Why a target is refused (exit 87).

@@ -13,7 +13,7 @@
 //!   from the registry's durable record**: never a directory that merely
 //!   has a matching name.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -26,7 +26,7 @@ use crate::config::Config;
 use crate::hints::{Hints, State};
 use crate::home::Home;
 use crate::pace::{Limits, Pacer};
-use crate::target::{self, Entry, Pending};
+use crate::target::{self, Entry, Pending, RemovalClaim};
 
 /// Answers whether a process uses a path under `roots`: its executable, or
 /// (with the flag) its cwd. `Some(why)`: in use, or can't tell.
@@ -655,14 +655,6 @@ fn managed(
     Ok(evidence)
 }
 
-/// Fails if a `.git` exists anywhere under `t`, or if the walk can't be
-/// completed (an unreadable directory, too many entries): fail closed.
-/// Never follows a symlink.
-fn walk_for_git(t: &Path) -> Result<(), String> {
-    let root = crate::fsat::Dir::open(t).map_err(|e| format!("walk {}: {e}", t.display()))?;
-    walk_dir_for_git(&root, t)
-}
-
 /// The most directories that the deep walk keeps open at once (its depth).
 const WALK_DEPTH: usize = 160;
 
@@ -679,10 +671,10 @@ fn walk_limit() -> usize {
     WALK_LIMIT
 }
 
-/// [`walk_for_git`] through the open directory `root` (`shown` is its path
-/// for messages): every directory below it is opened through its parent's
-/// descriptor, never by path. Only the directories on the current path stay
-/// open, and no more than [`WALK_DEPTH`] of them.
+/// Fails if a `.git` exists anywhere under the open directory `root` (`shown`
+/// is its path for messages): every directory below it is opened through its
+/// parent's descriptor, never by path. Only the directories on the current path
+/// stay open, and no more than [`WALK_DEPTH`] of them.
 fn walk_dir_for_git(root: &crate::fsat::Dir, shown: &Path) -> Result<(), String> {
     struct Frame {
         dir: Option<crate::fsat::Dir>,
@@ -4489,6 +4481,16 @@ fn aside_in_use(
             )));
         }
     };
+    check_aside_use(&dir, aside, in_use, work, held)
+}
+
+fn check_aside_use(
+    dir: &crate::fsat::Dir,
+    aside: &Path,
+    in_use: InUse<'_>,
+    work: &mut Work,
+    held: Option<&[CargoLock]>,
+) -> Option<AsideVeto> {
     let ours = AsideVeto::Ours;
     // A test pause point.
     crate::fault::pause("prune.aside-identity-checked");
@@ -4501,8 +4503,8 @@ fn aside_in_use(
         }
     }
     let locks = match held {
-        Some(held) => verify_cargo_locks(&dir, work, held),
-        None => match cargo_lock_probe(&dir, work) {
+        Some(held) => verify_cargo_locks(dir, work, held),
+        None => match cargo_lock_probe(dir, work) {
             Ok(false) => Ok(()),
             Ok(true) => return Some(ours("a cargo holds its .cargo-lock".to_owned())),
             Err(error) => Err(error),
@@ -4740,39 +4742,37 @@ fn delete(
     }
     // 4.5: unused: record `deleted` (the aside record stays until the copy
     // is gone), and only then release the locks and delete the copy.
-    entry.state = "deleted".to_owned();
-    if let Err(error) = target::write_atomic_json(&registry, entry) {
-        return Outcome::Failed {
-            error: format!("record the deletion: {error}"),
-        };
-    }
+    let previous = entry.pending.clone().expect("delete record");
+    let spec = [ClaimSpec(&w, &aside, ids, true)];
+    let (claiming, copies) = match claim_copies(home, entry, Some("deleted"), &previous, &spec) {
+        Ok(claimed) => claimed,
+        Err(error) => return Outcome::Failed { error },
+    };
+    let copy = &copies[0];
     drop((cargo_locks, kache, lease));
     // A checkout that appeared in T since the plan's deep walk (a `git
     // worktree add` or a clone into it) went aside with it: keep the copy
     // for a person. No build can reach the copy by name, so this walk
     // costs builds nothing.
     crate::fault::pause("prune.unlocked");
-    if let Err(why) = walk_for_git(&aside) {
-        return conflict_after_unlock(home, plan, &aside, &why);
+    if let Err(why) = walk_dir_for_git(copy.dir_copy.as_ref().expect("dir copy"), &copy.path) {
+        return conflict_after_unlock(home, plan, &copy.path, &why);
     }
     // The copy is still the renamed directory (in W, by its descriptor).
-    let removed = match w.ids(&aside_name) {
-        Ok(Some((now, true))) if now == ids => w.remove_expected(&aside_name, ids),
+    let ent = OsStr::new(CLAIM_ENTRY);
+    let removed = match copy.dir.ids(ent) {
+        Ok(Some((now, true))) if now == ids => copy.dir.remove_expected(ent, ids),
         Ok(_) => Err(io::Error::other(
             "the aside copy isn't the renamed directory",
         )),
         Err(error) => Err(error),
     };
-    let outcome = match removed {
+    let outcome = match removed.and_then(|()| w.remove_dir(&copy.dir_name)) {
         Ok(()) => {
             // The removal reaches the disk before the record goes. If the
             // sync fails, the record stays and the next pass clears it.
             if w.sync().is_ok() {
-                clear_pending(
-                    home,
-                    &plan.id,
-                    |p| matches!(p, Pending::Deleting { aside: a, .. } if *a == aside),
-                );
+                clear_pending(home, &plan.id, |p| *p == claiming);
             }
             Outcome::Done { bytes: plan.bytes }
         }
@@ -4780,7 +4780,7 @@ fn delete(
         // bound), so `kache gc` runs.
         Err(error) => Outcome::Partial {
             bytes: plan.bytes,
-            error: format!("delete {}: {error}", aside.display()),
+            error: format!("delete {}: {error}", copy.path.display()),
         },
     };
     emit_action(home, plan, "delete", &plan.target, plan.bytes, &outcome);
@@ -4850,7 +4850,9 @@ fn record_conflict(home: &Home, id: &str, aside: &Path) -> bool {
     let Some(mut entry) = target::entry(home, id) else {
         return false;
     };
-    if !matches!(&entry.pending, Some(Pending::Deleting { aside: a, .. }) if a == aside) {
+    if !matches!(&entry.pending, Some(Pending::Deleting { aside: a, .. }) if a == aside)
+        && !matches!(&entry.pending, Some(Pending::Claiming { claims, .. }) if claims.iter().any(|c| c.claimed == aside || c.aside == aside))
+    {
         return false;
     }
     entry.state = "conflict".to_owned();
@@ -4893,7 +4895,7 @@ enum ClearFailure {
 impl ClearFailure {
     fn note(self, pending: &Pending) -> String {
         let sweeping = matches!(pending, Pending::Sweeping { .. });
-        let recovery = if sweeping {
+        let recovery = if sweeping || matches!(pending, Pending::Claiming { .. }) {
             "leaves it"
         } else {
             "checks it again"
@@ -4912,6 +4914,10 @@ impl ClearFailure {
             ),
             Self::ParentSyncFailed if sweeping => format!(
                 "a parent directory could not be synced after deletion; the sweeping record may \
+                 remain, and recovery leaves it. {CLEAR_DOC}"
+            ),
+            Self::ParentSyncFailed if matches!(pending, Pending::Claiming { .. }) => format!(
+                "a parent directory could not be synced after deletion; the removal claim may \
                  remain, and recovery leaves it. {CLEAR_DOC}"
             ),
             Self::ParentSyncFailed => format!(
@@ -4961,6 +4967,10 @@ fn clear_record(
                 }
                 .to_owned();
             }
+            ("deleting", Some(Pending::Claiming { previous, .. })) => {
+                let same = matches!(*previous, Pending::Deleting { dev, ino, .. } if target::ids(&entry.target) == Some((dev, ino)));
+                entry.state = if same { "active" } else { "deleted" }.to_owned();
+            }
             _ => {}
         }
         let registry = home.targets_dir().join(format!("{id}.json"));
@@ -4972,6 +4982,9 @@ fn clear_record(
                 "a later pass finishes it (its asides are gone)".to_owned()
             }
             Some(Pending::Sweeping { .. }) => sweeping_clear_note(&before.target),
+            Some(Pending::Claiming { .. }) => {
+                format!("recovery leaves the removal claim; to clear it, {hint}")
+            }
             _ => format!("to clear it, {hint}"),
         };
         return Ok(match write_tries(&registry, "W4", &before, &entry) {
@@ -5002,6 +5015,129 @@ fn clear_record(
         });
     }
     Ok(None)
+}
+
+const CLAIM_ENTRY: &str = "copy";
+
+struct ClaimSpec<'a>(&'a crate::fsat::Dir, &'a Path, (u64, u64), bool);
+
+struct ClaimedCopy {
+    dir_name: OsString,
+    dir: crate::fsat::Dir,
+    path: PathBuf,
+    dir_copy: Option<crate::fsat::Dir>,
+}
+
+fn claim_copies(
+    home: &Home,
+    before: &Entry,
+    state: Option<&str>,
+    previous: &Pending,
+    specs: &[ClaimSpec<'_>],
+) -> Result<(Pending, Vec<ClaimedCopy>), String> {
+    let ok = |d: &crate::fsat::Dir, n: &OsStr, ids, dir: bool| matches!(d.ids(n), Ok(Some((now, is_dir))) if now == ids && (!dir || is_dir));
+    let stage = |s: &ClaimSpec<'_>| -> Result<_, String> {
+        let (Some(pp), Some(an)) = (s.1.parent(), s.1.file_name()) else {
+            return Err("the aside has no parent or name".to_owned());
+        };
+        let p_ids = s.0.self_stat().map_err(|e| format!("parent: {e}"))?.ids;
+        let name = OsString::from(format!(
+            ".ferric-claim-{}",
+            crate::fsat::random_hex().map_err(|e| format!("claim name: {e}"))?
+        ));
+        let dir =
+            s.0.make_new_child(&name, 0o700)
+                .map_err(|e| format!("claim dir: {e}"))?;
+        let claim_ids = match dir.self_stat() {
+            Ok(st) if st.ids.0 == p_ids.0 && ok(s.0, an, s.2, s.3) => st.ids,
+            _ => {
+                let _ = s.0.remove_dir(&name);
+                return Err("the aside copy or claim directory changed".to_owned());
+            }
+        };
+        let claim = RemovalClaim {
+            aside: s.1.to_path_buf(),
+            claimed: pp.join(&name).join(CLAIM_ENTRY),
+            ids: s.2,
+            parent_ids: p_ids,
+            claim_ids,
+        };
+        Ok((name, dir, claim, an.to_os_string()))
+    };
+    let mut staged = Vec::with_capacity(specs.len());
+    for s in specs {
+        match stage(s) {
+            Ok(item) => staged.push(item),
+            Err(e) => {
+                for (s, (name, _, _, _)) in specs.iter().zip(&staged) {
+                    let _ = s.0.remove_dir(name);
+                }
+                return Err(e);
+            }
+        }
+    }
+    let record = Pending::Claiming {
+        previous: Box::new(previous.clone()),
+        claims: staged.iter().map(|(_, _, c, _)| c.clone()).collect(),
+    };
+    let mut next = before.clone();
+    next.state = state.map_or_else(|| before.state.clone(), str::to_owned);
+    next.pending = Some(record.clone());
+    let registry = home.targets_dir().join(format!("{}.json", before.id));
+    if let Err(failed) = target::write_observed(&registry, "claim", before, &next) {
+        if matches!(failed.observed, target::Observed::Old) {
+            for (s, (name, _, _, _)) in specs.iter().zip(&staged) {
+                let _ = s.0.remove_dir(name);
+            }
+        }
+        return Err(format!("record the removal claim: {}", failed.error));
+    }
+    crate::fault::pause("prune.claim-recorded");
+    let ent = OsStr::new(CLAIM_ENTRY);
+    for (s, (_, dir, c, an)) in specs.iter().zip(&staged) {
+        if !ok(s.0, an, c.ids, s.3) {
+            return Err("the aside copy changed before the claim rename".to_owned());
+        }
+        s.0.rename_new_into(an, dir, ent)
+            .map_err(|e| format!("claim {}: {e}", c.aside.display()))?;
+    }
+    crate::fault::pause("prune.claim-renamed");
+    let mut copies = Vec::with_capacity(staged.len());
+    for (s, (dir_name, dir, c, _)) in specs.iter().zip(staged) {
+        if !dir.self_stat().is_ok_and(|x| x.ids == c.claim_ids)
+            || !s.0.self_stat().is_ok_and(|x| x.ids == c.parent_ids)
+        {
+            return Err("the claim directory changed".to_owned());
+        }
+        let is_dir = match dir.ids(ent) {
+            Ok(Some((now, is_dir))) if now == c.ids && (!s.3 || is_dir) => is_dir,
+            _ => return Err("the claimed copy changed".to_owned()),
+        };
+        let copy = is_dir
+            .then(|| {
+                let d = dir
+                    .child(ent)
+                    .map_err(|e| format!("open claimed copy: {e}"))?;
+                d.self_stat()
+                    .is_ok_and(|x| x.ids == c.ids)
+                    .then_some(d)
+                    .ok_or_else(|| "the claimed copy changed".to_owned())
+            })
+            .transpose()?;
+        if crate::fault::active("claim-sync-error") {
+            return Err("a directory could not be synced: injected claim sync error".to_owned());
+        }
+        dir.sync()
+            .and_then(|()| s.0.sync())
+            .map_err(|e| format!("a directory could not be synced: {e}"))?;
+        copies.push(ClaimedCopy {
+            dir_name,
+            dir,
+            path: c.claimed,
+            dir_copy: copy,
+        });
+    }
+    Ok((record, copies))
 }
 
 /// Deletes the aside `name` in `dir` (the entry `ids`), each file counted
@@ -5132,6 +5268,7 @@ fn describe_record(entry: &Entry) -> String {
             format!("a sweeping record with a held reason ({why})")
         }
         Some(Pending::Sweeping { held: None, .. }) => "the sweeping record".to_owned(),
+        Some(Pending::Claiming { .. }) => "the removal claim record".to_owned(),
         Some(_) => "a pending record".to_owned(),
         None => "an active entry with no record".to_owned(),
     }
@@ -6112,27 +6249,76 @@ fn trim(
         }
     }
     crate::fault::pause("prune.trim-promoted");
+    let mut active_record = cleared.clone();
+    let mut claimed_copies: Vec<Option<ClaimedCopy>> = (0..renamed.len()).map(|_| None).collect();
+    // Items that the lookup refused before any delete started: nothing is gone.
+    let mut refused: Vec<(&Item, String)> = Vec::new();
+    let ordinary_trim = matches!(record, Pending::Trimming { .. });
+    if ordinary_trim && !renamed.is_empty() {
+        let mut asides = Vec::new();
+        for (idx, m) in renamed.iter().enumerate() {
+            match m.dir.ids(&m.aside) {
+                Ok(Some((now, _))) if Some(now) == m.item.ids => asides.push((
+                    idx,
+                    m.item.path.parent().unwrap_or(&plan.target).join(&m.aside),
+                    now,
+                )),
+                Ok(_) => refused.push((m.item, "the aside isn't the renamed entry".to_owned())),
+                Err(error) => {
+                    refused.push((m.item, format!("the aside can't be checked: {error}")))
+                }
+            }
+        }
+        if !asides.is_empty() {
+            let specs: Vec<_> = asides
+                .iter()
+                .map(|(i, p, ids)| ClaimSpec(&renamed[*i].dir, p, *ids, false))
+                .collect();
+            match claim_copies(home, entry, None, &cleared, &specs) {
+                Ok((record, copies)) => {
+                    active_record = record;
+                    for ((idx, _, _), copy) in asides.into_iter().zip(copies) {
+                        claimed_copies[idx] = Some(copy);
+                    }
+                }
+                Err(error) => {
+                    drop((cargo_locks, overlap, kache, lease));
+                    return Outcome::Failed { error };
+                }
+            }
+        }
+    }
     // 4.T4: release the locks, delete the asides (each still the planned
     // entry, through its directory's descriptor), clear `trimming`.
     drop((cargo_locks, overlap, kache, lease));
     let mut done: Vec<&Item> = Vec::new();
     // Items whose delete started but failed: part of each may be gone.
     let mut maybe_freed = 0u64;
-    // Items that the lookup refused before any delete started: nothing is gone.
-    let mut refused: Vec<(&Item, String)> = Vec::new();
     // Items the day's cap stopped (or never started): they stay aside under
     // the record, for a pass on a later day; the bytes freed before it.
     let mut deferred: Vec<(&Item, u64)> = Vec::new();
     let mut deferred_freed = 0u64;
-    for m in &renamed {
+    let entry_name = OsStr::new(CLAIM_ENTRY);
+    for (m, claimed) in renamed.iter().zip(&claimed_copies) {
+        if ordinary_trim && claimed.is_none() {
+            continue;
+        }
         if pacer.exhausted() {
             deferred.push((m.item, 0));
             continue;
         }
         let before = pacer.counted();
-        let removed = match m.dir.ids(&m.aside) {
+        let (dir, name) = claimed
+            .as_ref()
+            .map_or((&*m.dir, m.aside.as_os_str()), |c| (&c.dir, entry_name));
+        let removed = match dir.ids(name) {
             Ok(Some((now, _))) if Some(now) == m.item.ids => {
-                Some(paced_remove(&m.dir, &m.aside, now, pacer))
+                Some(paced_remove(dir, name, now, pacer).and_then(|res| {
+                    if let (crate::fsat::Removal::Removed, Some(c)) = (&res, claimed) {
+                        m.dir.remove_dir(&c.dir_name)?;
+                    }
+                    Ok(res)
+                }))
             }
             Ok(_) => {
                 refused.push((m.item, "the aside isn't the renamed entry".to_owned()));
@@ -6174,11 +6360,11 @@ fn trim(
     let clear_note = if done.len() == renamed.len() && !keep_record {
         let clear = if synced {
             crate::fault::trace("prune.trim-record-cleared");
-            clear_record(home, &plan.id, |p| *p == cleared)
+            clear_record(home, &plan.id, |p| *p == active_record)
         } else {
             Err(ClearFailure::ParentSyncFailed)
         };
-        clear.unwrap_or_else(|failure| Some(failure.note(&cleared)))
+        clear.unwrap_or_else(|failure| Some(failure.note(&active_record)))
     } else {
         None
     };
@@ -6377,7 +6563,16 @@ pub fn finish_leftovers_paced(
         // (Debug builds, the contract tests: lets a `sweeping` record reach
         // `finish_one`, to test its own refusal.)
         let reach = paced && crate::fault::active("sweep-recovery-reach-finish-one");
-        let outcome = if let Pending::Sweeping {
+        let outcome = if let Pending::Claiming { claims, .. } = &pending {
+            let locations = claims
+                .iter()
+                .map(|claim| format!("{} -> {}", claim.aside.display(), claim.claimed.display()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Outcome::Skipped {
+                reason: format!("a removal claim stays for a person to reconcile: {locations}"),
+            }
+        } else if let Pending::Sweeping {
             held: Some(why), ..
         } = &pending
             && !reach
@@ -6536,6 +6731,10 @@ fn leftover_paths(pending: &Pending) -> Vec<PathBuf> {
         Pending::Trimming { items, .. } | Pending::Sweeping { items, .. } => {
             items.iter().map(|(_, aside)| aside.clone()).collect()
         }
+        Pending::Claiming { claims, .. } => claims
+            .iter()
+            .flat_map(|claim| [claim.aside.clone(), claim.claimed.clone()])
+            .collect(),
     }
 }
 
@@ -6631,16 +6830,7 @@ fn finish_one(
             ino,
             generation,
         } => {
-            if provably_absent(aside) {
-                drop((kache, lease));
-                // Its removal (or the rename that never happened) is on
-                // disk before the record goes.
-                let synced = crate::fsat::Dir::open(&entry.worktree).and_then(|w| w.sync());
-                if synced.is_ok() {
-                    clear_pending(home, &entry.id, |p| p == pending);
-                }
-                return Outcome::Done { bytes: 0 };
-            }
+            let absent = provably_absent(aside);
             // The copy must sit directly in its worktree, and be the
             // recorded directory there (by the worktree's descriptor).
             let (Some(name), true) = (
@@ -6660,16 +6850,78 @@ fn finish_one(
                 }
             };
             let recorded = (*dev, *ino);
-            if fresh.generation != *generation
-                || !matches!(w.ids(name), Ok(Some((now, true))) if now == recorded)
-            {
+            let seen = w.ids(name);
+            let sync_worktree = || {
+                if crate::fault::active("recovery-worktree-sync-error") {
+                    Err(io::Error::other("injected sync error"))
+                } else {
+                    w.sync()
+                }
+            };
+            if fresh.generation != *generation {
                 return Outcome::Skipped {
                     reason: format!("{} doesn't match its record: unmanaged", aside.display()),
                 };
             }
-            if let Some(veto) = aside_in_use(
+            if absent {
+                if !matches!(seen, Ok(None)) || !parent_still(&entry.worktree, &w) {
+                    return Outcome::Skipped {
+                        reason: "the aside's absence could not be confirmed".to_owned(),
+                    };
+                }
+                if let Err(error) = sync_worktree() {
+                    return Outcome::Skipped {
+                        reason: format!("the worktree directory can't be synced: {error}"),
+                    };
+                }
+                drop((kache, lease));
+                crate::fault::pause("prune.whole-recovery-before-clear");
+                let refused = std::cell::Cell::new(false);
+                let result = clear_record(home, &entry.id, |p| {
+                    let bound = p == pending
+                        && provably_absent(aside)
+                        && matches!(w.ids(name), Ok(None))
+                        && parent_still(&entry.worktree, &w);
+                    refused.set(!bound);
+                    bound
+                });
+                return match result {
+                    Ok(None) if refused.get() => Outcome::Skipped {
+                        reason: "the aside's absence could not be confirmed".to_owned(),
+                    },
+                    Ok(None) => Outcome::Done { bytes: 0 },
+                    Ok(Some(error)) => Outcome::Failed { error },
+                    Err(failure) => Outcome::Failed {
+                        error: failure.note(pending),
+                    },
+                };
+            }
+            if !matches!(seen, Ok(Some((now, true))) if now == recorded) {
+                return Outcome::Skipped {
+                    reason: format!("{} doesn't match its record: unmanaged", aside.display()),
+                };
+            }
+            let copy = match w.child(name) {
+                Ok(copy) if copy.self_stat().is_ok_and(|st| st.ids == recorded) => copy,
+                _ => {
+                    return Outcome::Skipped {
+                        reason: "the aside copy changed".to_owned(),
+                    };
+                }
+            };
+            let bound = || {
+                matches!(w.ids(name), Ok(Some((now, true))) if now == recorded)
+                    && parent_still(&entry.worktree, &w)
+            };
+            let changed = || Outcome::Skipped {
+                reason: "the aside copy changed".to_owned(),
+            };
+            if !bound() {
+                return changed();
+            }
+            if let Some(veto) = check_aside_use(
+                &copy,
                 aside,
-                recorded,
                 in_use,
                 &mut Work::new(locked_work_limit()),
                 None,
@@ -6678,49 +6930,69 @@ fn finish_one(
                     reason: veto.reason().to_owned(),
                 };
             }
-            if let Some(why) = mount_reason(aside) {
+            if !bound() {
+                return changed();
+            }
+            let mounted = mount_reason(aside);
+            if !bound() {
+                return changed();
+            }
+            if let Some(why) = mounted {
                 return Outcome::Skipped { reason: why };
             }
             // The rename of the copy is on disk before anything of it is
             // removed; if that can't be made sure, the copy and the record
             // stay for a later pass.
-            // (Debug builds, the contract tests: this sync fails once.)
-            #[cfg(debug_assertions)]
-            let synced = if crate::fault::active("recovery-worktree-sync-error") {
-                Err(io::Error::other("injected sync error"))
-            } else {
-                w.sync()
-            };
-            #[cfg(not(debug_assertions))]
-            let synced = w.sync();
-            if let Err(error) = synced {
+            if let Err(error) = sync_worktree() {
                 return Outcome::Skipped {
                     reason: format!("the worktree directory can't be synced: {error}"),
                 };
             }
+            let spec = [ClaimSpec(&w, aside, recorded, true)];
+            let (claiming, copies) = match claim_copies(home, &fresh, None, pending, &spec) {
+                Ok(claimed) => claimed,
+                Err(error) => return Outcome::Failed { error },
+            };
+            let claim_copy = &copies[0];
+            let copy = claim_copy.dir_copy.as_ref().expect("dir copy");
+            let ent = OsStr::new(CLAIM_ENTRY);
+            let bound = || {
+                matches!(claim_copy.dir.ids(ent), Ok(Some((now, true))) if now == recorded)
+                    && parent_still(&entry.worktree, &w)
+            };
             drop((kache, lease));
+            crate::fault::pause("prune.whole-recovery-before-git");
+            if !bound() {
+                return changed();
+            }
             // As in a delete: a checkout in the copy keeps it for a person.
-            if let Err(why) = walk_for_git(aside) {
-                let recorded = record_conflict(home, &entry.id, aside);
+            let git = walk_dir_for_git(copy, &claim_copy.path);
+            if !bound() {
+                return changed();
+            }
+            if let Err(why) = git {
+                let recorded = record_conflict(home, &entry.id, &claim_copy.path);
                 crate::events::emit(
                     home,
                     "prune.conflict",
                     serde_json::json!({ "target": entry.target.display().to_string(), "reason": why, "recorded": recorded }),
                 );
                 return Outcome::Conflict {
-                    aside: aside.clone(),
+                    aside: claim_copy.path.clone(),
                 };
             }
             let before = pacer.counted();
-            let removed = match w.ids(name) {
-                Ok(Some((now, true))) if now == recorded => paced_remove(&w, name, recorded, pacer),
+            let removed = match claim_copy.dir.ids(ent) {
+                Ok(Some((now, true))) if now == recorded => {
+                    paced_remove(&claim_copy.dir, ent, recorded, pacer)
+                }
                 Ok(_) => Err(io::Error::other("the aside copy changed")),
                 Err(error) => Err(error),
             };
-            match removed {
-                Ok(_) => {
+            match removed.and_then(|_| w.remove_dir(&claim_copy.dir_name)) {
+                Ok(()) => {
                     if w.sync().is_ok() {
-                        clear_pending(home, &entry.id, |p| p == pending);
+                        clear_pending(home, &entry.id, |p| *p == claiming);
                     }
                     Outcome::Done { bytes }
                 }
@@ -6730,7 +7002,7 @@ fn finish_one(
                 },
                 Err(error) => Outcome::Partial {
                     bytes,
-                    error: format!("delete {}: {error}", aside.display()),
+                    error: format!("delete {}: {error}", claim_copy.path.display()),
                 },
             }
         }
@@ -7073,6 +7345,42 @@ fn finish_one(
                 .iter()
                 .map(|(_, _, recorded, p)| size_of(p, *recorded).unwrap_or(0))
                 .collect();
+            crate::fault::pause("prune.recovery-before-removal");
+            if !target::entry(home, &entry.id)
+                .is_some_and(|current| current.pending.as_ref() == Some(pending))
+                || !found.iter().all(|(dir, name, ids, _)| {
+                    matches!(dir.ids(name), Ok(Some((now, _))) if now == *ids)
+                })
+                || !all_bound(&[])
+            {
+                let why = "the target did not pass the last check";
+                for (_, _, _, path) in &found {
+                    kept.add(path, None, why);
+                }
+                drop((kache, lease));
+                kept.emit(home, &entry.target);
+                return Outcome::Skipped {
+                    reason: [vec![why.to_owned()], recovery_notes(&errors, unmatched, &kept)]
+                        .concat()
+                        .join("; "),
+                };
+            }
+            let (active_record, claimed_copies) = if found.is_empty() {
+                (pending.clone(), Vec::new())
+            } else {
+                let specs: Vec<_> = found
+                    .iter()
+                    .map(|(dir, _, recorded, path)| ClaimSpec(dir, path, *recorded, false))
+                    .collect();
+                match claim_copies(home, &fresh, None, pending, &specs) {
+                    Ok(claimed) => claimed,
+                    Err(error) => {
+                        drop((kache, lease));
+                        kept.emit(home, &entry.target);
+                        return Outcome::Failed { error };
+                    }
+                }
+            };
             drop((kache, lease));
             // The locks are let go: now the kept asides are reported.
             kept.emit(home, &entry.target);
@@ -7083,7 +7391,9 @@ fn finish_one(
             // The asides that this pass removed: their names are checked at
             // the clear too.
             let mut removed_names: Vec<usize> = Vec::new();
-            for (index, ((dir, name, recorded, path), size)) in found.iter().zip(sizes).enumerate()
+            let entry_name = OsStr::new(CLAIM_ENTRY);
+            for (index, (((dir, _name, recorded, path), claim_copy), size)) in
+                found.iter().zip(&claimed_copies).zip(sizes).enumerate()
             {
                 if pacer.exhausted() {
                     deferred += 1;
@@ -7092,11 +7402,18 @@ fn finish_one(
                 let before = pacer.counted();
                 // A refusal before the delete starts is not a failed delete: no
                 // bytes are freed, and the copy stays aside with its record.
-                let looked = dir.ids(name);
+                let looked = claim_copy.dir.ids(entry_name);
                 let removed = match &looked {
-                    Ok(Some((now, _))) if now == recorded => {
-                        Some(paced_remove(dir, name, *recorded, pacer))
-                    }
+                    Ok(Some((now, _))) if now == recorded => Some(
+                        paced_remove(&claim_copy.dir, entry_name, *recorded, pacer).and_then(
+                            |res| {
+                                if matches!(res, crate::fsat::Removal::Removed) {
+                                    dir.remove_dir(&claim_copy.dir_name)?;
+                                }
+                                Ok(res)
+                            },
+                        ),
+                    ),
                     _ => None,
                 };
                 let result = match removed {
@@ -7144,7 +7461,7 @@ fn finish_one(
                     // `kache gc` runs.
                     Some(Err(error)) => {
                         freed += size;
-                        errors.push(format!("delete {}: {error}", path.display()));
+                        errors.push(format!("delete {}: {error}", claim_copy.path.display()));
                         Outcome::Partial {
                             bytes: size,
                             error: error.to_string(),
@@ -7164,8 +7481,13 @@ fn finish_one(
                     }),
                 );
             }
+            let claims_gone = || {
+                removed_names
+                    .iter()
+                    .all(|&i| matches!(found[i].0.ids(&claimed_copies[i].dir_name), Ok(None)))
+            };
             // The same check runs again right before the record is cleared.
-            if !all_bound(&removed_names) {
+            if !all_bound(&removed_names) || !claims_gone() {
                 errors.push("the target did not pass the last check".to_owned());
             }
             // No failure of its own: only copies that stay aside.
@@ -7209,11 +7531,11 @@ fn finish_one(
                 let refused = std::cell::Cell::new(false);
                 let changed = std::cell::Cell::new(false);
                 let cleared = clear_record(home, &entry.id, |p| {
-                    if p != pending {
+                    if *p != active_record {
                         changed.set(true);
                         return false;
                     }
-                    let passed = all_bound(&removed_names);
+                    let passed = all_bound(&removed_names) && claims_gone();
                     refused.set(!passed);
                     passed
                 });
@@ -7228,7 +7550,7 @@ fn finish_one(
                     match cleared {
                         Ok(None) => None,
                         Ok(Some(note)) => Some(note),
-                        Err(failure) => Some(failure.note(pending)),
+                        Err(failure) => Some(failure.note(&active_record)),
                     }
                 };
                 match stopped {
@@ -7259,6 +7581,9 @@ fn finish_one(
         }
         Pending::Conflict { .. } => Outcome::Skipped {
             reason: "a conflict is left for a person".to_owned(),
+        },
+        Pending::Claiming { .. } => Outcome::Skipped {
+            reason: "a removal claim stays for a person to reconcile".to_owned(),
         },
     }
 }
