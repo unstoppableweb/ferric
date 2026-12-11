@@ -25,9 +25,9 @@ ferric refuses the build with exit 87 in these cases:
 
 ## Target lease status
 
-Run `ferric targets lease --json <target>` to check the lease for a target path. ferric briefly tries an exclusive lock on the existing lease file. Either a shared or an exclusive holder makes the result `busy`. The command creates no files.
+Run `ferric leases --json <target>` (or `ferric targets lease --json <target>`) to check leases for a path. ferric checks the lease for the requested path and every registered target whose path is an ancestor or descendant of the request. ferric briefly tries an exclusive lock on each existing lease file. Either a shared or an exclusive holder makes the result `busy`. The command creates no files.
 
-Read `state` for the result. `free` describes the instant of the probe. `no_record` means ferric found no lease file. `unknown` means ferric could not check the lease. Omit `--json` for terminal output.
+Read `state` for the summary and `overlapping` for each overlapping registered target. `free` describes the instant of the probe. `no_record` means ferric found no lease file. `unknown` means ferric could not check a lease or could not determine a holder's output path. This report is advisory only. A build can take a lease after the probe, so neither `free` nor `no_record` authorizes deletion. Omit `--json` for terminal output.
 
 ## Worktree hints
 

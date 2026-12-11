@@ -783,13 +783,22 @@ fn slots_read_only_space_queue_preserves_waiter() {
         "read-only removed stale space waiter"
     );
 
-    // When space/ledger.lock exists, report its probe state instead of NoRecord.
-    space_fd
-        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
+    // When space/ledger.lock exists, check presence and readability without locking it.
+    // Hold an exclusive lock on space/ledger.lock to detect any lock attempt.
+    let space_ledger = space_fd
+        .open_file(
+            std::ffi::OsStr::new("ledger.lock"),
+            libc::O_RDWR | libc::O_CREAT,
+        )
         .expect("create space ledger.lock");
+    space_ledger.try_lock().expect("lock space ledger.lock");
     let space_with_ledger = slots::read_only_wait_queue(&home_root.join("slots/space"));
     assert_eq!(space_with_ledger.state, ferric::lease::ProbeState::Free);
-    assert_eq!(space_with_ledger.ledger, ferric::lease::ProbeState::Free);
+    assert_eq!(space_with_ledger.ledger, ferric::lease::ProbeState::Unknown);
+    assert_eq!(
+        space_with_ledger.ledger_file,
+        Some(slots::FilePresence::Readable)
+    );
 
     // When space/ledger.lock exists without waiting/, CLI still reports the space row.
     waiting_fd
@@ -816,9 +825,11 @@ fn slots_read_only_space_queue_preserves_waiter() {
         .find(|p| p.pool == "space")
         .expect("space row retained when ledger exists without waiting/");
     assert_eq!(space.state, ferric::lease::ProbeState::NoRecord);
-    assert_eq!(space.ledger, ferric::lease::ProbeState::Free);
+    assert_eq!(space.ledger, ferric::lease::ProbeState::Unknown);
+    assert_eq!(space.ledger_file, Some(slots::FilePresence::Readable));
+    drop(space_ledger);
 
-    // When space/ is a symlink (inaccessible), both state and ledger report Unknown.
+    // When space/ is a symlink (inaccessible), state, ledger, and ledger_file report Unknown.
     let bad_home_fd = temp_fd
         .make_child(std::ffi::OsStr::new("home-bad-space"))
         .expect("create bad space home");
@@ -829,6 +840,7 @@ fn slots_read_only_space_queue_preserves_waiter() {
     let bad_space = slots::read_only_wait_queue(&temp.path().join("home-bad-space/slots/space"));
     assert_eq!(bad_space.state, ferric::lease::ProbeState::Unknown);
     assert_eq!(bad_space.ledger, ferric::lease::ProbeState::Unknown);
+    assert_eq!(bad_space.ledger_file, Some(slots::FilePresence::Unknown));
 }
 
 #[test]
@@ -987,4 +999,186 @@ fn target_lease_read_only_aliases_and_non_utf8_paths() {
     let probe = ferric::lease::probe_path(&home, &dup_slash);
     assert_eq!(probe.target_id.as_deref(), Some(missing_id.as_str()));
     assert_eq!(probe.state, ferric::lease::ProbeState::Busy);
+}
+
+#[test]
+fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
+    let temp = TempDir::new().expect("temporary directory");
+    let temp_root = temp.path().canonicalize().expect("canonical temp");
+    let temp_fd = ferric::fsat::Dir::open(&temp_root).expect("open temp dir");
+
+    // Shrink pool while slot-1 is held, then unlink the draining slot-1 pathname.
+    let draining_path = temp_root.join("draining-missing");
+    slots::ensure_pool(&draining_path, 2).expect("create pool");
+    let entry = Entry::current("build", "test");
+    let (first_slot, first_file) = slots::try_acquire(&draining_path, &entry)
+        .expect("acquire first")
+        .expect("slot free");
+    let (second_slot, second_file) = slots::try_acquire(&draining_path, &entry)
+        .expect("acquire second")
+        .expect("slot free");
+    let (active_file, draining_file) = if first_slot == 0 {
+        assert_eq!(second_slot, 1);
+        (first_file, second_file)
+    } else {
+        assert_eq!(first_slot, 1);
+        assert_eq!(second_slot, 0);
+        (second_file, first_file)
+    };
+    slots::ensure_pool(&draining_path, 1).expect("shrink pool to 1");
+    let draining_fd = ferric::fsat::Dir::open_last(&draining_path).expect("open draining pool");
+    draining_fd
+        .unlink(std::ffi::OsStr::new("slot-1"))
+        .expect("unlink draining slot-1");
+    drop(active_file);
+
+    let probed = slots::read_only(&draining_path);
+    assert_eq!(probed.slots.len(), 2);
+    assert_eq!(probed.slots[0].state, ferric::lease::ProbeState::Free);
+    assert_eq!(probed.slots[1].state, ferric::lease::ProbeState::NoRecord);
+    assert!(probed.slots[1].draining);
+    assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+    drop(draining_file);
+
+    // Overflowing slot filename (usize::MAX) reports Unknown without panicking.
+    let overflow_path = temp_root.join("overflow-bound");
+    let overflow_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("overflow-bound"))
+        .expect("create overflow pool");
+    overflow_fd
+        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
+        .expect("create ledger.lock");
+    overflow_fd
+        .write_atomic(std::ffi::OsStr::new("capacity"), b"1\n", false)
+        .expect("write capacity");
+    let max_name = format!("slot-{}", usize::MAX);
+    overflow_fd
+        .write_atomic(std::ffi::OsStr::new(&max_name), b"", false)
+        .expect("create max slot");
+    let probed = slots::read_only(&overflow_path);
+    assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+
+    // Large sparse pool beyond scan limit reports Unknown without allocating.
+    let sparse_path = temp_root.join("large-sparse");
+    let sparse_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("large-sparse"))
+        .expect("create sparse pool");
+    sparse_fd
+        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
+        .expect("create ledger.lock");
+    sparse_fd
+        .write_atomic(std::ffi::OsStr::new("capacity"), b"100000\n", false)
+        .expect("write large capacity");
+    sparse_fd
+        .write_atomic(std::ffi::OsStr::new("slot-0"), b"", false)
+        .expect("create slot-0");
+    let probed = slots::read_only(&sparse_path);
+    assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+}
+
+#[test]
+fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
+    let temp = TempDir::new().expect("temporary directory");
+    let temp_root = temp.path().canonicalize().expect("canonical temp");
+    let temp_fd = ferric::fsat::Dir::open(&temp_root).expect("open temp dir");
+
+    let home_root = temp_root.join("home");
+    let home_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("home"))
+        .expect("create home");
+    let targets_fd = home_fd
+        .make_child(std::ffi::OsStr::new("targets"))
+        .expect("create targets dir");
+    let home = ferric::home::Home::at(&home_root);
+
+    let wt_path = temp_root.join("wt");
+    let wt_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("wt"))
+        .expect("create wt");
+    let target_fd = wt_fd
+        .make_child(std::ffi::OsStr::new("target"))
+        .expect("create target");
+    let _other_fd = target_fd
+        .make_child(std::ffi::OsStr::new("other-output"))
+        .expect("create other-output");
+    let other_target = wt_path.join("target/other-output");
+    let other_id = ferric::target::target_id(&other_target);
+
+    // Register W/target/other-output in targets/<id>.json.
+    let reg = ferric::target::Entry {
+        schema: 1,
+        id: other_id.clone(),
+        target: other_target.clone(),
+        worktree: wt_path.clone(),
+        workspace: wt_path.clone(),
+        repo: None,
+        main_worktree: false,
+        linked_worktree: true,
+        standard: false,
+        first_seen_ms: 1,
+        reg_id: Some("reg1".to_owned()),
+        last_used_ms: 1,
+        last_command: "build".to_owned(),
+        kache: false,
+        rustc: None,
+        dev: 0,
+        ino: 0,
+        state: "active".to_owned(),
+        generation: 0,
+        pending: None,
+    };
+    let reg_json = serde_json::to_vec(&reg).expect("serialize target entry");
+    let reg_name = format!("{other_id}.json");
+    targets_fd
+        .write_atomic(std::ffi::OsStr::new(&reg_name), &reg_json, false)
+        .expect("write registry entry");
+
+    // Hold lease on W/target/other-output.
+    let held = ferric::lease::shared(&home, &other_id, || {}).expect("hold shared lease");
+
+    // Documented top-level command `ferric leases --json W` sees live descendant as Busy.
+    let out = Command::new(ferric_bin())
+        .args(["--home"])
+        .arg(&home_root)
+        .args(["leases", "--json"])
+        .arg(&wt_path)
+        .output()
+        .expect("run ferric leases --json on ancestor");
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let probe: ferric::lease::LeaseProbe =
+        serde_json::from_slice(&out.stdout).expect("parse lease probe");
+    assert_eq!(probe.state, ferric::lease::ProbeState::Busy);
+    assert_eq!(probe.overlapping.len(), 1);
+    assert_eq!(probe.overlapping[0].target, other_target);
+    assert_eq!(probe.overlapping[0].state, ferric::lease::ProbeState::Busy);
+
+    // Probing a descendant W/target/other-output/debug sees live ancestor as Busy.
+    let child_path = other_target.join("debug");
+    let probe = ferric::lease::probe_path(&home, &child_path);
+    assert_eq!(probe.state, ferric::lease::ProbeState::Busy);
+    assert_eq!(probe.overlapping.len(), 1);
+    assert_eq!(probe.overlapping[0].target, other_target);
+    assert_eq!(probe.overlapping[0].state, ferric::lease::ProbeState::Busy);
+
+    // Advisory-only check: after release, probe returns Free, then a build can immediately
+    // take the lease and the next probe reports Busy.
+    drop(held);
+    let free_probe = ferric::lease::probe_path(&home, &other_target);
+    assert_eq!(free_probe.state, ferric::lease::ProbeState::Free);
+    let raced = ferric::lease::shared(&home, &other_id, || {}).expect("admit after free probe");
+    let after_race = ferric::lease::probe_path(&home, &other_target);
+    assert_eq!(after_race.state, ferric::lease::ProbeState::Busy);
+    drop(raced);
+
+    // An active lease with no target registry entry makes overlapping path state Unknown.
+    let unmapped_id = ferric::target::target_id(&temp_root.join("unregistered/target"));
+    let unmapped_held =
+        ferric::lease::shared(&home, &unmapped_id, || {}).expect("hold unmapped lease");
+    let unknown_probe = ferric::lease::probe_path(&home, &wt_path);
+    assert_eq!(unknown_probe.state, ferric::lease::ProbeState::Unknown);
+    drop(unmapped_held);
 }

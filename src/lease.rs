@@ -48,6 +48,24 @@ impl ProbeState {
     }
 }
 
+/// One registered target whose path overlaps the requested path (ancestor or descendant).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlappingLease {
+    /// The registered target path.
+    #[serde(with = "json_path")]
+    pub target: PathBuf,
+    /// The target registry id.
+    pub target_id: String,
+    /// The expected lease lock file path.
+    #[serde(with = "json_path")]
+    pub lease_path: PathBuf,
+    /// Probe state of this overlapping target's lease at this instant.
+    pub state: ProbeState,
+    /// Reason when `state` is `no_record` or `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// Result of a read-only target lease probe at one instant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseProbe {
@@ -71,8 +89,11 @@ pub struct LeaseProbe {
         skip_serializing_if = "Option::is_none"
     )]
     pub lease_path: Option<PathBuf>,
-    /// Probe state at this instant.
+    /// Summary probe state across the requested path and overlapping registered targets.
     pub state: ProbeState,
+    /// Registered targets whose paths are ancestors or descendants of `resolved_path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlapping: Vec<OverlappingLease>,
     /// Reason when `state` is `no_record` or `unknown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -444,6 +465,10 @@ pub fn probe_id(home: &Home, id: &str) -> (ProbeState, Option<String>) {
         Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
     };
     let name = format!("{id}.lock");
+    let _mask = match crate::slots::block_job_control_guard() {
+        Ok(mask) => mask,
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
     let file = match leases.open_existing(OsStr::new(&name), false) {
         Ok(Some(file)) => file,
         Ok(None) => {
@@ -454,24 +479,138 @@ pub fn probe_id(home: &Home, id: &str) -> (ProbeState, Option<String>) {
         }
         Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
     };
-    let _mask = match crate::slots::block_job_control_guard() {
-        Ok(mask) => mask,
-        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
-    };
-    let result = match file.try_lock() {
+    match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();
             (ProbeState::Free, None)
         }
         Err(TryLockError::WouldBlock) => (ProbeState::Busy, None),
         Err(TryLockError::Error(error)) => (ProbeState::Unknown, Some(error.to_string())),
-    };
-    drop(file);
-    result
+    }
 }
 
-/// Probes the target lease for `requested` without creating or changing files.
-/// A successful probe describes one instant and does not identify holders.
+/// Scans `targets/` read-only for registered targets overlapping `resolved`
+/// (ancestors or descendants), plus the set of known target IDs.
+fn scan_registered_overlaps(
+    home: &Home,
+    resolved: &Path,
+    exact_id: &str,
+) -> (
+    Vec<(PathBuf, String)>,
+    std::collections::HashSet<String>,
+    Option<String>,
+) {
+    let mut overlapping = Vec::new();
+    let mut known_ids = std::collections::HashSet::new();
+    let dir = match crate::target::registry(home) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (overlapping, known_ids, None);
+        }
+        Err(error) => {
+            return (
+                overlapping,
+                known_ids,
+                Some(format!("targets registry: {error}")),
+            );
+        }
+    };
+    let names = match dir.names() {
+        Ok(names) => names,
+        Err(error) => {
+            return (
+                overlapping,
+                known_ids,
+                Some(format!("targets registry: {error}")),
+            );
+        }
+    };
+    let mut registry_error = None;
+    for name in names {
+        if Path::new(&name).extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let parsed = dir
+            .read_text(&name)
+            .and_then(|text| {
+                let text = text.ok_or_else(|| io::Error::other("the record is gone"))?;
+                serde_json::from_str::<crate::target::Entry>(&text).map_err(io::Error::other)
+            })
+            .map_err(|error| format!("targets registry: {}: {error}", name.to_string_lossy()));
+        match parsed {
+            Ok(other) => {
+                let overlaps =
+                    other.target.starts_with(resolved) || resolved.starts_with(&other.target);
+                known_ids.insert(other.id.clone());
+                if other.id != exact_id && overlaps {
+                    overlapping.push((other.target, other.id));
+                }
+            }
+            Err(error) => {
+                registry_error.get_or_insert(error);
+            }
+        }
+    }
+    overlapping.sort();
+    overlapping.dedup_by(|a, b| a.1 == b.1);
+    (overlapping, known_ids, registry_error)
+}
+
+/// Checks for any active or unreadable lease in `leases/` whose target ID is
+/// neither `exact_id` nor in `known_ids`, because its output path cannot be
+/// determined.
+fn check_unmapped_active_leases(
+    home: &Home,
+    exact_id: &str,
+    known_ids: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let home_root = match home.root().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("FERRIC_HOME: {error}")),
+    };
+    let home_dir = match crate::fsat::Dir::open(&home_root) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("FERRIC_HOME: {error}")),
+    };
+    let leases = match home_dir.child_owned(OsStr::new("leases")) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("leases directory: {error}")),
+    };
+    let names = match leases.names() {
+        Ok(names) => names,
+        Err(error) => return Some(format!("leases directory: {error}")),
+    };
+    for name in names {
+        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".lock")) else {
+            continue;
+        };
+        if stem == exact_id || known_ids.contains(stem) {
+            continue;
+        }
+        match probe_id(home, stem) {
+            (ProbeState::Free | ProbeState::NoRecord, _) => {}
+            (ProbeState::Busy, _) => {
+                return Some(format!(
+                    "active lease {stem} has no target record; its output path cannot be determined"
+                ));
+            }
+            (ProbeState::Unknown, detail) => {
+                return Some(match detail {
+                    Some(why) => format!("lease {stem}: {why}"),
+                    None => format!("lease {stem} cannot be probed"),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Probes the target lease for `requested` and overlapping registered targets
+/// without creating or changing files. Advisory only: describes one instant,
+/// does not identify holders, and does not authorize deletion.
 #[must_use]
 pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
     let resolved = match resolve_target_path(requested) {
@@ -483,19 +622,69 @@ pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
                 target_id: None,
                 lease_path: None,
                 state: ProbeState::Unknown,
+                overlapping: Vec::new(),
                 detail: Some(error.to_string()),
             };
         }
     };
     let id = crate::target::target_id(&resolved);
     let lease_path = path(home, &id);
-    let (state, detail) = probe_id(home, &id);
+    let (exact_state, exact_detail) = probe_id(home, &id);
+    let (overlap_targets, known_ids, mut unknown_detail) =
+        scan_registered_overlaps(home, &resolved, &id);
+    let mut overlapping = Vec::with_capacity(overlap_targets.len());
+    for (target, other_id) in overlap_targets {
+        let other_lease_path = path(home, &other_id);
+        let (other_state, other_detail) = probe_id(home, &other_id);
+        overlapping.push(OverlappingLease {
+            target,
+            target_id: other_id,
+            lease_path: other_lease_path,
+            state: other_state,
+            detail: other_detail,
+        });
+    }
+    if exact_state == ProbeState::Unknown {
+        unknown_detail = exact_detail.clone().or(unknown_detail);
+    }
+    if unknown_detail.is_none()
+        && let Some(ov) = overlapping.iter().find(|o| o.state == ProbeState::Unknown)
+    {
+        unknown_detail = ov.detail.clone().or_else(|| {
+            Some(format!(
+                "overlapping target {} lease cannot be probed",
+                ov.target.display()
+            ))
+        });
+    }
+    let has_busy =
+        exact_state == ProbeState::Busy || overlapping.iter().any(|o| o.state == ProbeState::Busy);
+    if !has_busy
+        && unknown_detail.is_none()
+        && let Some(unmapped) = check_unmapped_active_leases(home, &id, &known_ids)
+    {
+        unknown_detail = Some(unmapped);
+    }
+
+    let has_unknown = exact_state == ProbeState::Unknown
+        || unknown_detail.is_some()
+        || overlapping.iter().any(|o| o.state == ProbeState::Unknown);
+
+    let (state, detail) = if has_unknown {
+        (ProbeState::Unknown, unknown_detail)
+    } else if has_busy {
+        (ProbeState::Busy, None)
+    } else {
+        (exact_state, exact_detail)
+    };
+
     LeaseProbe {
         requested_path: requested.to_path_buf(),
         resolved_path: Some(resolved),
         target_id: Some(id),
         lease_path: Some(lease_path),
         state,
+        overlapping,
         detail,
     }
 }

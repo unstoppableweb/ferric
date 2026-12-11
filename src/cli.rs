@@ -106,6 +106,15 @@ enum Command {
         #[command(subcommand)]
         action: Option<TargetsAction>,
     },
+    /// Probe target leases without creating or changing files. Advisory only:
+    /// neither free nor no_record authorizes deletion.
+    Leases {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// The target directory path to check.
+        target: PathBuf,
+    },
     /// Recent seeding outcomes (phase 03), newest last.
     Seeds {
         /// Print JSON.
@@ -287,6 +296,7 @@ pub fn run() -> ExitCode {
             read_only: true,
             ..
         } => slots_read_only(&home, json),
+        Command::Leases { json, target } => target_lease_read_only(&home, &target, json),
         Command::Targets {
             json: parent_json,
             action: Some(TargetsAction::Lease { json, target }),
@@ -527,6 +537,7 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             action: Some(TargetsAction::Lease { json, target }),
         } => target_lease_read_only(home, &target, parent_json || json),
         Command::Targets { json, action: None } => targets(home, cfg, json),
+        Command::Leases { json, target } => target_lease_read_only(home, &target, json),
         Command::Seeds { json } => seeds(home, json),
         Command::Flakes { json, since } => flakes(home, json, since.as_deref()),
         Command::Prewarm {
@@ -914,7 +925,8 @@ pub enum TargetsAction {
         /// The target directory.
         target: std::path::PathBuf,
     },
-    /// Probe a target lease without creating or changing files.
+    /// Probe target leases without creating or changing files. Advisory only:
+    /// neither free nor no_record authorizes deletion.
     Lease {
         /// Print JSON.
         #[arg(long)]
@@ -1003,6 +1015,7 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
     let space = slots::read_only_wait_queue(&home.slots_dir().join("space"));
     if space.state != crate::lease::ProbeState::NoRecord
         || space.ledger != crate::lease::ProbeState::NoRecord
+        || space.ledger_file != Some(slots::FilePresence::Absent)
     {
         pools.push(space);
     }
@@ -1017,12 +1030,16 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
         let cap = pool
             .capacity
             .map_or_else(|| "-".to_owned(), |value| value.to_string());
+        let ledger_file = pool.ledger_file.map_or_else(String::new, |presence| {
+            format!(" ledger_file={}", presence.label())
+        });
         println!(
-            "{}: state={} capacity={} ledger={}",
+            "{}: state={} capacity={} ledger={}{}",
             pool.pool,
             pool.state.label(),
             cap,
-            pool.ledger.label()
+            pool.ledger.label(),
+            ledger_file
         );
         if let Some(detail) = &pool.detail {
             println!("  detail: {detail}");
@@ -1128,11 +1145,24 @@ fn target_lease_read_only(
             println!("lease: {}", lease_path.display());
         }
         println!("state: {}", probe.state.label());
+        for overlap in &probe.overlapping {
+            let extra = overlap
+                .detail
+                .as_deref()
+                .map_or_else(String::new, |text| format!(" ({text})"));
+            println!(
+                "overlap: {} id={} state={}{}",
+                overlap.target.display(),
+                overlap.target_id,
+                overlap.state.label(),
+                extra
+            );
+        }
         if let Some(detail) = &probe.detail {
             println!("detail: {detail}");
         }
         println!(
-            "note: This result describes one instant. The lock check does not identify holders."
+            "note: This report is advisory only and describes one instant. Neither free nor no record authorizes deletion. The lock check does not identify holders."
         );
     }
     Ok(ExitCode::SUCCESS)
