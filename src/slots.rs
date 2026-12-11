@@ -571,6 +571,20 @@ impl Drop for Ledger {
     }
 }
 
+/// Restores the thread's signal mask on drop after [`block_job_control_guard`].
+pub(crate) struct JobControlMask(libc::sigset_t);
+
+impl Drop for JobControlMask {
+    fn drop(&mut self) {
+        restore_mask(&self.0);
+    }
+}
+
+/// Blocks SIGTSTP, SIGTTIN and SIGTTOU in this thread until the guard drops.
+pub(crate) fn block_job_control_guard() -> io::Result<JobControlMask> {
+    block_job_control().map(JobControlMask)
+}
+
 /// Blocks SIGTSTP, SIGTTIN and SIGTTOU in this thread: a process stopped
 /// inside a ledger section would stall the pool for the whole machine.
 fn block_job_control() -> io::Result<libc::sigset_t> {
@@ -2182,6 +2196,29 @@ pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
         Err(error) => return empty(ProbeState::Unknown, error.to_string()),
     };
 
+    let ledger = match pool_dir.open_existing(OsStr::new("ledger.lock"), false) {
+        Ok(None) => ProbeState::NoRecord,
+        Err(_) => ProbeState::Unknown,
+        Ok(Some(file)) => {
+            let Ok(_mask) = block_job_control_guard() else {
+                return empty(
+                    ProbeState::Unknown,
+                    "ledger.lock: cannot mask job-control signals".to_owned(),
+                );
+            };
+            let state = match file.try_lock_shared() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    ProbeState::Free
+                }
+                Err(TryLockError::WouldBlock) => ProbeState::Busy,
+                Err(TryLockError::Error(_)) => ProbeState::Unknown,
+            };
+            drop(file);
+            state
+        }
+    };
+
     let (waiters, waiting_exists, unknown_detail) = probe_waiters(&pool_dir);
     let has_unknown =
         unknown_detail.is_some() || waiters.iter().any(|w| w.state == ProbeState::Unknown);
@@ -2202,7 +2239,7 @@ pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
     ReadOnlyPool {
         pool: pool_name,
         state,
-        ledger: ProbeState::NoRecord,
+        ledger,
         capacity: None,
         slots: Vec::new(),
         claims: Vec::new(),

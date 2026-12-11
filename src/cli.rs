@@ -1008,7 +1008,9 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
         println!("{}", serde_json::to_string_pretty(&pools)?);
         return Ok(ExitCode::SUCCESS);
     }
-    println!("note: This result describes one instant. File locks do not prove holder identities.");
+    println!(
+        "note: ferric samples each lock as it reads it. The combined report is not an atomic snapshot. File locks do not prove holder identities."
+    );
     for pool in &pools {
         let cap = pool
             .capacity

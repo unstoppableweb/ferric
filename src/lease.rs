@@ -454,14 +454,20 @@ pub fn probe_id(home: &Home, id: &str) -> (ProbeState, Option<String>) {
         }
         Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
     };
-    match file.try_lock() {
+    let _mask = match crate::slots::block_job_control_guard() {
+        Ok(mask) => mask,
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    let result = match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();
             (ProbeState::Free, None)
         }
         Err(TryLockError::WouldBlock) => (ProbeState::Busy, None),
         Err(TryLockError::Error(error)) => (ProbeState::Unknown, Some(error.to_string())),
-    }
+    };
+    drop(file);
+    result
 }
 
 /// Probes the target lease for `requested` without creating or changing files.

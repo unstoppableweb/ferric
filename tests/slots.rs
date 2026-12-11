@@ -739,11 +739,12 @@ fn slots_read_only_space_queue_preserves_waiter() {
     let home_fd = temp_fd
         .make_child(std::ffi::OsStr::new("home-space-queue"))
         .expect("create home");
-    let waiting_fd = home_fd
+    let space_fd = home_fd
         .make_child(std::ffi::OsStr::new("slots"))
         .expect("create slots")
         .make_child(std::ffi::OsStr::new("space"))
-        .expect("create space")
+        .expect("create space");
+    let waiting_fd = space_fd
         .make_child(std::ffi::OsStr::new("waiting"))
         .expect("create space waiting");
     waiting_fd
@@ -781,6 +782,14 @@ fn slots_read_only_space_queue_preserves_waiter() {
             .is_some(),
         "read-only removed stale space waiter"
     );
+
+    // R4-D02: When space/ledger.lock exists, report its probe state instead of NoRecord.
+    space_fd
+        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
+        .expect("create space ledger.lock");
+    let space_with_ledger = slots::read_only_wait_queue(&home_root.join("slots/space"));
+    assert_eq!(space_with_ledger.state, ferric::lease::ProbeState::Free);
+    assert_eq!(space_with_ledger.ledger, ferric::lease::ProbeState::Free);
 }
 
 #[test]
