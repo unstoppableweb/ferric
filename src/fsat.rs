@@ -54,6 +54,8 @@ pub struct Stat {
     pub ids: (u64, u64),
     /// A directory (a symlink to one is not).
     pub is_dir: bool,
+    /// A regular file (a symlink to one is not).
+    pub is_file: bool,
     /// A symlink.
     pub is_link: bool,
     /// Allocated bytes (`st_blocks × 512`).
@@ -75,6 +77,7 @@ impl Stat {
         Stat {
             ids,
             is_dir: kind == libc::S_IFDIR,
+            is_file: kind == libc::S_IFREG,
             is_link: kind == libc::S_IFLNK,
             bytes: u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512),
             size: u64::try_from(st.st_size).unwrap_or(0),
@@ -270,6 +273,30 @@ impl Dir {
             return Err(io::Error::last_os_error());
         }
         Ok(Stat::from_raw(&st))
+    }
+
+    /// Whether this open directory is on an APFS volume.
+    ///
+    /// # Errors
+    ///
+    /// The file system type can't be read.
+    pub fn is_apfs(&self) -> io::Result<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: zeroed is a valid `statfs` to fill.
+            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: a valid descriptor and output buffer.
+            if unsafe { libc::fstatfs(self.fd(), &mut st) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `f_fstypename` is a NUL-terminated C string.
+            let name = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) };
+            Ok(name.to_bytes() == b"apfs")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Ok(false)
+        }
     }
 
     /// Flushes this directory's entries to disk (`fsync` on its
@@ -1161,6 +1188,94 @@ fn unescape(field: &str) -> Vec<u8> {
 /// The mount list can't be read.
 pub fn mount_at_or_below(path: &Path) -> io::Result<Option<std::path::PathBuf>> {
     Ok(mount_points()?.into_iter().find(|m| m.starts_with(path)))
+}
+
+/// This open file's identity, kind, allocated blocks, size and mtime (`fstat`).
+///
+/// # Errors
+///
+/// It can't be read.
+pub fn file_stat(file: &std::fs::File) -> io::Result<Stat> {
+    // SAFETY: zeroed is a valid `stat` to fill.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid descriptor and output buffer.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Stat::from_raw(&st))
+}
+
+/// Returns the APFS `ATTR_CMNEXT_PRIVATESIZE` of an open regular file.
+///
+/// Checks the returned `ATTR_CMNEXT_PRIVATESIZE` bit before accepting `0`.
+/// Returns `Ok(None)` when the attribute is unavailable (including on
+/// non-macOS platforms).
+///
+/// # Errors
+///
+/// `fgetattrlist` failed.
+pub fn apfs_private_size(file: &std::fs::File) -> io::Result<Option<u64>> {
+    #[cfg(target_os = "macos")]
+    {
+        const ATTR_BIT_MAP_COUNT: u16 = 5;
+        const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
+        const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x0000_0008;
+        const FSOPT_ATTR_CMN_EXTENDED: libc::c_uint = 0x0000_0020;
+
+        #[repr(C)]
+        struct AttributeSet {
+            commonattr: u32,
+            volattr: u32,
+            dirattr: u32,
+            fileattr: u32,
+            forkattr: u32,
+        }
+
+        #[repr(C)]
+        struct PrivateSizeBuf {
+            length: u32,
+            returned: AttributeSet,
+            private_size: libc::off_t,
+        }
+
+        let mut list = libc::attrlist {
+            bitmapcount: ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: ATTR_CMN_RETURNED_ATTRS,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: ATTR_CMNEXT_PRIVATESIZE,
+        };
+        // SAFETY: zeroed is a valid output buffer for `fgetattrlist`.
+        let mut buf: PrivateSizeBuf = unsafe { std::mem::zeroed() };
+        // SAFETY: `file` is an open descriptor; `list` and `buf` are valid
+        // pointers with `buf`'s exact byte size.
+        let rc = unsafe {
+            libc::fgetattrlist(
+                file.as_raw_fd(),
+                std::ptr::from_mut(&mut list).cast(),
+                std::ptr::from_mut(&mut buf).cast(),
+                std::mem::size_of::<PrivateSizeBuf>(),
+                FSOPT_ATTR_CMN_EXTENDED,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if usize::try_from(buf.length).unwrap_or(0) < std::mem::size_of::<PrivateSizeBuf>()
+            || (buf.returned.commonattr & ATTR_CMN_RETURNED_ATTRS) == 0
+            || (buf.returned.forkattr & ATTR_CMNEXT_PRIVATESIZE) == 0
+        {
+            return Ok(None);
+        }
+        Ok(u64::try_from(buf.private_size).ok())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+        Ok(None)
+    }
 }
 
 /// 32 random bytes from `getentropy`: a secret key for this process.

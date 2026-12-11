@@ -208,6 +208,11 @@ enum Command {
         /// Start a fresh `kache clean --dry-run` in the background (nice 10).
         #[arg(long)]
         refresh: bool,
+        /// Report one target and run a bounded foreground APFS private-bytes
+        /// scan when it is managed. Separate from `planned_bytes` and Kache
+        /// `reclaimable_bytes`.
+        #[arg(long, value_name = "T", conflicts_with = "refresh")]
+        target: Option<PathBuf>,
     },
     /// The background refresher `ferric report --refresh` starts.
     #[command(name = crate::report::REFRESH_SUBCOMMAND, hide = true)]
@@ -644,10 +649,18 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Report { json, refresh } => {
+        Command::Report {
+            json,
+            refresh,
+            target,
+        } => {
             let hints = hints::load(cfg).ok();
+            let options = crate::prune::Options {
+                target: target.clone(),
+                ..crate::prune::Options::default()
+            };
             let rows: Vec<crate::report::TargetRow> =
-                crate::prune::plan(home, cfg, hints.as_ref(), &crate::prune::Options::default())
+                crate::prune::plan(home, cfg, hints.as_ref(), &options)
                     .into_iter()
                     .map(|plan| crate::report::TargetRow {
                         hint: hints
@@ -661,7 +674,7 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                         worktree: plan.worktree,
                     })
                     .collect();
-            crate::report::run(home, cfg, &rows, json, refresh)
+            crate::report::run(home, cfg, &rows, json, refresh, target.as_deref())
         }
         Command::ReportRefresh => crate::report::refresh_worker(home, cfg),
         Command::PruneSweep => {
