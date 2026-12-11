@@ -23,6 +23,12 @@ ferric refuses the build with exit 87 in these cases:
 
 `cargo install <crate>` and commands for crates with no workspace or no git checkout pass through. They take a slot. ferric does not register a target for them.
 
+## Target lease status
+
+Run `ferric targets lease --json <target>` to check the lease for a target path. ferric briefly tries an exclusive lock on the existing lease file. Either a shared or an exclusive holder makes the result `busy`. The command creates no files.
+
+Read `state` for the result. `free` describes the instant of the probe. `no_record` means ferric found no lease file. `unknown` means ferric could not check the lease. Omit `--json` for terminal output.
+
 ## Worktree hints
 
 ferric works without worktree lifecycle hints. It reads hints from [fleet](https://github.com/unstoppableweb/fleet-rs) (`fleet wt hints --json`) or from a file that any harness can write.

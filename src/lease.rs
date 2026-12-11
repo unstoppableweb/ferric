@@ -11,12 +11,63 @@
 //!   a deep walk or a delete. So a build waits on it for milliseconds to a
 //!   few seconds at most.
 
+use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::home::Home;
+
+/// Result of one non-blocking lock probe at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeState {
+    /// A conflicting lock blocked the probe at this instant.
+    Busy,
+    /// The probe acquired and released the lock at this instant.
+    Free,
+    /// The directory or lock file does not exist.
+    NoRecord,
+    /// The directory or lock file could not be opened, checked, or probed.
+    Unknown,
+}
+
+impl ProbeState {
+    /// Text label for terminal output.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            ProbeState::Busy => "busy",
+            ProbeState::Free => "free",
+            ProbeState::NoRecord => "no record",
+            ProbeState::Unknown => "unknown",
+        }
+    }
+}
+
+/// Result of a read-only target lease probe at one instant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseProbe {
+    /// The target path requested by the caller.
+    pub requested_path: PathBuf,
+    /// The resolved target path used to compute `target_id`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<PathBuf>,
+    /// The target registry id for `resolved_path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    /// The expected lease lock file path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lease_path: Option<PathBuf>,
+    /// Probe state at this instant.
+    pub state: ProbeState,
+    /// Reason when `state` is `no_record` or `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
 
 /// The lease file of the target with registry id `id`.
 #[must_use]
@@ -168,4 +219,129 @@ pub fn try_exclusive_briefly(home: &Home, id: &str) -> io::Result<Option<File>> 
         std::thread::sleep(Duration::from_millis(20));
     }
     try_exclusive(home, id)
+}
+
+/// Resolves `requested` without creating files. If the final path does not
+/// exist, resolves the nearest existing ancestor and joins the plain suffix.
+fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
+    let abs = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(requested)
+    };
+    match abs.canonicalize() {
+        Ok(canonical) => return Ok(canonical),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut ancestor = abs.as_path();
+    loop {
+        match ancestor.canonicalize() {
+            Ok(canonical) => {
+                let suffix = abs.strip_prefix(ancestor).unwrap_or_else(|_| Path::new(""));
+                if suffix
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_)))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "path has `.` or `..` in a missing component",
+                    ));
+                }
+                return Ok(canonical.join(suffix));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "no existing path ancestor")
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Probes the lease file for `id` without creating directories or files.
+/// Uses an exclusive non-blocking lock so both shared and exclusive holders
+/// report `Busy`.
+#[must_use]
+pub fn probe_id(home: &Home, id: &str) -> (ProbeState, Option<String>) {
+    let home_root = match home.root().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (
+                ProbeState::NoRecord,
+                Some("FERRIC_HOME does not exist".to_owned()),
+            );
+        }
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    let home_dir = match crate::fsat::Dir::open(&home_root) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (
+                ProbeState::NoRecord,
+                Some("FERRIC_HOME does not exist".to_owned()),
+            );
+        }
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    let leases = match home_dir.child_owned(OsStr::new("leases")) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (
+                ProbeState::NoRecord,
+                Some("leases directory does not exist".to_owned()),
+            );
+        }
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    let name = format!("{id}.lock");
+    let file = match leases.open_existing(OsStr::new(&name), false) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            return (
+                ProbeState::NoRecord,
+                Some("lease file does not exist".to_owned()),
+            );
+        }
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            (ProbeState::Free, None)
+        }
+        Err(TryLockError::WouldBlock) => (ProbeState::Busy, None),
+        Err(TryLockError::Error(error)) => (ProbeState::Unknown, Some(error.to_string())),
+    }
+}
+
+/// Probes the target lease for `requested` without creating or changing files.
+/// A successful probe describes one instant and does not identify holders.
+#[must_use]
+pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
+    let resolved = match resolve_target_path(requested) {
+        Ok(path) => path,
+        Err(error) => {
+            return LeaseProbe {
+                requested_path: requested.to_path_buf(),
+                resolved_path: None,
+                target_id: None,
+                lease_path: None,
+                state: ProbeState::Unknown,
+                detail: Some(error.to_string()),
+            };
+        }
+    };
+    let id = crate::target::target_id(&resolved);
+    let lease_path = path(home, &id);
+    let (state, detail) = probe_id(home, &id);
+    LeaseProbe {
+        requested_path: requested.to_path_buf(),
+        resolved_path: Some(resolved),
+        target_id: Some(id),
+        lease_path: Some(lease_path),
+        state,
+        detail,
+    }
 }

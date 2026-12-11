@@ -84,6 +84,10 @@ enum Command {
         /// Print usage as a JSON array.
         #[arg(long)]
         json: bool,
+        /// Probe slot pools without creating files, changing the ledger, or
+        /// removing stale waiter records.
+        #[arg(long, conflicts_with_all = ["resize", "release"])]
+        read_only: bool,
         /// Set a pool's capacity.
         #[arg(long, value_names = ["POOL", "N"], num_args = 2)]
         resize: Option<Vec<String>>,
@@ -335,9 +339,13 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
         }
         Command::Slots {
             json,
+            read_only,
             resize,
             release,
         } => {
+            if read_only {
+                return slots_read_only(home, json);
+            }
             if let Some(values) = release {
                 let pool_name = values.first().context("missing pool name for --release")?;
                 let slot_text = values.get(1).context("missing slot for --release")?;
@@ -502,6 +510,10 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Targets {
+            json: parent_json,
+            action: Some(TargetsAction::Lease { json, target }),
+        } => target_lease_read_only(home, &target, parent_json || json),
         Command::Targets { json, action: None } => targets(home, cfg, json),
         Command::Seeds { json } => seeds(home, json),
         Command::Flakes { json, since } => flakes(home, json, since.as_deref()),
@@ -890,6 +902,14 @@ pub enum TargetsAction {
         /// The target directory.
         target: std::path::PathBuf,
     },
+    /// Probe a target lease without creating or changing files.
+    Lease {
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+        /// The target directory path to check.
+        target: std::path::PathBuf,
+    },
 }
 
 /// One row of `ferric targets`.
@@ -958,6 +978,145 @@ fn targets(home: &Home, cfg: &Config, json: bool) -> anyhow::Result<ExitCode> {
             e.repo
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |r| r.display().to_string())
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
+    let mut pools = Vec::with_capacity(Pool::ALL.len() + 1);
+    for pool in Pool::ALL {
+        pools.push(slots::read_only(&home.pool_dir(pool)));
+    }
+    let space = slots::read_only(&home.slots_dir().join("space"));
+    if space.state != crate::lease::ProbeState::NoRecord {
+        pools.push(space);
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&pools)?);
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!("note: This result describes one instant. File locks do not prove holder identities.");
+    for pool in &pools {
+        let cap = pool
+            .capacity
+            .map_or_else(|| "-".to_owned(), |value| value.to_string());
+        println!(
+            "{}: state={} capacity={} ledger={}",
+            pool.pool,
+            pool.state.label(),
+            cap,
+            pool.ledger.label()
+        );
+        if let Some(detail) = &pool.detail {
+            println!("  detail: {detail}");
+        }
+        for slot in &pool.slots {
+            let draining = if slot.draining { " draining" } else { "" };
+            let extra = describe_record_or_detail(
+                slot.state,
+                slot.record_state,
+                slot.record.as_ref(),
+                slot.detail.as_deref(),
+                false,
+            );
+            println!(
+                "  slot {}: {}{}{}",
+                slot.slot,
+                slot.state.label(),
+                draining,
+                extra
+            );
+        }
+        for claim in &pool.claims {
+            let extra = describe_record_or_detail(
+                claim.state,
+                claim.record_state,
+                claim.record.as_ref(),
+                claim.detail.as_deref(),
+                true,
+            );
+            println!(
+                "  claim {} (slot {}): {}{}",
+                claim.name,
+                claim.slot,
+                claim.state.label(),
+                extra
+            );
+        }
+        for waiter in &pool.waiters {
+            let extra = describe_record_or_detail(
+                waiter.state,
+                waiter.record_state,
+                waiter.record.as_ref(),
+                waiter.detail.as_deref(),
+                true,
+            );
+            println!(
+                "  waiter {}: {}{}",
+                waiter.name,
+                waiter.state.label(),
+                extra
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn describe_record_or_detail(
+    state: crate::lease::ProbeState,
+    record_state: Option<slots::RecordState>,
+    record: Option<&slots::Entry>,
+    detail: Option<&str>,
+    stale_note: bool,
+) -> String {
+    match state {
+        crate::lease::ProbeState::Busy => match (record_state, record) {
+            (Some(slots::RecordState::Valid), Some(entry)) => format!(
+                " (recorded pid {} {} in {} for {})",
+                entry.pid,
+                entry.command,
+                entry.cwd,
+                age(entry.since)
+            ),
+            (Some(slots::RecordState::NoRecord), _) => " (no record)".to_owned(),
+            (Some(slots::RecordState::Legacy), _) => " (legacy record)".to_owned(),
+            (Some(slots::RecordState::Unknown), _) => " (unreadable record)".to_owned(),
+            _ => String::new(),
+        },
+        crate::lease::ProbeState::Free if stale_note => " (stale record kept)".to_owned(),
+        crate::lease::ProbeState::NoRecord | crate::lease::ProbeState::Unknown => {
+            detail.map_or_else(String::new, |text| format!(" ({text})"))
+        }
+        crate::lease::ProbeState::Free => String::new(),
+    }
+}
+
+fn target_lease_read_only(
+    home: &Home,
+    target: &std::path::Path,
+    json: bool,
+) -> anyhow::Result<ExitCode> {
+    let probe = crate::lease::probe_path(home, target);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&probe)?);
+    } else {
+        println!("target: {}", probe.requested_path.display());
+        if let Some(resolved) = &probe.resolved_path {
+            println!("resolved: {}", resolved.display());
+        }
+        if let Some(id) = &probe.target_id {
+            println!("id: {id}");
+        }
+        if let Some(lease_path) = &probe.lease_path {
+            println!("lease: {}", lease_path.display());
+        }
+        println!("state: {}", probe.state.label());
+        if let Some(detail) = &probe.detail {
+            println!("detail: {detail}");
+        }
+        println!(
+            "note: This result describes one instant. The lock check does not identify holders."
         );
     }
     Ok(ExitCode::SUCCESS)
