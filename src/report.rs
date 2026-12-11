@@ -46,9 +46,11 @@
 //! (shown while it is newer than the cache) and to the event log as
 //! `report.refresh`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -58,6 +60,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
+use crate::fsat;
 use crate::home::Home;
 use crate::kachecli::{self, Clean, CleanTarget, Disk, Store, Volume};
 
@@ -89,6 +92,8 @@ pub struct TargetRow {
     pub planned_bytes: u64,
     /// Its registry state.
     pub state: String,
+    /// Target directory `(dev, ino)` observed when the prune plan was made.
+    pub target_ids: Option<(u64, u64)>,
 }
 
 /// `reports/`.
@@ -168,9 +173,54 @@ struct KacheFigures {
     discovered: bool,
 }
 
+/// Foreground APFS private-bytes estimate for one managed target.
+///
+/// Kept separate from ferric's `planned_bytes` and Kache's `reclaimable_bytes`.
+/// This estimate cannot say how much space deletion will free, including when
+/// clones share data within the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ApfsPrivate {
+    /// Sum of APFS `ATTR_CMNEXT_PRIVATESIZE` across accounted regular files.
+    Known {
+        /// Summed private bytes.
+        bytes: u64,
+    },
+    /// The attribute is unavailable or the scan is incomplete.
+    Unknown {
+        /// Why no estimate is reported.
+        reason: String,
+    },
+}
+
+/// Bounds for the foreground APFS private-bytes scan of one target.
+#[derive(Debug, Clone, Copy)]
+pub struct ScanLimits {
+    /// Maximum directory entries to visit.
+    pub max_entries: u64,
+    /// Maximum directory depth (including the target root).
+    pub max_depth: usize,
+    /// Maximum wall-clock time for the scan.
+    pub max_duration: Duration,
+    /// Maximum distinct hard-linked inodes tracked during the scan.
+    pub max_hard_links: usize,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 250_000,
+            max_depth: 64,
+            max_duration: Duration::from_secs(10),
+            max_hard_links: 100_000,
+        }
+    }
+}
+
 /// One target in the report.
 #[derive(Debug, Serialize)]
 struct ReportTarget {
+    #[serde(serialize_with = "serialize_path")]
     target: PathBuf,
     worktree: Option<PathBuf>,
     /// Ferric has a row for it.
@@ -182,6 +232,14 @@ struct ReportTarget {
     planned_bytes: Option<u64>,
     /// Kache's estimate, from the cached dry run.
     reclaimable_bytes: Option<u64>,
+    /// Explicit single-target APFS private-bytes estimate, kept separate from
+    /// `planned_bytes` and `reclaimable_bytes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    apfs_private: Option<ApfsPrivate>,
+    /// Target directory `(dev, ino)` from the prune plan, used to bind the APFS
+    /// scan to the directory the planner marked managed.
+    #[serde(skip)]
+    target_ids: Option<(u64, u64)>,
     kache: Option<KacheFigures>,
 }
 
@@ -196,8 +254,9 @@ struct Report {
     targets: Vec<ReportTarget>,
 }
 
-/// `ferric report [--json] [--refresh]` over `rows` (ferric's prune plan).
-/// Exit 1 when `kache stats` gave no answer (the rest is still printed).
+/// `ferric report [--json] [--refresh] [--target T]` over `rows` (ferric's
+/// prune plan). Exit 1 when `kache stats` gave no answer (the rest is still
+/// printed).
 ///
 /// # Errors
 ///
@@ -208,6 +267,7 @@ pub fn run(
     rows: &[TargetRow],
     json: bool,
     refresh: bool,
+    target: Option<&Path>,
 ) -> anyhow::Result<ExitCode> {
     // Its probe must stay waitable, even when ferric starts with SIGCHLD
     // ignored.
@@ -224,7 +284,28 @@ pub fn run(
     let (clean, mut cache) = load_cache(home, now_ms);
     cache.refresh_started = refresh_started;
     cache.refreshing = refresh_started || refresh_running(home);
-    let targets = join(rows, clean.as_ref());
+    let mut targets = join(rows, clean.as_ref(), target);
+    if target.is_some() {
+        for row in &mut targets {
+            row.apfs_private = Some(if row.managed {
+                match (row.worktree.as_deref(), row.target_ids) {
+                    (Some(worktree), Some(expected_ids)) => scan_apfs_private(
+                        worktree,
+                        &row.target,
+                        expected_ids,
+                        ScanLimits::default(),
+                    ),
+                    (None, _) => unknown("target worktree is unknown"),
+                    (_, None) => unknown("target directory identity unavailable"),
+                }
+            } else if !row.registered {
+                unknown("target is not registered with ferric")
+            } else {
+                let why = row.unmanaged_reason.as_deref().unwrap_or("unmanaged");
+                unknown(format!("target is not managed ({why})"))
+            });
+        }
+    }
     let (store, volume, stats_error) = match stats {
         Ok(stats) => (
             Some(StoreFigures {
@@ -472,16 +553,139 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Serializes a path as its UTF-8 string, or with reversible `\xHH` escapes
+/// for non-UTF-8 Unix path bytes so JSON output never aborts on valid OS paths.
+fn serialize_path<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    if let Some(text) = path.to_str() {
+        return serializer.serialize_str(text);
+    }
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut out = String::new();
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch == '\\' {
+                out.push_str("\\\\");
+            } else {
+                out.push(ch);
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    serializer.serialize_str(&out)
+}
+
+/// Resolves a `--target` selector to one canonical registry key, even when the
+/// target directory no longer exists (for example after a whole-target prune).
+///
+/// Resolves existing prefixes through the file system left-to-right before
+/// handling `..` (including bounded expansion of dangling symlinks), so
+/// symlinks are resolved before `..` is applied and `..` after a missing
+/// component is never lexically collapsed onto another target.
+#[must_use]
+pub fn resolve_target_key(path: &Path) -> PathBuf {
+    const MAX_SYMLINKS: usize = 40;
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        std::env::current_dir()
+            .map(|cwd| std::fs::canonicalize(&cwd).unwrap_or(cwd))
+            .unwrap_or_default()
+    };
+    let mut queue: std::collections::VecDeque<OsString> = path
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut missing = false;
+    let mut symlinks = 0usize;
+    while let Some(raw) = queue.pop_front() {
+        if raw == "/" {
+            cur = PathBuf::from("/");
+            missing = false;
+            continue;
+        }
+        if raw == "." {
+            continue;
+        }
+        if raw == ".." {
+            if missing {
+                cur.push("..");
+            } else {
+                let candidate = cur.join("..");
+                match std::fs::canonicalize(&candidate) {
+                    Ok(canon) => cur = canon,
+                    Err(_) => {
+                        cur = candidate;
+                        missing = true;
+                    }
+                }
+            }
+            continue;
+        }
+        let candidate = cur.join(&raw);
+        if missing {
+            cur = candidate;
+            continue;
+        }
+        match std::fs::canonicalize(&candidate) {
+            Ok(canon) => cur = canon,
+            Err(_) => {
+                if symlinks < MAX_SYMLINKS
+                    && let Ok(dest) = std::fs::read_link(&candidate)
+                {
+                    symlinks += 1;
+                    let mut parts: Vec<OsString> = dest
+                        .components()
+                        .map(|c| c.as_os_str().to_os_string())
+                        .collect();
+                    while let Some(part) = parts.pop() {
+                        queue.push_front(part);
+                    }
+                } else {
+                    cur = candidate;
+                    missing = true;
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// Maximum bytes read from `.ferric-target.json` during an APFS scan (64 KiB,
+/// matching the prune planner's marker bound).
+const MARKER_LIMIT: usize = 64 * 1024;
+
 /// Ferric's rows joined to Kache's by canonical target path, then Kache's
-/// targets with no row, sorted by target path.
-fn join(rows: &[TargetRow], clean: Option<&Clean>) -> Vec<ReportTarget> {
+/// targets with no row, sorted by target path. When `only` is `Some`, it is
+/// used as a fixed resolved target key (without re-canonicalizing it) so a
+/// concurrent path swap cannot redirect the report to another target.
+fn join(rows: &[TargetRow], clean: Option<&Clean>, only: Option<&Path>) -> Vec<ReportTarget> {
+    let only_key = only.map(Path::to_path_buf);
     let mut kache: BTreeMap<PathBuf, (&CleanTarget, bool)> = BTreeMap::new();
     if let Some(clean) = clean {
+        let normalize = |p: &Path| {
+            if only_key.is_some() {
+                resolve_target_key(p)
+            } else {
+                canonical(p)
+            }
+        };
         for row in &clean.targets {
-            kache.insert(canonical(&row.path), (row, true));
+            let path = normalize(&row.path);
+            if only_key.as_ref().is_none_or(|t| t == &path) {
+                kache.insert(path, (row, true));
+            }
         }
         for row in &clean.kept {
-            kache.entry(canonical(&row.path)).or_insert((row, false));
+            let path = normalize(&row.path);
+            if only_key.as_ref().is_none_or(|t| t == &path) {
+                kache.entry(path).or_insert((row, false));
+            }
         }
     }
     let figures = |(row, would_remove): (&CleanTarget, bool)| KacheFigures {
@@ -494,8 +698,12 @@ fn join(rows: &[TargetRow], clean: Option<&Clean>) -> Vec<ReportTarget> {
     };
     let mut out: Vec<ReportTarget> = rows
         .iter()
+        .filter(|row| only_key.as_ref().is_none_or(|key| &row.target == key))
         .map(|row| {
-            let found = kache.remove(&canonical(&row.target));
+            let found = match only_key.as_ref() {
+                Some(key) => kache.remove(key),
+                None => kache.remove(&canonical(&row.target)),
+            };
             ReportTarget {
                 target: row.target.clone(),
                 worktree: Some(row.worktree.clone()),
@@ -506,6 +714,8 @@ fn join(rows: &[TargetRow], clean: Option<&Clean>) -> Vec<ReportTarget> {
                 state: Some(row.state.clone()),
                 planned_bytes: Some(row.planned_bytes),
                 reclaimable_bytes: found.and_then(|(k, _)| k.reclaimable()),
+                apfs_private: None,
+                target_ids: row.target_ids,
                 kache: found.map(figures),
             }
         })
@@ -520,10 +730,461 @@ fn join(rows: &[TargetRow], clean: Option<&Clean>) -> Vec<ReportTarget> {
         state: None,
         planned_bytes: None,
         reclaimable_bytes: found.0.reclaimable(),
+        apfs_private: None,
+        target_ids: None,
         kache: Some(figures(found)),
     }));
+    if out.is_empty()
+        && let Some(target) = only_key
+    {
+        out.push(ReportTarget {
+            target,
+            worktree: None,
+            registered: false,
+            managed: false,
+            unmanaged_reason: Some("not registered with ferric".to_owned()),
+            hint: None,
+            state: None,
+            planned_bytes: None,
+            reclaimable_bytes: None,
+            apfs_private: None,
+            target_ids: None,
+            kache: None,
+        });
+    }
     out.sort_by(|a, b| a.target.cmp(&b.target));
     out
+}
+
+fn unknown(reason: impl Into<String>) -> ApfsPrivate {
+    ApfsPrivate::Unknown {
+        reason: reason.into(),
+    }
+}
+
+fn read_marker_bounded(dir: &fsat::Dir) -> std::io::Result<Option<String>> {
+    use std::io::Read as _;
+    let Some(file) = dir.open_existing(OsStr::new(crate::target::MARKER), false)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(MARKER_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MARKER_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("marker exceeds {MARKER_LIMIT} bytes"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+/// Bounded foreground APFS private-bytes scan of one managed target (`worktree/target`).
+///
+/// Opens the target through directory descriptors without following links,
+/// checks each file around its attribute read and each directory when the walk
+/// leaves it, stays on the target device, and checks the returned
+/// `ATTR_CMNEXT_PRIVATESIZE` bit before accepting zero. The scan samples the
+/// target over time, so it cannot detect a change after an entry's final check.
+#[must_use]
+pub fn scan_apfs_private(
+    worktree: &Path,
+    target: &Path,
+    expected_ids: (u64, u64),
+    limits: ScanLimits,
+) -> ApfsPrivate {
+    if !cfg!(target_os = "macos") {
+        return unknown("APFS private size is only supported on macOS");
+    }
+    if target != worktree.join("target") {
+        return unknown("target is not a standard worktree target");
+    }
+    let started = Instant::now();
+    match fsat::mount_at_or_below(target) {
+        Ok(None) => {}
+        Ok(Some(mount)) => {
+            return unknown(format!("target contains mount point {}", mount.display()));
+        }
+        Err(error) => return unknown(format!("mount list unavailable: {error}")),
+    }
+    let root = match fsat::Dir::open(worktree).and_then(|dir| dir.child_owned(OsStr::new("target")))
+    {
+        Ok(dir) => dir,
+        Err(error) => return unknown(format!("target cannot be opened: {error}")),
+    };
+    let root_stat = match root.self_stat() {
+        Ok(stat) => stat,
+        Err(error) => return unknown(format!("target metadata unavailable: {error}")),
+    };
+    if root_stat.ids != expected_ids {
+        return unknown("target changed after planning");
+    }
+    match root.is_apfs() {
+        Ok(true) => {}
+        Ok(false) => return unknown("target is not on APFS"),
+        Err(error) => return unknown(format!("file system type unavailable: {error}")),
+    }
+    match read_marker_bounded(&root) {
+        Ok(Some(text)) => match serde_json::from_str::<crate::target::Marker>(&text) {
+            Ok(marker) if marker.target == target => {}
+            Ok(_) => return unknown("target marker does not match"),
+            Err(error) => return unknown(format!("target marker is unreadable: {error}")),
+        },
+        Ok(None) => return unknown("target marker is missing"),
+        Err(error) => return unknown(format!("target marker cannot be read: {error}")),
+    }
+    if started.elapsed() > limits.max_duration {
+        return unknown("scan time limit exceeded");
+    }
+    let result = scan_dir_apfs_private_at(&root, root_stat.ids.0, limits, started);
+    if matches!(result, ApfsPrivate::Unknown { .. }) {
+        return result;
+    }
+    let after_stat = fsat::Dir::open(worktree)
+        .and_then(|dir| dir.child_owned(OsStr::new("target")))
+        .and_then(|dir| dir.self_stat());
+    if after_stat.ok() != Some(root_stat) {
+        return unknown("target changed during scan");
+    }
+    match fsat::mount_at_or_below(target) {
+        Ok(None) => {
+            if started.elapsed() > limits.max_duration {
+                return unknown("scan time limit exceeded");
+            }
+            result
+        }
+        Ok(Some(mount)) => unknown(format!("target contains mount point {}", mount.display())),
+        Err(error) => unknown(format!("mount list unavailable: {error}")),
+    }
+}
+
+/// Bounded descriptor walk of an open APFS directory for `ATTR_CMNEXT_PRIVATESIZE`.
+///
+/// Checks each file around its attribute read and each directory when the walk
+/// leaves it, returning `Unknown` if any observation changes. Hard-linked inodes
+/// are counted once, and only when the scan accounts for every link
+/// (`seen == st_nlink`). Because the scan samples the target over time, it
+/// cannot detect a change after an entry's final check.
+#[must_use]
+pub fn scan_dir_apfs_private(root: &fsat::Dir, root_dev: u64, limits: ScanLimits) -> ApfsPrivate {
+    scan_dir_apfs_private_at(root, root_dev, limits, Instant::now())
+}
+
+fn scan_dir_apfs_private_at(
+    root: &fsat::Dir,
+    root_dev: u64,
+    limits: ScanLimits,
+    started: Instant,
+) -> ApfsPrivate {
+    struct Frame {
+        dir: Option<fsat::Dir>,
+        name: Option<OsString>,
+        before: fsat::Stat,
+        entries: std::vec::IntoIter<(OsString, u64)>,
+    }
+    enum ObservedInode {
+        Single,
+        HardLink {
+            nlink: u64,
+            private_size: u64,
+            ctime: (i64, i64),
+            stat: fsat::Stat,
+            links: HashMap<(u64, OsString), Vec<OsString>>,
+        },
+    }
+    fn list_dir(
+        dir: &fsat::Dir,
+        entries: &mut u64,
+        limits: ScanLimits,
+        started: Instant,
+    ) -> Result<Vec<(OsString, u64)>, String> {
+        if started.elapsed() > limits.max_duration {
+            return Err("scan time limit exceeded".to_owned());
+        }
+        let remaining = limits.max_entries.saturating_sub(*entries);
+        let mut listed = Vec::new();
+        let (_, over) = dir
+            .visit_limited(remaining, &mut |name, ino| {
+                if started.elapsed() > limits.max_duration {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "scan time limit exceeded",
+                    ));
+                }
+                listed.push((name.to_owned(), ino));
+                Ok(())
+            })
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::TimedOut {
+                    "scan time limit exceeded".to_owned()
+                } else {
+                    format!("directory listing failed: {error}")
+                }
+            })?;
+        *entries = entries.saturating_add(listed.len() as u64);
+        if over || *entries > limits.max_entries {
+            return Err("scan entry limit exceeded".to_owned());
+        }
+        Ok(listed)
+    }
+
+    if !cfg!(target_os = "macos") {
+        return unknown("APFS private size is only supported on macOS");
+    }
+    match root.is_apfs() {
+        Ok(true) => {}
+        Ok(false) => return unknown("target is not on APFS"),
+        Err(error) => return unknown(format!("file system type unavailable: {error}")),
+    }
+
+    let mut entries = 0u64;
+    let mut total_bytes = 0u64;
+    let mut hard_links_tracked = 0usize;
+    let mut seen_inodes: HashMap<u64, ObservedInode> = HashMap::new();
+    let root_before = match root.self_stat() {
+        Ok(stat) => stat,
+        Err(error) => return unknown(format!("target metadata unavailable: {error}")),
+    };
+    if root_before.ids.0 != root_dev {
+        return unknown("target crosses a mount point");
+    }
+    let mut seen_dirs: HashSet<u64> = HashSet::from([root_before.ids.1]);
+    let first = match list_dir(root, &mut entries, limits, started) {
+        Ok(listed) => listed,
+        Err(reason) => return unknown(reason),
+    };
+    let mut stack = vec![Frame {
+        dir: None,
+        name: None,
+        before: root_before,
+        entries: first.into_iter(),
+    }];
+
+    while !stack.is_empty() {
+        if started.elapsed() > limits.max_duration {
+            return unknown("scan time limit exceeded");
+        }
+        let depth = stack.len();
+        let frame = stack.last_mut().expect("stack is non-empty");
+        let Some((name, listed_ino)) = frame.entries.next() else {
+            let done = stack.pop().expect("stack is non-empty");
+            let done_dir = done.dir.as_ref().unwrap_or(root);
+            if done_dir.self_stat().ok() != Some(done.before) {
+                return unknown("directory changed during scan");
+            }
+            if let Some(child_name) = done.name {
+                let parent = stack
+                    .last()
+                    .and_then(|parent| parent.dir.as_ref())
+                    .unwrap_or(root);
+                if parent.stat(&child_name).ok() != Some(Some(done.before)) {
+                    return unknown("directory changed during scan");
+                }
+            }
+            continue;
+        };
+        let dir = frame.dir.as_ref().unwrap_or(root);
+        let parent_ino = frame.before.ids.1;
+        let st = match dir.stat(&name) {
+            Ok(Some(st)) => st,
+            Ok(None) => return unknown("entry vanished during scan"),
+            Err(error) => return unknown(format!("entry metadata unavailable: {error}")),
+        };
+        if listed_ino != 0 && listed_ino != st.ids.1 {
+            return unknown("entry replaced during scan");
+        }
+        if st.ids.0 != root_dev {
+            return unknown("target crosses a mount point");
+        }
+        if st.is_link {
+            continue;
+        }
+        if st.is_dir {
+            if depth >= limits.max_depth {
+                return unknown("scan depth limit exceeded");
+            }
+            let child = match dir.child(&name) {
+                Ok(child) => child,
+                Err(error) => return unknown(format!("directory cannot be opened: {error}")),
+            };
+            let child_before = match child.self_stat() {
+                Ok(stat) if stat == st => stat,
+                Ok(_) => return unknown("directory changed during scan"),
+                Err(error) => return unknown(format!("directory metadata unavailable: {error}")),
+            };
+            if !seen_dirs.insert(child_before.ids.1) {
+                return unknown("directory moved or revisited during scan");
+            }
+            let listed = match list_dir(&child, &mut entries, limits, started) {
+                Ok(listed) => listed,
+                Err(reason) => return unknown(reason),
+            };
+            stack.push(Frame {
+                dir: Some(child),
+                name: Some(name),
+                before: child_before,
+                entries: listed.into_iter(),
+            });
+        } else if st.is_file {
+            let file = match dir.open_file(&name, libc::O_RDONLY) {
+                Ok(file) => file,
+                Err(error) => return unknown(format!("file cannot be opened: {error}")),
+            };
+            let before_stat = match fsat::file_stat(&file) {
+                Ok(stat) if stat == st => stat,
+                Ok(_) => return unknown("file changed during scan"),
+                Err(error) => return unknown(format!("file metadata unavailable: {error}")),
+            };
+            let before_meta = match file.metadata() {
+                Ok(meta) => meta,
+                Err(error) => return unknown(format!("file metadata unavailable: {error}")),
+            };
+            if before_stat.ids.0 != root_dev {
+                return unknown("target crosses a mount point");
+            }
+            let nlink = before_meta.nlink();
+            if nlink == 0 {
+                return unknown("file unlinked during scan");
+            }
+            let before_ctime = (before_meta.ctime(), before_meta.ctime_nsec());
+            let private_size = match fsat::apfs_private_size(&file) {
+                Ok(Some(size)) => size,
+                Ok(None) => return unknown("ATTR_CMNEXT_PRIVATESIZE unavailable"),
+                Err(error) => {
+                    return unknown(format!("ATTR_CMNEXT_PRIVATESIZE read failed: {error}"));
+                }
+            };
+            let after_stat = match fsat::file_stat(&file) {
+                Ok(stat) => stat,
+                Err(error) => return unknown(format!("file metadata unavailable: {error}")),
+            };
+            let after_meta = match file.metadata() {
+                Ok(meta) => meta,
+                Err(error) => return unknown(format!("file metadata unavailable: {error}")),
+            };
+            if after_stat != before_stat
+                || after_meta.nlink() != nlink
+                || (after_meta.ctime(), after_meta.ctime_nsec()) != before_ctime
+                || dir.stat(&name).ok() != Some(Some(before_stat))
+            {
+                return unknown("file changed during scan");
+            }
+            if nlink == 1 {
+                if seen_inodes
+                    .insert(before_stat.ids.1, ObservedInode::Single)
+                    .is_some()
+                {
+                    return unknown("file moved or changed during scan");
+                }
+                total_bytes = total_bytes.saturating_add(private_size);
+            } else {
+                let mut rel_path: Vec<OsString> =
+                    stack.iter().filter_map(|f| f.name.clone()).collect();
+                rel_path.push(name.clone());
+                match seen_inodes.entry(before_stat.ids.1) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        if hard_links_tracked >= limits.max_hard_links {
+                            return unknown("hard-link tracking limit exceeded");
+                        }
+                        hard_links_tracked += 1;
+                        let mut links = HashMap::new();
+                        links.insert((parent_ino, name), rel_path);
+                        slot.insert(ObservedInode::HardLink {
+                            nlink,
+                            private_size,
+                            ctime: before_ctime,
+                            stat: before_stat,
+                            links,
+                        });
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get_mut() {
+                        ObservedInode::Single => {
+                            return unknown("file changed during scan");
+                        }
+                        ObservedInode::HardLink {
+                            nlink: prev_nlink,
+                            private_size: prev_size,
+                            ctime: prev_ctime,
+                            stat: prev_stat,
+                            links,
+                        } => {
+                            if *prev_nlink != nlink
+                                || *prev_size != private_size
+                                || *prev_ctime != before_ctime
+                                || *prev_stat != before_stat
+                                || links.insert((parent_ino, name), rel_path).is_some()
+                                || links.len() as u64 > *prev_nlink
+                            {
+                                return unknown("hard-linked file changed during scan");
+                            }
+                        }
+                    },
+                }
+            }
+        } else {
+            return unknown("target contains a non-regular file");
+        }
+    }
+
+    // Re-verify every recorded link of each fully-accounted hard-linked inode
+    // through `root` descriptors (including live link count and ctime) so a
+    // link moved or added outside the target during the walk cannot satisfy
+    // `links.len() == nlink`.
+    for item in seen_inodes.values() {
+        if let ObservedInode::HardLink {
+            nlink,
+            private_size,
+            ctime,
+            stat,
+            links,
+        } = item
+            && links.len() as u64 == *nlink
+        {
+            for ((expected_parent_ino, _), rel_path) in links {
+                if started.elapsed() > limits.max_duration {
+                    return unknown("scan time limit exceeded");
+                }
+                let Some((leaf, parents)) = rel_path.split_last() else {
+                    return unknown("hard-linked file changed during scan");
+                };
+                let mut cur_dir: Option<fsat::Dir> = None;
+                for part in parents {
+                    let parent = cur_dir.as_ref().unwrap_or(root);
+                    match parent.child(part) {
+                        Ok(next) => cur_dir = Some(next),
+                        Err(_) => return unknown("hard-linked file changed during scan"),
+                    }
+                }
+                let parent = cur_dir.as_ref().unwrap_or(root);
+                if parent.self_stat().map(|s| s.ids).ok() != Some((root_dev, *expected_parent_ino))
+                {
+                    return unknown("hard-linked file changed during scan");
+                }
+                let Ok(file) = parent.open_file(leaf, libc::O_RDONLY) else {
+                    return unknown("hard-linked file changed during scan");
+                };
+                let Ok(cur_stat) = fsat::file_stat(&file) else {
+                    return unknown("hard-linked file changed during scan");
+                };
+                let Ok(cur_meta) = file.metadata() else {
+                    return unknown("hard-linked file changed during scan");
+                };
+                if cur_stat != *stat
+                    || cur_meta.nlink() != *nlink
+                    || (cur_meta.ctime(), cur_meta.ctime_nsec()) != *ctime
+                    || parent.stat(leaf).ok() != Some(Some(*stat))
+                {
+                    return unknown("hard-linked file changed during scan");
+                }
+            }
+            total_bytes = total_bytes.saturating_add(*private_size);
+        }
+    }
+    if started.elapsed() > limits.max_duration {
+        return unknown("scan time limit exceeded");
+    }
+    ApfsPrivate::Known { bytes: total_bytes }
 }
 
 /// The text report.
@@ -587,7 +1248,7 @@ fn render(report: &Report, refresh: bool, refresh_pid: Option<u32>) -> String {
                     .map_or_else(|| "-".to_owned(), age_text),
                 t.hint.clone().unwrap_or_else(|| "-".to_owned()),
                 t.state.clone().unwrap_or_else(|| "-".to_owned()),
-                t.target.display().to_string(),
+                escape_controls(&t.target.display().to_string()),
                 match (&t.unmanaged_reason, t.registered) {
                     (None, _) => "managed".to_owned(),
                     (Some(reason), true) => format!("unmanaged ({reason})"),
@@ -650,6 +1311,36 @@ fn render(report: &Report, refresh: bool, refresh_pid: Option<u32>) -> String {
         report.targets.len(),
         bytes(planned),
     ));
+    for target in &report.targets {
+        if let Some(est) = &target.apfs_private {
+            match est {
+                ApfsPrivate::Known { bytes: n } => out.push_str(&format!(
+                    "apfs private: {} (APFS ATTR_CMNEXT_PRIVATESIZE; sampled over the scan, cannot detect changes after an entry's final check or say how much space deletion will free)\n",
+                    bytes(*n),
+                )),
+                ApfsPrivate::Unknown { reason } => {
+                    out.push_str(&format!(
+                        "apfs private: unknown ({})\n",
+                        escape_controls(reason),
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Escapes control characters so untrusted file names in error messages cannot
+/// forge report lines or emit terminal control sequences.
+fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
     out
 }
 

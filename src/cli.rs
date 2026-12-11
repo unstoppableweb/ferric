@@ -208,6 +208,11 @@ enum Command {
         /// Start a fresh `kache clean --dry-run` in the background (nice 10).
         #[arg(long)]
         refresh: bool,
+        /// Report one target and run a bounded foreground APFS private-bytes
+        /// scan when it is managed. Separate from `planned_bytes` and Kache
+        /// `reclaimable_bytes`.
+        #[arg(long, value_name = "T", conflicts_with = "refresh")]
+        target: Option<PathBuf>,
     },
     /// The background refresher `ferric report --refresh` starts.
     #[command(name = crate::report::REFRESH_SUBCOMMAND, hide = true)]
@@ -644,24 +649,35 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             }
             Ok(ExitCode::SUCCESS)
         }
-        Command::Report { json, refresh } => {
+        Command::Report {
+            json,
+            refresh,
+            target,
+        } => {
             let hints = hints::load(cfg).ok();
-            let rows: Vec<crate::report::TargetRow> =
-                crate::prune::plan(home, cfg, hints.as_ref(), &crate::prune::Options::default())
-                    .into_iter()
-                    .map(|plan| crate::report::TargetRow {
-                        hint: hints
-                            .as_ref()
-                            .and_then(|h| h.find(&plan.worktree))
-                            .map(|w| format!("{:?}", w.state).to_lowercase()),
-                        managed: plan.managed.as_ref().map(|_| ()).map_err(Clone::clone),
-                        planned_bytes: plan.bytes,
-                        state: plan.state().to_owned(),
-                        target: plan.target,
-                        worktree: plan.worktree,
-                    })
-                    .collect();
-            crate::report::run(home, cfg, &rows, json, refresh)
+            let resolved_target = target.as_deref().map(crate::report::resolve_target_key);
+            let plans = match resolved_target.as_deref() {
+                Some(exact) => crate::prune::plan_exact_target(home, cfg, hints.as_ref(), exact),
+                None => {
+                    crate::prune::plan(home, cfg, hints.as_ref(), &crate::prune::Options::default())
+                }
+            };
+            let rows: Vec<crate::report::TargetRow> = plans
+                .into_iter()
+                .map(|plan| crate::report::TargetRow {
+                    hint: hints
+                        .as_ref()
+                        .and_then(|h| h.find(&plan.worktree))
+                        .map(|w| format!("{:?}", w.state).to_lowercase()),
+                    managed: plan.managed.as_ref().map(|_| ()).map_err(Clone::clone),
+                    planned_bytes: plan.bytes,
+                    state: plan.state().to_owned(),
+                    target_ids: plan.managed_ids(),
+                    target: plan.target,
+                    worktree: plan.worktree,
+                })
+                .collect();
+            crate::report::run(home, cfg, &rows, json, refresh, resolved_target.as_deref())
         }
         Command::ReportRefresh => crate::report::refresh_worker(home, cfg),
         Command::PruneSweep => {
