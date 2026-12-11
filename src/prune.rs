@@ -331,6 +331,12 @@ impl Plan {
     pub fn state(&self) -> &str {
         &self.seen.state
     }
+
+    /// `T`'s device and inode as seen when the plan was made.
+    #[must_use]
+    pub fn ids(&self) -> Option<(u64, u64)> {
+        self.seen.ids
+    }
 }
 
 #[derive(Debug, Clone, Default)]

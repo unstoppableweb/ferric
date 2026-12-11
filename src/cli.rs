@@ -655,8 +655,9 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             target,
         } => {
             let hints = hints::load(cfg).ok();
+            let resolved_target = target.as_deref().map(crate::report::resolve_target_key);
             let options = crate::prune::Options {
-                target: target.clone(),
+                target: resolved_target.clone(),
                 ..crate::prune::Options::default()
             };
             let rows: Vec<crate::report::TargetRow> =
@@ -670,11 +671,12 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                         managed: plan.managed.as_ref().map(|_| ()).map_err(Clone::clone),
                         planned_bytes: plan.bytes,
                         state: plan.state().to_owned(),
+                        target_ids: plan.ids(),
                         target: plan.target,
                         worktree: plan.worktree,
                     })
                     .collect();
-            crate::report::run(home, cfg, &rows, json, refresh, target.as_deref())
+            crate::report::run(home, cfg, &rows, json, refresh, resolved_target.as_deref())
         }
         Command::ReportRefresh => crate::report::refresh_worker(home, cfg),
         Command::PruneSweep => {
