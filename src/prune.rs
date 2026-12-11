@@ -4767,24 +4767,30 @@ fn delete(
             reason: "the aside copy changed".to_owned(),
         };
     }
-    if let Err(why) = walk_dir_for_git(copy.dir_copy.as_ref().expect("dir copy"), &copy.path) {
-        return conflict_after_unlock(home, plan, &copy.path, &why);
-    }
+    let git = walk_dir_for_git(copy.dir_copy.as_ref().expect("dir copy"), &copy.path);
+    crate::fault::pause("prune.after-git");
     if !bound() {
         return Outcome::Skipped {
             reason: "the aside copy changed".to_owned(),
         };
     }
+    if let Err(why) = git {
+        return conflict_after_unlock(home, plan, &copy.path, &why);
+    }
     // The copy is still the renamed directory (in W, by its descriptor).
     let removed = match copy_dir.ids(ent) {
-        Ok(Some((now, true))) if now == ids => copy_dir.remove_expected(ent, ids),
+        Ok(Some((now, true))) if now == ids => copy_dir.remove_expected_outcome(ent, ids, None),
         Ok(_) => Err(io::Error::other(
             "the aside copy isn't the renamed directory",
         )),
         Err(error) => Err(error),
     };
-    let outcome = match removed.and_then(|()| remove_claim_dir(&w, &copy.dir_name, copy.claim_ids))
-    {
+    if matches!(removed, Ok(crate::fsat::Removal::AlreadyAbsent)) {
+        return Outcome::Skipped {
+            reason: "the aside copy changed".to_owned(),
+        };
+    }
+    let outcome = match removed.and_then(|_| remove_claim_dir(&w, &copy.dir_name, copy.claim_ids)) {
         // The removal reaches the disk before the record goes. If the
         // sync or clear fails, the record stays for a person to reconcile.
         Ok(()) => clear_pending(home, &plan.id, &w, &claiming, plan.bytes),
@@ -6993,6 +6999,9 @@ fn finish_one(
                 Ok(_) => Err(io::Error::other("the aside copy changed")),
                 Err(error) => Err(error),
             };
+            if matches!(removed, Ok(crate::fsat::Removal::AlreadyAbsent)) {
+                return changed();
+            }
             match removed
                 .and_then(|_| remove_claim_dir(&w, &claim_copy.dir_name, claim_copy.claim_ids))
             {
