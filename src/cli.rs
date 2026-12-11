@@ -671,7 +671,7 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                         managed: plan.managed.as_ref().map(|_| ()).map_err(Clone::clone),
                         planned_bytes: plan.bytes,
                         state: plan.state().to_owned(),
-                        target_ids: plan.ids(),
+                        target_ids: plan.managed_ids(),
                         target: plan.target,
                         worktree: plan.worktree,
                     })

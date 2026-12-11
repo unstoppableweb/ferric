@@ -46,7 +46,7 @@
 //! (shown while it is newer than the cache) and to the event log as
 //! `report.refresh`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Write as _;
@@ -554,41 +554,62 @@ fn canonical(path: &Path) -> PathBuf {
 
 /// Resolves a `--target` selector to one canonical registry key, even when the
 /// target directory no longer exists (for example after a whole-target prune).
+///
+/// Resolves existing prefixes through the file system left-to-right before
+/// handling `..`, so symlinks are resolved before `..` is applied and `..`
+/// after a missing component is never lexically collapsed onto another target.
 #[must_use]
 pub fn resolve_target_key(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
+    let mut cur = if path.is_absolute() {
+        PathBuf::from("/")
     } else {
-        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        std::env::current_dir()
+            .map(|cwd| std::fs::canonicalize(&cwd).unwrap_or(cwd))
+            .unwrap_or_default()
     };
-    let mut normalized = PathBuf::new();
-    for component in abs.components() {
+    let mut missing = false;
+    for component in path.components() {
         match component {
+            std::path::Component::RootDir => {
+                cur = PathBuf::from("/");
+                missing = false;
+            }
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                normalized.pop();
+                if missing {
+                    cur.push("..");
+                } else {
+                    let candidate = cur.join("..");
+                    match std::fs::canonicalize(&candidate) {
+                        Ok(canon) => cur = canon,
+                        Err(_) => {
+                            cur = candidate;
+                            missing = true;
+                        }
+                    }
+                }
             }
-            other => normalized.push(other.as_os_str()),
+            std::path::Component::Normal(name) => {
+                let candidate = cur.join(name);
+                if missing {
+                    cur = candidate;
+                } else {
+                    match std::fs::canonicalize(&candidate) {
+                        Ok(canon) => cur = canon,
+                        Err(_) => {
+                            cur = candidate;
+                            missing = true;
+                        }
+                    }
+                }
+            }
+            std::path::Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
         }
     }
-    let mut suffix: Vec<OsString> = Vec::new();
-    let mut probe = normalized.as_path();
-    while let Some(parent) = probe.parent() {
-        if let Some(name) = probe.file_name() {
-            suffix.push(name.to_os_string());
-        }
-        if let Ok(mut base) = std::fs::canonicalize(parent) {
-            for part in suffix.into_iter().rev() {
-                base.push(part);
-            }
-            return base;
-        }
-        probe = parent;
-    }
-    normalized
+    cur
 }
 
 /// Maximum bytes read from `.ferric-target.json` during an APFS scan (64 KiB,
@@ -602,14 +623,21 @@ fn join(rows: &[TargetRow], clean: Option<&Clean>, only: Option<&Path>) -> Vec<R
     let only_canon = only.map(resolve_target_key);
     let mut kache: BTreeMap<PathBuf, (&CleanTarget, bool)> = BTreeMap::new();
     if let Some(clean) = clean {
+        let normalize = |p: &Path| {
+            if only_canon.is_some() {
+                resolve_target_key(p)
+            } else {
+                canonical(p)
+            }
+        };
         for row in &clean.targets {
-            let path = canonical(&row.path);
+            let path = normalize(&row.path);
             if only_canon.as_ref().is_none_or(|t| t == &path) {
                 kache.insert(path, (row, true));
             }
         }
         for row in &clean.kept {
-            let path = canonical(&row.path);
+            let path = normalize(&row.path);
             if only_canon.as_ref().is_none_or(|t| t == &path) {
                 kache.entry(path).or_insert((row, false));
             }
@@ -816,8 +844,10 @@ fn scan_dir_apfs_private_at(
         Single,
         HardLink {
             nlink: u64,
-            seen: u64,
             private_size: u64,
+            ctime: (i64, i64),
+            stat: fsat::Stat,
+            links: HashSet<(u64, OsString)>,
         },
     }
     fn list_dir(
@@ -876,6 +906,7 @@ fn scan_dir_apfs_private_at(
     if root_before.ids.0 != root_dev {
         return unknown("target crosses a mount point");
     }
+    let mut seen_dirs: HashSet<u64> = HashSet::from([root_before.ids.1]);
     let first = match list_dir(root, &mut entries, limits, started) {
         Ok(listed) => listed,
         Err(reason) => return unknown(reason),
@@ -911,6 +942,7 @@ fn scan_dir_apfs_private_at(
             continue;
         };
         let dir = frame.dir.as_ref().unwrap_or(root);
+        let parent_ino = frame.before.ids.1;
         let st = match dir.stat(&name) {
             Ok(Some(st)) => st,
             Ok(None) => return unknown("entry vanished during scan"),
@@ -938,6 +970,9 @@ fn scan_dir_apfs_private_at(
                 Ok(_) => return unknown("directory changed during scan"),
                 Err(error) => return unknown(format!("directory metadata unavailable: {error}")),
             };
+            if !seen_dirs.insert(child_before.ids.1) {
+                return unknown("directory moved or revisited during scan");
+            }
             let listed = match list_dir(&child, &mut entries, limits, started) {
                 Ok(listed) => listed,
                 Err(reason) => return unknown(reason),
@@ -1009,8 +1044,10 @@ fn scan_dir_apfs_private_at(
                         hard_links_tracked += 1;
                         slot.insert(ObservedInode::HardLink {
                             nlink,
-                            seen: 1,
                             private_size,
+                            ctime: before_ctime,
+                            stat: before_stat,
+                            links: HashSet::from([(parent_ino, name)]),
                         });
                     }
                     std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get_mut() {
@@ -1019,16 +1056,20 @@ fn scan_dir_apfs_private_at(
                         }
                         ObservedInode::HardLink {
                             nlink: prev_nlink,
-                            seen,
                             private_size: prev_size,
+                            ctime: prev_ctime,
+                            stat: prev_stat,
+                            links,
                         } => {
                             if *prev_nlink != nlink
                                 || *prev_size != private_size
-                                || *seen >= *prev_nlink
+                                || *prev_ctime != before_ctime
+                                || *prev_stat != before_stat
+                                || !links.insert((parent_ino, name))
+                                || links.len() as u64 > *prev_nlink
                             {
                                 return unknown("hard-linked file changed during scan");
                             }
-                            *seen += 1;
                         }
                     },
                 }
@@ -1041,12 +1082,13 @@ fn scan_dir_apfs_private_at(
     for item in seen_inodes.values() {
         if let ObservedInode::HardLink {
             nlink,
-            seen,
             private_size,
-        } = *item
-            && seen == nlink
+            links,
+            ..
+        } = item
+            && links.len() as u64 == *nlink
         {
-            total_bytes = total_bytes.saturating_add(private_size);
+            total_bytes = total_bytes.saturating_add(*private_size);
         }
     }
     if started.elapsed() > limits.max_duration {
@@ -1116,7 +1158,7 @@ fn render(report: &Report, refresh: bool, refresh_pid: Option<u32>) -> String {
                     .map_or_else(|| "-".to_owned(), age_text),
                 t.hint.clone().unwrap_or_else(|| "-".to_owned()),
                 t.state.clone().unwrap_or_else(|| "-".to_owned()),
-                t.target.display().to_string(),
+                escape_controls(&t.target.display().to_string()),
                 match (&t.unmanaged_reason, t.registered) {
                     (None, _) => "managed".to_owned(),
                     (Some(reason), true) => format!("unmanaged ({reason})"),

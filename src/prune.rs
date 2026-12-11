@@ -332,10 +332,10 @@ impl Plan {
         &self.seen.state
     }
 
-    /// `T`'s device and inode as seen when the plan was made.
+    /// `T`'s descriptor-verified device and inode from the planner's managed check.
     #[must_use]
-    pub fn ids(&self) -> Option<(u64, u64)> {
-        self.seen.ids
+    pub fn managed_ids(&self) -> Option<(u64, u64)> {
+        self.seen.managed_ids
     }
 }
 
@@ -344,6 +344,7 @@ struct Seen {
     generation: u64,
     state: String,
     ids: Option<(u64, u64)>,
+    managed_ids: Option<(u64, u64)>,
     /// The last build's time: the incremental sweep skips a target that a
     /// build used since the plan.
     last_used_ms: u64,
@@ -567,7 +568,7 @@ fn managed(
     cfg: &Config,
     hints: Option<&Hints>,
     deep: bool,
-) -> Result<Evidence, String> {
+) -> Result<(Evidence, (u64, u64)), String> {
     let t = &entry.target;
     // 1. Registered (this entry). (The marker is read once, below, through
     //    the directory that was found owned.)
@@ -658,7 +659,7 @@ fn managed(
             return Err("target-changed-during-the-check".to_owned());
         }
     }
-    Ok(evidence)
+    Ok((evidence, owned_ids))
 }
 
 /// Fails if a `.git` exists anywhere under `t`, or if the walk can't be
@@ -3183,7 +3184,10 @@ fn plan_one(
     let stamp = target::use_stamp_with_mtime(home, &entry.id);
     let use_seq = stamp.map(|(count, _)| count);
     let last_use_ms = effective_last_use_ms(entry, stamp.map(|(_, mtime)| mtime));
-    let managed = managed(entry, cfg, hints, true);
+    let (managed, managed_ids) = match managed(entry, cfg, hints, true) {
+        Ok((evidence, ids)) => (Ok(evidence), Some(ids)),
+        Err(why) => (Err(why), None),
+    };
     if options.incremental {
         let (action, items, why, refused) = plan_incremental(entry, cfg, &managed, last_use_ms);
         let bytes = items.iter().map(|i| i.bytes).sum();
@@ -3201,6 +3205,7 @@ fn plan_one(
                 generation: entry.generation,
                 state: entry.state.clone(),
                 ids: target::ids(&entry.target),
+                managed_ids,
                 last_used_ms: entry.last_used_ms,
                 use_seq,
                 incremental: true,
@@ -3263,6 +3268,7 @@ fn plan_one(
             generation: entry.generation,
             state: entry.state.clone(),
             ids: target::ids(&entry.target),
+            managed_ids,
             last_used_ms: entry.last_used_ms,
             use_seq,
             incremental: false,
@@ -4311,7 +4317,7 @@ pub fn apply_paced(
                 reason: format!("unmanaged ({why})"),
             };
         }
-        Ok(now) if Some(&now) != plan.managed.as_ref().ok() => {
+        Ok((now, _)) if Some(&now) != plan.managed.as_ref().ok() => {
             return Outcome::Skipped {
                 reason: "its ownership evidence changed since the plan".to_owned(),
             };
