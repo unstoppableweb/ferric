@@ -1855,6 +1855,26 @@ pub fn plan(home: &Home, cfg: &Config, hints: Option<&Hints>, options: &Options)
         .collect()
 }
 
+/// The plan for one already-resolved target key, compared directly against
+/// registry entries without re-canonicalizing `target`. Writes nothing.
+#[must_use]
+pub fn plan_exact_target(
+    home: &Home,
+    cfg: &Config,
+    hints: Option<&Hints>,
+    target: &Path,
+) -> Vec<Plan> {
+    let options = Options {
+        target: Some(target.to_path_buf()),
+        ..Options::default()
+    };
+    target::list(home)
+        .into_iter()
+        .filter(|entry| entry.target == target)
+        .map(|entry| plan_one(home, &entry, cfg, hints, &options))
+        .collect()
+}
+
 fn effective_last_use_ms(entry: &Entry, stamp_file_mtime: Option<u64>) -> u64 {
     stamp_file_mtime.map_or_else(now_ms, |mtime| entry.last_used_ms.max(mtime))
 }

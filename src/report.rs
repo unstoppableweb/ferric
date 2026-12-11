@@ -700,7 +700,10 @@ fn join(rows: &[TargetRow], clean: Option<&Clean>, only: Option<&Path>) -> Vec<R
         .iter()
         .filter(|row| only_key.as_ref().is_none_or(|key| &row.target == key))
         .map(|row| {
-            let found = kache.remove(&canonical(&row.target));
+            let found = match only_key.as_ref() {
+                Some(key) => kache.remove(key),
+                None => kache.remove(&canonical(&row.target)),
+            };
             ReportTarget {
                 target: row.target.clone(),
                 worktree: Some(row.worktree.clone()),
@@ -1125,15 +1128,16 @@ fn scan_dir_apfs_private_at(
     }
 
     // Re-verify every recorded link of each fully-accounted hard-linked inode
-    // through `root` descriptors so a link moved during the walk cannot satisfy
-    // `links.len() == nlink` while an external link still exists.
+    // through `root` descriptors (including live link count and ctime) so a
+    // link moved or added outside the target during the walk cannot satisfy
+    // `links.len() == nlink`.
     for item in seen_inodes.values() {
         if let ObservedInode::HardLink {
             nlink,
             private_size,
+            ctime,
             stat,
             links,
-            ..
         } = item
             && links.len() as u64 == *nlink
         {
@@ -1157,7 +1161,20 @@ fn scan_dir_apfs_private_at(
                 {
                     return unknown("hard-linked file changed during scan");
                 }
-                if parent.stat(leaf).ok() != Some(Some(*stat)) {
+                let Ok(file) = parent.open_file(leaf, libc::O_RDONLY) else {
+                    return unknown("hard-linked file changed during scan");
+                };
+                let Ok(cur_stat) = fsat::file_stat(&file) else {
+                    return unknown("hard-linked file changed during scan");
+                };
+                let Ok(cur_meta) = file.metadata() else {
+                    return unknown("hard-linked file changed during scan");
+                };
+                if cur_stat != *stat
+                    || cur_meta.nlink() != *nlink
+                    || (cur_meta.ctime(), cur_meta.ctime_nsec()) != *ctime
+                    || parent.stat(leaf).ok() != Some(Some(*stat))
+                {
                     return unknown("hard-linked file changed during scan");
                 }
             }

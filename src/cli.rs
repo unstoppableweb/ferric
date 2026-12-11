@@ -656,26 +656,27 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
         } => {
             let hints = hints::load(cfg).ok();
             let resolved_target = target.as_deref().map(crate::report::resolve_target_key);
-            let options = crate::prune::Options {
-                target: resolved_target.clone(),
-                ..crate::prune::Options::default()
+            let plans = match resolved_target.as_deref() {
+                Some(exact) => crate::prune::plan_exact_target(home, cfg, hints.as_ref(), exact),
+                None => {
+                    crate::prune::plan(home, cfg, hints.as_ref(), &crate::prune::Options::default())
+                }
             };
-            let rows: Vec<crate::report::TargetRow> =
-                crate::prune::plan(home, cfg, hints.as_ref(), &options)
-                    .into_iter()
-                    .map(|plan| crate::report::TargetRow {
-                        hint: hints
-                            .as_ref()
-                            .and_then(|h| h.find(&plan.worktree))
-                            .map(|w| format!("{:?}", w.state).to_lowercase()),
-                        managed: plan.managed.as_ref().map(|_| ()).map_err(Clone::clone),
-                        planned_bytes: plan.bytes,
-                        state: plan.state().to_owned(),
-                        target_ids: plan.managed_ids(),
-                        target: plan.target,
-                        worktree: plan.worktree,
-                    })
-                    .collect();
+            let rows: Vec<crate::report::TargetRow> = plans
+                .into_iter()
+                .map(|plan| crate::report::TargetRow {
+                    hint: hints
+                        .as_ref()
+                        .and_then(|h| h.find(&plan.worktree))
+                        .map(|w| format!("{:?}", w.state).to_lowercase()),
+                    managed: plan.managed.as_ref().map(|_| ()).map_err(Clone::clone),
+                    planned_bytes: plan.bytes,
+                    state: plan.state().to_owned(),
+                    target_ids: plan.managed_ids(),
+                    target: plan.target,
+                    worktree: plan.worktree,
+                })
+                .collect();
             crate::report::run(home, cfg, &rows, json, refresh, resolved_target.as_deref())
         }
         Command::ReportRefresh => crate::report::refresh_worker(home, cfg),
