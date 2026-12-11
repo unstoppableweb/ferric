@@ -220,6 +220,7 @@ impl Default for ScanLimits {
 /// One target in the report.
 #[derive(Debug, Serialize)]
 struct ReportTarget {
+    #[serde(serialize_with = "serialize_path")]
     target: PathBuf,
     worktree: Option<PathBuf>,
     /// Ferric has a row for it.
@@ -552,14 +553,40 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Serializes a path as its UTF-8 string, or with reversible `\xHH` escapes
+/// for non-UTF-8 Unix path bytes so JSON output never aborts on valid OS paths.
+fn serialize_path<S: serde::Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    if let Some(text) = path.to_str() {
+        return serializer.serialize_str(text);
+    }
+    use std::fmt::Write as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let mut out = String::new();
+    for chunk in path.as_os_str().as_bytes().utf8_chunks() {
+        for ch in chunk.valid().chars() {
+            if ch == '\\' {
+                out.push_str("\\\\");
+            } else {
+                out.push(ch);
+            }
+        }
+        for byte in chunk.invalid() {
+            let _ = write!(out, "\\x{byte:02x}");
+        }
+    }
+    serializer.serialize_str(&out)
+}
+
 /// Resolves a `--target` selector to one canonical registry key, even when the
 /// target directory no longer exists (for example after a whole-target prune).
 ///
 /// Resolves existing prefixes through the file system left-to-right before
-/// handling `..`, so symlinks are resolved before `..` is applied and `..`
-/// after a missing component is never lexically collapsed onto another target.
+/// handling `..` (including bounded expansion of dangling symlinks), so
+/// symlinks are resolved before `..` is applied and `..` after a missing
+/// component is never lexically collapsed onto another target.
 #[must_use]
 pub fn resolve_target_key(path: &Path) -> PathBuf {
+    const MAX_SYMLINKS: usize = 40;
     if let Ok(canon) = std::fs::canonicalize(path) {
         return canon;
     }
@@ -570,43 +597,60 @@ pub fn resolve_target_key(path: &Path) -> PathBuf {
             .map(|cwd| std::fs::canonicalize(&cwd).unwrap_or(cwd))
             .unwrap_or_default()
     };
+    let mut queue: std::collections::VecDeque<OsString> = path
+        .components()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
     let mut missing = false;
-    for component in path.components() {
-        match component {
-            std::path::Component::RootDir => {
-                cur = PathBuf::from("/");
-                missing = false;
-            }
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if missing {
-                    cur.push("..");
-                } else {
-                    let candidate = cur.join("..");
-                    match std::fs::canonicalize(&candidate) {
-                        Ok(canon) => cur = canon,
-                        Err(_) => {
-                            cur = candidate;
-                            missing = true;
-                        }
+    let mut symlinks = 0usize;
+    while let Some(raw) = queue.pop_front() {
+        if raw == "/" {
+            cur = PathBuf::from("/");
+            missing = false;
+            continue;
+        }
+        if raw == "." {
+            continue;
+        }
+        if raw == ".." {
+            if missing {
+                cur.push("..");
+            } else {
+                let candidate = cur.join("..");
+                match std::fs::canonicalize(&candidate) {
+                    Ok(canon) => cur = canon,
+                    Err(_) => {
+                        cur = candidate;
+                        missing = true;
                     }
                 }
             }
-            std::path::Component::Normal(name) => {
-                let candidate = cur.join(name);
-                if missing {
+            continue;
+        }
+        let candidate = cur.join(&raw);
+        if missing {
+            cur = candidate;
+            continue;
+        }
+        match std::fs::canonicalize(&candidate) {
+            Ok(canon) => cur = canon,
+            Err(_) => {
+                if symlinks < MAX_SYMLINKS
+                    && let Ok(dest) = std::fs::read_link(&candidate)
+                {
+                    symlinks += 1;
+                    let mut parts: Vec<OsString> = dest
+                        .components()
+                        .map(|c| c.as_os_str().to_os_string())
+                        .collect();
+                    while let Some(part) = parts.pop() {
+                        queue.push_front(part);
+                    }
+                } else {
                     cur = candidate;
-                } else {
-                    match std::fs::canonicalize(&candidate) {
-                        Ok(canon) => cur = canon,
-                        Err(_) => {
-                            cur = candidate;
-                            missing = true;
-                        }
-                    }
+                    missing = true;
                 }
             }
-            std::path::Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
         }
     }
     cur
@@ -617,14 +661,15 @@ pub fn resolve_target_key(path: &Path) -> PathBuf {
 const MARKER_LIMIT: usize = 64 * 1024;
 
 /// Ferric's rows joined to Kache's by canonical target path, then Kache's
-/// targets with no row, sorted by target path. When `only` is `Some`, only
-/// that target is included.
+/// targets with no row, sorted by target path. When `only` is `Some`, it is
+/// used as a fixed resolved target key (without re-canonicalizing it) so a
+/// concurrent path swap cannot redirect the report to another target.
 fn join(rows: &[TargetRow], clean: Option<&Clean>, only: Option<&Path>) -> Vec<ReportTarget> {
-    let only_canon = only.map(resolve_target_key);
+    let only_key = only.map(Path::to_path_buf);
     let mut kache: BTreeMap<PathBuf, (&CleanTarget, bool)> = BTreeMap::new();
     if let Some(clean) = clean {
         let normalize = |p: &Path| {
-            if only_canon.is_some() {
+            if only_key.is_some() {
                 resolve_target_key(p)
             } else {
                 canonical(p)
@@ -632,13 +677,13 @@ fn join(rows: &[TargetRow], clean: Option<&Clean>, only: Option<&Path>) -> Vec<R
         };
         for row in &clean.targets {
             let path = normalize(&row.path);
-            if only_canon.as_ref().is_none_or(|t| t == &path) {
+            if only_key.as_ref().is_none_or(|t| t == &path) {
                 kache.insert(path, (row, true));
             }
         }
         for row in &clean.kept {
             let path = normalize(&row.path);
-            if only_canon.as_ref().is_none_or(|t| t == &path) {
+            if only_key.as_ref().is_none_or(|t| t == &path) {
                 kache.entry(path).or_insert((row, false));
             }
         }
@@ -653,12 +698,7 @@ fn join(rows: &[TargetRow], clean: Option<&Clean>, only: Option<&Path>) -> Vec<R
     };
     let mut out: Vec<ReportTarget> = rows
         .iter()
-        .filter(|row| match (only, only_canon.as_ref()) {
-            (Some(raw), Some(canon)) => {
-                row.target == raw || &row.target == canon || &canonical(&row.target) == canon
-            }
-            _ => true,
-        })
+        .filter(|row| only_key.as_ref().is_none_or(|key| &row.target == key))
         .map(|row| {
             let found = kache.remove(&canonical(&row.target));
             ReportTarget {
@@ -692,7 +732,7 @@ fn join(rows: &[TargetRow], clean: Option<&Clean>, only: Option<&Path>) -> Vec<R
         kache: Some(figures(found)),
     }));
     if out.is_empty()
-        && let Some(target) = only_canon
+        && let Some(target) = only_key
     {
         out.push(ReportTarget {
             target,
@@ -847,7 +887,7 @@ fn scan_dir_apfs_private_at(
             private_size: u64,
             ctime: (i64, i64),
             stat: fsat::Stat,
-            links: HashSet<(u64, OsString)>,
+            links: HashMap<(u64, OsString), Vec<OsString>>,
         },
     }
     fn list_dir(
@@ -1036,18 +1076,23 @@ fn scan_dir_apfs_private_at(
                 }
                 total_bytes = total_bytes.saturating_add(private_size);
             } else {
+                let mut rel_path: Vec<OsString> =
+                    stack.iter().filter_map(|f| f.name.clone()).collect();
+                rel_path.push(name.clone());
                 match seen_inodes.entry(before_stat.ids.1) {
                     std::collections::hash_map::Entry::Vacant(slot) => {
                         if hard_links_tracked >= limits.max_hard_links {
                             return unknown("hard-link tracking limit exceeded");
                         }
                         hard_links_tracked += 1;
+                        let mut links = HashMap::new();
+                        links.insert((parent_ino, name), rel_path);
                         slot.insert(ObservedInode::HardLink {
                             nlink,
                             private_size,
                             ctime: before_ctime,
                             stat: before_stat,
-                            links: HashSet::from([(parent_ino, name)]),
+                            links,
                         });
                     }
                     std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get_mut() {
@@ -1065,7 +1110,7 @@ fn scan_dir_apfs_private_at(
                                 || *prev_size != private_size
                                 || *prev_ctime != before_ctime
                                 || *prev_stat != before_stat
-                                || !links.insert((parent_ino, name))
+                                || links.insert((parent_ino, name), rel_path).is_some()
                                 || links.len() as u64 > *prev_nlink
                             {
                                 return unknown("hard-linked file changed during scan");
@@ -1079,15 +1124,43 @@ fn scan_dir_apfs_private_at(
         }
     }
 
+    // Re-verify every recorded link of each fully-accounted hard-linked inode
+    // through `root` descriptors so a link moved during the walk cannot satisfy
+    // `links.len() == nlink` while an external link still exists.
     for item in seen_inodes.values() {
         if let ObservedInode::HardLink {
             nlink,
             private_size,
+            stat,
             links,
             ..
         } = item
             && links.len() as u64 == *nlink
         {
+            for ((expected_parent_ino, _), rel_path) in links {
+                if started.elapsed() > limits.max_duration {
+                    return unknown("scan time limit exceeded");
+                }
+                let Some((leaf, parents)) = rel_path.split_last() else {
+                    return unknown("hard-linked file changed during scan");
+                };
+                let mut cur_dir: Option<fsat::Dir> = None;
+                for part in parents {
+                    let parent = cur_dir.as_ref().unwrap_or(root);
+                    match parent.child(part) {
+                        Ok(next) => cur_dir = Some(next),
+                        Err(_) => return unknown("hard-linked file changed during scan"),
+                    }
+                }
+                let parent = cur_dir.as_ref().unwrap_or(root);
+                if parent.self_stat().map(|s| s.ids).ok() != Some((root_dev, *expected_parent_ino))
+                {
+                    return unknown("hard-linked file changed during scan");
+                }
+                if parent.stat(leaf).ok() != Some(Some(*stat)) {
+                    return unknown("hard-linked file changed during scan");
+                }
+            }
             total_bytes = total_bytes.saturating_add(*private_size);
         }
     }
