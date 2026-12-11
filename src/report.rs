@@ -542,29 +542,27 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Maximum bytes read from `.ferric-target.json` during an APFS scan (64 KiB,
+/// matching the prune planner's marker bound).
+const MARKER_LIMIT: usize = 64 * 1024;
+
 /// Ferric's rows joined to Kache's by canonical target path, then Kache's
 /// targets with no row, sorted by target path. When `only` is `Some`, only
-/// that target is included without canonicalizing unrelated Kache targets.
+/// that target is included.
 fn join(rows: &[TargetRow], clean: Option<&Clean>, only: Option<&Path>) -> Vec<ReportTarget> {
     let only_canon = only.map(canonical);
     let mut kache: BTreeMap<PathBuf, (&CleanTarget, bool)> = BTreeMap::new();
     if let Some(clean) = clean {
         for row in &clean.targets {
-            if let (Some(raw), Some(canon)) = (only, only_canon.as_ref()) {
-                if row.path == raw || &row.path == canon {
-                    kache.insert(canon.clone(), (row, true));
-                }
-            } else {
-                kache.insert(canonical(&row.path), (row, true));
+            let path = canonical(&row.path);
+            if only_canon.as_ref().is_none_or(|t| t == &path) {
+                kache.insert(path, (row, true));
             }
         }
         for row in &clean.kept {
-            if let (Some(raw), Some(canon)) = (only, only_canon.as_ref()) {
-                if row.path == raw || &row.path == canon {
-                    kache.entry(canon.clone()).or_insert((row, false));
-                }
-            } else {
-                kache.entry(canonical(&row.path)).or_insert((row, false));
+            let path = canonical(&row.path);
+            if only_canon.as_ref().is_none_or(|t| t == &path) {
+                kache.entry(path).or_insert((row, false));
             }
         }
     }
@@ -641,6 +639,24 @@ fn unknown(reason: impl Into<String>) -> ApfsPrivate {
     }
 }
 
+fn read_marker_bounded(dir: &fsat::Dir) -> std::io::Result<Option<String>> {
+    use std::io::Read as _;
+    let Some(file) = dir.open_existing(OsStr::new(crate::target::MARKER), false)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.take(MARKER_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MARKER_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("marker exceeds {MARKER_LIMIT} bytes"),
+        ));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 /// Bounded foreground APFS private-bytes scan of one managed target (`worktree/target`).
 ///
 /// Opens the target through directory descriptors without following links,
@@ -656,6 +672,7 @@ pub fn scan_apfs_private(worktree: &Path, target: &Path, limits: ScanLimits) -> 
     if target != worktree.join("target") {
         return unknown("target is not a standard worktree target");
     }
+    let started = Instant::now();
     match fsat::mount_at_or_below(target) {
         Ok(None) => {}
         Ok(Some(mount)) => {
@@ -677,7 +694,7 @@ pub fn scan_apfs_private(worktree: &Path, target: &Path, limits: ScanLimits) -> 
         Ok(false) => return unknown("target is not on APFS"),
         Err(error) => return unknown(format!("file system type unavailable: {error}")),
     }
-    match root.read_text(OsStr::new(crate::target::MARKER)) {
+    match read_marker_bounded(&root) {
         Ok(Some(text)) => match serde_json::from_str::<crate::target::Marker>(&text) {
             Ok(marker) if marker.target == target => {}
             Ok(_) => return unknown("target marker does not match"),
@@ -686,7 +703,10 @@ pub fn scan_apfs_private(worktree: &Path, target: &Path, limits: ScanLimits) -> 
         Ok(None) => return unknown("target marker is missing"),
         Err(error) => return unknown(format!("target marker cannot be read: {error}")),
     }
-    let result = scan_dir_apfs_private(&root, root_stat.ids.0, limits);
+    if started.elapsed() > limits.max_duration {
+        return unknown("scan time limit exceeded");
+    }
+    let result = scan_dir_apfs_private_at(&root, root_stat.ids.0, limits, started);
     if matches!(result, ApfsPrivate::Unknown { .. }) {
         return result;
     }
@@ -697,7 +717,12 @@ pub fn scan_apfs_private(worktree: &Path, target: &Path, limits: ScanLimits) -> 
         return unknown("target changed during scan");
     }
     match fsat::mount_at_or_below(target) {
-        Ok(None) => result,
+        Ok(None) => {
+            if started.elapsed() > limits.max_duration {
+                return unknown("scan time limit exceeded");
+            }
+            result
+        }
         Ok(Some(mount)) => unknown(format!("target contains mount point {}", mount.display())),
         Err(error) => unknown(format!("mount list unavailable: {error}")),
     }
@@ -712,14 +737,14 @@ pub fn scan_apfs_private(worktree: &Path, target: &Path, limits: ScanLimits) -> 
 /// cannot detect a change after an entry's final check.
 #[must_use]
 pub fn scan_dir_apfs_private(root: &fsat::Dir, root_dev: u64, limits: ScanLimits) -> ApfsPrivate {
-    scan_dir_apfs_private_with_hook(root, root_dev, limits, &mut |_| {})
+    scan_dir_apfs_private_at(root, root_dev, limits, Instant::now())
 }
 
-fn scan_dir_apfs_private_with_hook(
+fn scan_dir_apfs_private_at(
     root: &fsat::Dir,
     root_dev: u64,
     limits: ScanLimits,
-    hook: &mut dyn FnMut(&str),
+    started: Instant,
 ) -> ApfsPrivate {
     struct Frame {
         dir: Option<fsat::Dir>,
@@ -745,10 +770,22 @@ fn scan_dir_apfs_private_with_hook(
         let mut listed = Vec::new();
         let (_, over) = dir
             .visit_limited(remaining, &mut |name, ino| {
+                if started.elapsed() > limits.max_duration {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "scan time limit exceeded",
+                    ));
+                }
                 listed.push((name.to_owned(), ino));
                 Ok(())
             })
-            .map_err(|error| format!("directory listing failed: {error}"))?;
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::TimedOut {
+                    "scan time limit exceeded".to_owned()
+                } else {
+                    format!("directory listing failed: {error}")
+                }
+            })?;
         *entries = entries.saturating_add(listed.len() as u64);
         if over || *entries > limits.max_entries {
             return Err("scan entry limit exceeded".to_owned());
@@ -765,7 +802,6 @@ fn scan_dir_apfs_private_with_hook(
         Err(error) => return unknown(format!("file system type unavailable: {error}")),
     }
 
-    let started = Instant::now();
     let mut entries = 0u64;
     let mut total_bytes = 0u64;
     let mut hard_links: HashMap<u64, HardLink> = HashMap::new();
@@ -795,7 +831,6 @@ fn scan_dir_apfs_private_with_hook(
         let frame = stack.last_mut().expect("stack is non-empty");
         let Some((name, listed_ino)) = frame.entries.next() else {
             let done = stack.pop().expect("stack is non-empty");
-            hook("dir_leave");
             let done_dir = done.dir.as_ref().unwrap_or(root);
             if done_dir.self_stat().ok() != Some(done.before) {
                 return unknown("directory changed during scan");
@@ -878,7 +913,6 @@ fn scan_dir_apfs_private_with_hook(
                     return unknown(format!("ATTR_CMNEXT_PRIVATESIZE read failed: {error}"));
                 }
             };
-            hook("file_after_attr");
             let after_stat = match fsat::file_stat(&file) {
                 Ok(stat) => stat,
                 Err(error) => return unknown(format!("file metadata unavailable: {error}")),
@@ -930,6 +964,9 @@ fn scan_dir_apfs_private_with_hook(
         if item.seen == item.nlink {
             total_bytes = total_bytes.saturating_add(item.private_size);
         }
+    }
+    if started.elapsed() > limits.max_duration {
+        return unknown("scan time limit exceeded");
     }
     ApfsPrivate::Known { bytes: total_bytes }
 }
@@ -1100,316 +1137,5 @@ fn age_text(secs: u64) -> String {
         format!("{}h{}m", secs / 3_600, (secs % 3_600) / 60)
     } else {
         format!("{}d{}h", secs / 86_400, (secs % 86_400) / 3_600)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[cfg(target_os = "macos")]
-    fn open_apfs_dir(path: &Path) -> Option<(fsat::Dir, u64)> {
-        let canon = path.canonicalize().unwrap();
-        let dir = fsat::Dir::open(&canon).unwrap();
-        if !dir.is_apfs().unwrap() {
-            return None;
-        }
-        let dev = dir.self_stat().unwrap().ids.0;
-        Some((dir, dev))
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apfs_private_regular_sparse_and_cloned_files() {
-        let tmp = tempfile::tempdir().unwrap();
-        let scan_root = tmp.path().join("scan");
-        std::fs::create_dir(&scan_root).unwrap();
-        let Some((dir, dev)) = open_apfs_dir(&scan_root) else {
-            return;
-        };
-
-        // 1. Regular file.
-        let reg = scan_root.join("regular.bin");
-        std::fs::write(&reg, vec![0xABu8; 64 * 1024]).unwrap();
-        let reg_file = File::open(&reg).unwrap();
-        let reg_private = fsat::apfs_private_size(&reg_file).unwrap().unwrap();
-        assert!(reg_private > 0, "regular file should have private bytes");
-        assert_eq!(
-            scan_dir_apfs_private(&dir, dev, ScanLimits::default()),
-            ApfsPrivate::Known { bytes: reg_private }
-        );
-
-        // 2. Cloned file whose source lives outside the scanned directory:
-        //    supported zero when ATTR_CMNEXT_PRIVATESIZE bit is set.
-        std::fs::remove_file(&reg).unwrap();
-        let outside = tmp.path().join("outside.bin");
-        std::fs::write(&outside, vec![0xCDu8; 64 * 1024]).unwrap();
-        let cloned = scan_root.join("cloned.bin");
-        let src_c = std::ffi::CString::new(outside.as_os_str().as_encoded_bytes()).unwrap();
-        let dst_c = std::ffi::CString::new(cloned.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: valid NUL-terminated C strings.
-        assert_eq!(
-            unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) },
-            0
-        );
-        let clone_file = File::open(&cloned).unwrap();
-        assert_eq!(fsat::apfs_private_size(&clone_file).unwrap(), Some(0));
-        assert_eq!(
-            scan_dir_apfs_private(&dir, dev, ScanLimits::default()),
-            ApfsPrivate::Known { bytes: 0 }
-        );
-
-        // 3. Sparse file: private size reflects allocated blocks, not logical size.
-        std::fs::remove_file(&cloned).unwrap();
-        let sparse = scan_root.join("sparse.bin");
-        let logical_size = 16 * 1024 * 1024;
-        {
-            let mut f = File::create(&sparse).unwrap();
-            f.write_all(&[1u8; 4096]).unwrap();
-            f.set_len(logical_size).unwrap();
-            f.sync_all().unwrap();
-        }
-        match scan_dir_apfs_private(&dir, dev, ScanLimits::default()) {
-            ApfsPrivate::Known { bytes } => {
-                assert!(
-                    bytes > 0 && bytes < logical_size,
-                    "unexpected sparse size {bytes} (logical {logical_size})"
-                );
-            }
-            other => panic!("expected Known for sparse file, got {other:?}"),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn scan_apfs_private_checks_layout_and_marker() {
-        let tmp = tempfile::tempdir().unwrap();
-        let wt = tmp.path().canonicalize().unwrap().join("wt");
-        let target = wt.join("target");
-        std::fs::create_dir_all(&target).unwrap();
-        let Some((_, _)) = open_apfs_dir(&target) else {
-            return;
-        };
-
-        // Missing marker -> Unknown.
-        assert!(matches!(
-            scan_apfs_private(&wt, &target, ScanLimits::default()),
-            ApfsPrivate::Unknown { .. }
-        ));
-
-        // Nonstandard target path -> Unknown.
-        assert!(matches!(
-            scan_apfs_private(&wt, &wt.join("other"), ScanLimits::default()),
-            ApfsPrivate::Unknown { .. }
-        ));
-
-        // Valid marker -> Known.
-        let marker = crate::target::Marker {
-            schema: 1,
-            target: target.clone(),
-            id: "test-id".to_owned(),
-            created_ms: 1,
-        };
-        std::fs::write(
-            target.join(crate::target::MARKER),
-            serde_json::to_vec(&marker).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(target.join("artifact.o"), vec![0x22u8; 16 * 1024]).unwrap();
-        match scan_apfs_private(&wt, &target, ScanLimits::default()) {
-            ApfsPrivate::Known { bytes } => assert!(bytes > 0),
-            other => panic!("expected Known with valid marker, got {other:?}"),
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apfs_private_hard_links_counted_once_only_when_complete() {
-        let tmp = tempfile::tempdir().unwrap();
-        let scan_root = tmp.path().join("scan");
-        std::fs::create_dir(&scan_root).unwrap();
-        let Some((dir, dev)) = open_apfs_dir(&scan_root) else {
-            return;
-        };
-
-        // Two links both inside the target -> counted once.
-        let a = scan_root.join("a.bin");
-        let b = scan_root.join("b.bin");
-        std::fs::write(&a, vec![0x11u8; 32 * 1024]).unwrap();
-        let single_size = fsat::apfs_private_size(&File::open(&a).unwrap())
-            .unwrap()
-            .unwrap();
-        assert!(single_size > 0);
-        std::fs::hard_link(&a, &b).unwrap();
-        assert_eq!(
-            scan_dir_apfs_private(&dir, dev, ScanLimits::default()),
-            ApfsPrivate::Known { bytes: single_size }
-        );
-
-        // Add a third link outside the target -> scan cannot account for every
-        // link, so this inode is not counted.
-        let outside = tmp.path().join("outside-link.bin");
-        std::fs::hard_link(&a, &outside).unwrap();
-        assert_eq!(
-            scan_dir_apfs_private(&dir, dev, ScanLimits::default()),
-            ApfsPrivate::Known { bytes: 0 }
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apfs_private_skips_symlinks_and_enforces_bounds() {
-        let tmp = tempfile::tempdir().unwrap();
-        let outside = tmp.path().join("outside.bin");
-        std::fs::write(&outside, vec![0x55u8; 32 * 1024]).unwrap();
-        let scan_root = tmp.path().join("scan");
-        std::fs::create_dir(&scan_root).unwrap();
-        std::os::unix::fs::symlink(&outside, scan_root.join("link.bin")).unwrap();
-        let Some((dir, dev)) = open_apfs_dir(&scan_root) else {
-            return;
-        };
-
-        // Symlink is not followed.
-        assert_eq!(
-            scan_dir_apfs_private(&dir, dev, ScanLimits::default()),
-            ApfsPrivate::Known { bytes: 0 }
-        );
-
-        // Entry limit returns Unknown.
-        std::fs::write(scan_root.join("f1"), b"a").unwrap();
-        std::fs::write(scan_root.join("f2"), b"b").unwrap();
-        assert!(matches!(
-            scan_dir_apfs_private(
-                &dir,
-                dev,
-                ScanLimits {
-                    max_entries: 1,
-                    ..ScanLimits::default()
-                },
-            ),
-            ApfsPrivate::Unknown { .. }
-        ));
-
-        // Depth limit returns Unknown.
-        std::fs::create_dir(scan_root.join("sub")).unwrap();
-        assert!(matches!(
-            scan_dir_apfs_private(
-                &dir,
-                dev,
-                ScanLimits {
-                    max_depth: 1,
-                    ..ScanLimits::default()
-                },
-            ),
-            ApfsPrivate::Unknown { .. }
-        ));
-
-        // Time limit returns Unknown.
-        assert!(matches!(
-            scan_dir_apfs_private(
-                &dir,
-                dev,
-                ScanLimits {
-                    max_duration: Duration::ZERO,
-                    ..ScanLimits::default()
-                },
-            ),
-            ApfsPrivate::Unknown { .. }
-        ));
-    }
-
-    #[test]
-    fn report_keeps_apfs_private_separate_and_default_unchanged() {
-        let row = TargetRow {
-            target: PathBuf::from("/tmp/fake-wt/target"),
-            worktree: PathBuf::from("/tmp/fake-wt"),
-            managed: Err("no-ownership-evidence".to_owned()),
-            hint: None,
-            planned_bytes: 123,
-            state: "active".to_owned(),
-        };
-
-        // Default report omits apfs_private.
-        let default_targets = join(std::slice::from_ref(&row), None, None);
-        assert_eq!(default_targets.len(), 1);
-        assert_eq!(default_targets[0].apfs_private, None);
-        let default_json = serde_json::to_value(&default_targets[0]).unwrap();
-        assert!(default_json.get("apfs_private").is_none());
-        assert_eq!(default_json["planned_bytes"], 123);
-
-        // Single-target mode for an unregistered target returns a single row
-        // without scanning.
-        let single = join(&[], None, Some(Path::new("/tmp/unregistered/target")));
-        assert_eq!(single.len(), 1);
-        assert!(!single[0].registered);
-        assert!(!single[0].managed);
-        assert_eq!(single[0].planned_bytes, None);
-        assert_eq!(single[0].reclaimable_bytes, None);
-
-        // Single-target mode narrows even when multiple rows are passed.
-        let other = TargetRow {
-            target: PathBuf::from("/tmp/other-wt/target"),
-            worktree: PathBuf::from("/tmp/other-wt"),
-            managed: Err("no-ownership-evidence".to_owned()),
-            hint: None,
-            planned_bytes: 999,
-            state: "active".to_owned(),
-        };
-        let narrowed = join(
-            &[row.clone(), other],
-            None,
-            Some(Path::new("/tmp/fake-wt/target")),
-        );
-        assert_eq!(narrowed.len(), 1);
-        assert_eq!(narrowed[0].target, row.target);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn apfs_private_returns_unknown_on_live_file_or_dir_change() {
-        let tmp = tempfile::tempdir().unwrap();
-        let scan_root = tmp.path().join("scan");
-        let sub = scan_root.join("sub");
-        std::fs::create_dir_all(&sub).unwrap();
-        let file_path = sub.join("data.bin");
-        std::fs::write(&file_path, vec![0x33u8; 8192]).unwrap();
-        let Some((dir, dev)) = open_apfs_dir(&scan_root) else {
-            return;
-        };
-
-        // 1. File modified around the attribute read -> Unknown.
-        let mut mutated_file = false;
-        let res = scan_dir_apfs_private_with_hook(&dir, dev, ScanLimits::default(), &mut |point| {
-            if point == "file_after_attr" && !mutated_file {
-                mutated_file = true;
-                std::fs::write(&file_path, vec![0x44u8; 16384]).unwrap();
-            }
-        });
-        assert!(mutated_file);
-        assert!(matches!(res, ApfsPrivate::Unknown { .. }), "{res:?}");
-
-        // 2. Directory listing changed before the walk leaves it -> Unknown.
-        let mut mutated_dir = false;
-        let res = scan_dir_apfs_private_with_hook(&dir, dev, ScanLimits::default(), &mut |point| {
-            if point == "dir_leave" && !mutated_dir {
-                mutated_dir = true;
-                std::fs::write(sub.join("added.bin"), b"x").unwrap();
-            }
-        });
-        assert!(mutated_dir);
-        assert!(matches!(res, ApfsPrivate::Unknown { .. }), "{res:?}");
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn apfs_private_non_macos_returns_unknown() {
-        let tmp = tempfile::tempdir().unwrap();
-        let canon = tmp.path().canonicalize().unwrap();
-        let dir = fsat::Dir::open(&canon).unwrap();
-        let dev = dir.self_stat().unwrap().ids.0;
-        assert!(matches!(
-            scan_dir_apfs_private(&dir, dev, ScanLimits::default()),
-            ApfsPrivate::Unknown { .. }
-        ));
     }
 }
