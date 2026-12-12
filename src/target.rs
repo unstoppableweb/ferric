@@ -174,6 +174,12 @@ pub struct RemovalClaim {
     pub parent_ids: (u64, u64),
     /// The claim directory's device and inode.
     pub claim_ids: (u64, u64),
+    /// Private removal name reserved for the claimed copy before the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_rm: Option<String>,
+    /// Private removal name reserved for the claim directory before the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir_rm: Option<String>,
 }
 
 /// Why a target is refused (exit 87).

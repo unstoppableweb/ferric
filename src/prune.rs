@@ -4783,13 +4783,13 @@ fn delete(
     };
     let mut freed = 0u64;
     let removed = match claim_dir.ids(ent) {
-        Ok(Some((now, true))) if now == ids => claim_dir.remove_expected_outcome(
+        Ok(Some((now, true))) if now == ids => claim_dir.remove_expected_outcome_guarded(
             ent,
             ids,
-            Some(&mut |b: u64| {
-                freed += b;
-                Ok(())
-            }),
+            None,
+            Some(&mut || open_verified_parent(&plan.worktree, copy.parent_ids).map(|_| ())),
+            Some(copy.copy_rm.as_os_str()),
+            Some(&mut |b: u64| freed += b),
         ),
         Ok(_) => {
             return Outcome::Skipped {
@@ -4820,6 +4820,7 @@ fn delete(
                 &aside_name,
                 &claiming,
                 plan.bytes,
+                freed,
             ),
             Err(error) => Outcome::Partial {
                 bytes: freed,
@@ -4941,6 +4942,7 @@ fn conflict_after_unlock(home: &Home, plan: &Plan, aside: &Path, why: &str) -> O
 /// Re-verifies the recorded worktree identity and absence of both claim and
 /// aside names, syncs the worktree, and clears `pending` through
 /// [`clear_record`]; any check, sync, or clear failure keeps the record.
+#[allow(clippy::too_many_arguments)]
 fn clear_pending(
     home: &Home,
     id: &str,
@@ -4948,7 +4950,8 @@ fn clear_pending(
     copy: &ClaimedCopy,
     aside_name: &OsStr,
     pending: &Pending,
-    bytes: u64,
+    done_bytes: u64,
+    freed_bytes: u64,
 ) -> Outcome {
     let absent_in_recorded = || {
         open_verified_parent(worktree, copy.parent_ids).is_ok_and(|w| {
@@ -4979,9 +4982,11 @@ fn clear_pending(
         }
         _ => Some("the worktree or claim absence could not be confirmed".to_owned()),
     };
-    note.map_or(Outcome::Done { bytes }, |error| Outcome::Partial {
-        bytes,
-        error,
+    note.map_or(Outcome::Done { bytes: done_bytes }, |error| {
+        Outcome::Partial {
+            bytes: freed_bytes,
+            error,
+        }
     })
 }
 
@@ -5087,7 +5092,12 @@ fn clear_record(
             }
             _ => format!("to clear it, {hint}"),
         };
-        return Ok(match write_tries(&registry, "W4", &before, &entry) {
+        let Some(landed) = write_tries_checked(&registry, "W4", &before, &entry, || {
+            before.pending.as_ref().is_some_and(&matches)
+        }) else {
+            return Ok(None);
+        };
+        return Ok(match landed {
             Landed::Durable => None,
             Landed::NotDurable(error) => Some(format!(
                 "the record was cleared, but its directory sync failed ({error}): after a crash \
@@ -5125,6 +5135,8 @@ struct ClaimedCopy {
     dir_name: OsString,
     parent_ids: (u64, u64),
     claim_ids: (u64, u64),
+    copy_rm: OsString,
+    dir_rm: OsString,
     path: PathBuf,
     dir_copy: Option<crate::fsat::Dir>,
 }
@@ -5157,14 +5169,15 @@ fn remove_claim_dir_in(
     parent: &crate::fsat::Dir,
     name: &OsStr,
     expected: (u64, u64),
+    priv_name: Option<&OsStr>,
 ) -> io::Result<()> {
     crate::fault::pause("prune.before-claim-dir-remove");
-    parent.remove_verified_empty_dir(name, expected)
+    parent.remove_verified_empty_dir(name, expected, priv_name)
 }
 
 fn remove_claim_dir(worktree: &Path, copy: &ClaimedCopy) -> io::Result<()> {
     let w = open_verified_parent(worktree, copy.parent_ids)?;
-    remove_claim_dir_in(&w, &copy.dir_name, copy.claim_ids)
+    remove_claim_dir_in(&w, &copy.dir_name, copy.claim_ids, Some(&copy.dir_rm))
 }
 
 fn claim_copies(
@@ -5189,9 +5202,20 @@ fn claim_copies(
                 .map_err(|e| format!("claim dir: {e}"))?;
         let st = dir.self_stat().map_err(|e| format!("claim dir: {e}"))?;
         if st.ids.0 != p_ids.0 || !ok(s.0, an, s.2, s.3) {
-            let _ = remove_claim_dir_in(s.0, &name, st.ids);
+            let _ = remove_claim_dir_in(s.0, &name, st.ids, None);
             return Err("the aside copy or claim directory changed".to_owned());
         }
+        dir.sync()
+            .and_then(|()| s.0.sync())
+            .map_err(|e| format!("sync claim dir: {e}"))?;
+        let copy_rm = format!(
+            ".ferric-rm-{}",
+            crate::fsat::random_hex().map_err(|e| format!("claim name: {e}"))?
+        );
+        let dir_rm = format!(
+            ".ferric-rm-{}",
+            crate::fsat::random_hex().map_err(|e| format!("claim name: {e}"))?
+        );
         let claim_ids = st.ids;
         let claim = RemovalClaim {
             aside: s.1.to_path_buf(),
@@ -5199,6 +5223,8 @@ fn claim_copies(
             ids: s.2,
             parent_ids: p_ids,
             claim_ids,
+            copy_rm: Some(copy_rm),
+            dir_rm: Some(dir_rm),
         };
         Ok((name, claim, an.to_os_string()))
     };
@@ -5208,7 +5234,7 @@ fn claim_copies(
             Ok(item) => staged.push(item),
             Err(e) => {
                 for (s, (name, c, _)) in specs.iter().zip(&staged) {
-                    let _ = remove_claim_dir_in(s.0, name, c.claim_ids);
+                    let _ = remove_claim_dir_in(s.0, name, c.claim_ids, None);
                 }
                 return Err(e);
             }
@@ -5225,7 +5251,7 @@ fn claim_copies(
     if let Err(failed) = target::write_observed(&registry, "claim", before, &next) {
         if matches!(failed.observed, target::Observed::Old) {
             for (s, (name, c, _)) in specs.iter().zip(&staged) {
-                let _ = remove_claim_dir_in(s.0, name, c.claim_ids);
+                let _ = remove_claim_dir_in(s.0, name, c.claim_ids, None);
             }
         }
         return Err(format!("record the removal claim: {}", failed.error));
@@ -5280,6 +5306,8 @@ fn claim_copies(
             dir_name,
             parent_ids: c.parent_ids,
             claim_ids: c.claim_ids,
+            copy_rm: OsString::from(c.copy_rm.expect("copy_rm")),
+            dir_rm: OsString::from(c.dir_rm.expect("dir_rm")),
             path: c.claimed,
             dir_copy: copy,
         });
@@ -5388,20 +5416,33 @@ enum Landed {
 /// record model), trying again up to [`RECORD_TRIES`] times, and says what the
 /// registry holds after the last failure. It never assumes what an error means.
 fn write_tries(registry: &Path, label: &str, from: &Entry, to: &Entry) -> Landed {
+    write_tries_checked(registry, label, from, to, || true).unwrap_or(Landed::Durable)
+}
+
+fn write_tries_checked(
+    registry: &Path,
+    label: &str,
+    from: &Entry,
+    to: &Entry,
+    mut check: impl FnMut() -> bool,
+) -> Option<Landed> {
     let mut last = None;
     for _ in 0..RECORD_TRIES {
+        if !check() {
+            return None;
+        }
         match target::write_observed(registry, label, from, to) {
-            Ok(()) => return Landed::Durable,
+            Ok(()) => return Some(Landed::Durable),
             Err(failed) => last = Some(failed),
         }
     }
-    match last {
+    Some(match last {
         Some(failed) if failed.observed == target::Observed::New => {
             Landed::NotDurable(failed.error)
         }
         Some(failed) => Landed::Missed(failed.observed, failed.error),
         None => Landed::Durable,
-    }
+    })
 }
 
 /// The record that `entry` holds, for a message.
@@ -6965,16 +7006,20 @@ fn finish_one(
                     reason: format!("{} doesn't match its record: unmanaged", aside.display()),
                 };
             }
-            if absent {
-                let Some(expected_parent) = *parent_ids else {
-                    return Outcome::Skipped {
-                        reason: "the delete record has no worktree identity".to_owned(),
-                    };
+            let Some(expected_parent) = *parent_ids else {
+                return Outcome::Skipped {
+                    reason: "the delete record has no worktree identity".to_owned(),
                 };
-                if !matches!(seen, Ok(None))
-                    || !w.self_stat().is_ok_and(|st| st.ids == expected_parent)
-                    || !parent_still(&entry.worktree, &w)
-                {
+            };
+            if !w.self_stat().is_ok_and(|st| st.ids == expected_parent)
+                || !parent_still(&entry.worktree, &w)
+            {
+                return Outcome::Skipped {
+                    reason: "the worktree directory changed".to_owned(),
+                };
+            }
+            if absent {
+                if !matches!(seen, Ok(None)) {
                     return Outcome::Skipped {
                         reason: "the aside's absence could not be confirmed".to_owned(),
                     };
@@ -7097,17 +7142,22 @@ fn finish_one(
             };
             let mut freed = 0u64;
             let removed = match claim_dir.ids(ent) {
-                Ok(Some((now, true))) if now == recorded => claim_dir.remove_expected_outcome(
-                    ent,
-                    recorded,
-                    Some(&mut |b: u64| {
-                        if pacer.limited() {
-                            pacer.step(b)?;
-                        }
-                        freed += b;
-                        Ok(())
-                    }),
-                ),
+                Ok(Some((now, true))) if now == recorded => claim_dir
+                    .remove_expected_outcome_guarded(
+                        ent,
+                        recorded,
+                        Some(&mut |b: u64| {
+                            if pacer.limited() {
+                                pacer.step(b)?;
+                            }
+                            Ok(())
+                        }),
+                        Some(&mut || {
+                            open_verified_parent(&entry.worktree, claim_copy.parent_ids).map(|_| ())
+                        }),
+                        Some(claim_copy.copy_rm.as_os_str()),
+                        Some(&mut |b: u64| freed += b),
+                    ),
                 Ok(_) => return changed(),
                 Err(error) => {
                     return Outcome::Skipped {
@@ -7128,6 +7178,7 @@ fn finish_one(
                             name,
                             &claiming,
                             bytes,
+                            freed,
                         ),
                         Err(error) => Outcome::Partial {
                             bytes: freed,
