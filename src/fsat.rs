@@ -550,6 +550,7 @@ impl Dir {
             }
         };
         self.rename_new(name, priv_name)?;
+        crate::fault::pause("fsat.after-private-rename");
         let restore = |primary: io::Error| match self.rename_new(priv_name, name) {
             Ok(()) => primary,
             Err(rb) => io::Error::other(format!("{primary}; rollback failed: {rb}")),
@@ -833,9 +834,13 @@ impl Dir {
     ///
     /// As [`Dir::child`], or it isn't this user's.
     pub fn child_owned(&self, name: &OsStr) -> io::Result<Dir> {
+        self.child_owned_stat(name).map(|(dir, _)| dir)
+    }
+
+    pub(crate) fn child_owned_stat(&self, name: &OsStr) -> io::Result<(Dir, Stat)> {
         let dir = self.child(name)?;
-        owned(dir.fd(), true, Path::new(name))?;
-        Ok(dir)
+        let st = owned(dir.fd(), true, Path::new(name))?;
+        Ok((dir, st))
     }
 
     /// Makes the directory `name` here (mode 0o755 before the umask) if it
@@ -1062,12 +1067,20 @@ impl Dir {
     ///
     /// It exists already, or it can't be made or opened.
     pub fn make_new_child(&self, name: &OsStr, mode: libc::mode_t) -> io::Result<Dir> {
+        self.make_new_child_stat(name, mode).map(|(dir, _)| dir)
+    }
+
+    pub(crate) fn make_new_child_stat(
+        &self,
+        name: &OsStr,
+        mode: libc::mode_t,
+    ) -> io::Result<(Dir, Stat)> {
         let cname = single(name)?;
         // SAFETY: a valid descriptor and C string.
         if unsafe { libc::mkdirat(self.fd(), cname.as_ptr(), mode) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        self.child_owned(name)
+        self.child_owned_stat(name)
     }
 }
 
@@ -1094,7 +1107,7 @@ fn single_link(fd: RawFd, name: &Path) -> io::Result<()> {
 
 /// Requires that the open descriptor `fd` is a directory (`dir`) or a
 /// regular file, owned by this user.
-fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<()> {
+fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<Stat> {
     // SAFETY: zeroed is a valid `stat` to fill.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: a valid descriptor and output buffer.
@@ -1120,7 +1133,7 @@ fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<()> {
             format!("{} belongs to another user", name.display()),
         ));
     }
-    Ok(())
+    Ok(Stat::from_raw(&st))
 }
 
 #[cfg(target_os = "macos")]

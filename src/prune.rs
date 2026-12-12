@@ -4968,6 +4968,7 @@ fn clear_pending(
             if w.sync().is_err() {
                 Some(ClearFailure::ParentSyncFailed.note(pending))
             } else {
+                crate::fault::pause("prune.before-clear-record");
                 let refused = std::cell::Cell::new(false);
                 match clear_record(home, id, |p| {
                     let ok = p == pending && absent_in_recorded();
@@ -5092,15 +5093,42 @@ fn clear_record(
             }
             _ => format!("to clear it, {hint}"),
         };
-        let Some(landed) = write_tries_checked(&registry, "W4", &before, &entry, || {
-            matches!(
-                target::stored(home, id),
-                Ok(target::Stored::Entry(cur))
-                    if cur.pending == before.pending && cur.pending.as_ref().is_some_and(&matches)
-            )
-        }) else {
-            return Ok(None);
-        };
+        let mut last = None;
+        let mut saw_new = None;
+        let mut landed = None;
+        for attempt in 0..RECORD_TRIES {
+            if attempt > 0
+                && !matches!(
+                    target::stored(home, id),
+                    Ok(target::Stored::Entry(cur))
+                        if *cur == before && cur.pending.as_ref().is_some_and(&matches)
+                )
+            {
+                let err = saw_new.take().unwrap_or_else(|| {
+                    io::Error::other("the registry changed or could not be read before retry")
+                });
+                landed = Some(Landed::NotDurable(err));
+                break;
+            }
+            match target::write_observed(&registry, "W4", &before, &entry) {
+                Ok(()) => {
+                    landed = Some(Landed::Durable);
+                    break;
+                }
+                Err(failed) => {
+                    if failed.observed == target::Observed::New && saw_new.is_none() {
+                        saw_new = Some(io::Error::other(failed.error.to_string()));
+                    }
+                    last = Some(failed);
+                    crate::fault::pause("prune.w4-after-try");
+                }
+            }
+        }
+        let landed = landed.unwrap_or(match (saw_new, last) {
+            (Some(error), _) => Landed::NotDurable(error),
+            (None, Some(failed)) => Landed::Missed(failed.observed, failed.error),
+            (None, None) => Landed::Durable,
+        });
         return Ok(match landed {
             Landed::Durable => None,
             Landed::NotDurable(error) => Some(format!(
@@ -5209,12 +5237,13 @@ fn claim_copies(
             ".ferric-rm-{}",
             crate::fsat::random_hex().map_err(|e| format!("claim name: {e}"))?
         );
-        let dir =
-            s.0.make_new_child(&name, 0o700)
+        let (dir, st) =
+            s.0.make_new_child_stat(&name, 0o700)
                 .map_err(|e| format!("claim dir: {e}"))?;
-        let st = dir.self_stat().map_err(|e| format!("claim dir: {e}"))?;
         let cleanup_one = |primary: String| -> String {
-            match remove_claim_dir_in(s.0, &name, st.ids, Some(OsStr::new(&dir_rm))) {
+            match remove_claim_dir_in(s.0, &name, st.ids, Some(OsStr::new(&dir_rm)))
+                .and_then(|()| s.0.sync())
+            {
                 Ok(()) => primary,
                 Err(rb) => format!(
                     "{primary}; cleanup {} (private {dir_rm}): {rb}",
@@ -5250,7 +5279,9 @@ fn claim_copies(
     let cleanup_staged = |mut primary: String, staged: &[(OsString, RemovalClaim, OsString)]| {
         for (s, (name, c, _)) in specs.iter().zip(staged) {
             let priv_rm = c.dir_rm.as_deref().map(OsStr::new);
-            if let Err(rb) = remove_claim_dir_in(s.0, name, c.claim_ids, priv_rm) {
+            if let Err(rb) =
+                remove_claim_dir_in(s.0, name, c.claim_ids, priv_rm).and_then(|()| s.0.sync())
+            {
                 primary.push_str(&format!(
                     "; cleanup {} (private {}): {rb}",
                     Path::new(name).display(),
@@ -5442,42 +5473,20 @@ enum Landed {
 /// record model), trying again up to [`RECORD_TRIES`] times, and says what the
 /// registry holds after the last failure. It never assumes what an error means.
 fn write_tries(registry: &Path, label: &str, from: &Entry, to: &Entry) -> Landed {
-    write_tries_checked(registry, label, from, to, || true).unwrap_or(Landed::Durable)
-}
-
-fn write_tries_checked(
-    registry: &Path,
-    label: &str,
-    from: &Entry,
-    to: &Entry,
-    mut check: impl FnMut() -> bool,
-) -> Option<Landed> {
     let mut last = None;
-    let mut saw_new = None;
     for _ in 0..RECORD_TRIES {
-        if !check() {
-            return saw_new.map(Landed::NotDurable).or_else(|| {
-                last.map(|f: target::WriteFailed| Landed::Missed(f.observed, f.error))
-            });
-        }
         match target::write_observed(registry, label, from, to) {
-            Ok(()) => return Some(Landed::Durable),
-            Err(failed) => {
-                if failed.observed == target::Observed::New && saw_new.is_none() {
-                    saw_new = Some(io::Error::other(failed.error.to_string()));
-                }
-                last = Some(failed);
-                crate::fault::pause("prune.w4-after-try");
-            }
+            Ok(()) => return Landed::Durable,
+            Err(failed) => last = Some(failed),
         }
     }
-    if let Some(error) = saw_new {
-        return Some(Landed::NotDurable(error));
-    }
-    Some(match last {
+    match last {
+        Some(failed) if failed.observed == target::Observed::New => {
+            Landed::NotDurable(failed.error)
+        }
         Some(failed) => Landed::Missed(failed.observed, failed.error),
         None => Landed::Durable,
-    })
+    }
 }
 
 /// The record that `entry` holds, for a message.

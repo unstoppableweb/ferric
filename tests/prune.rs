@@ -4792,9 +4792,18 @@ fn whole_target_delete_stops_between_directory_levels_when_worktree_moves() {
 fn whole_target_delete_clear_retry_keeps_not_durable_observation() {
     let lab = lab(1);
     lab.build(0);
+    let target = lab.target(0);
+    let reg = lab
+        .sb
+        .home()
+        .targets_dir()
+        .join(format!("{}.json", lab.id(&target)));
     let pauses = lab.sb.root.join("pauses-w4-retry");
     fs::create_dir(&pauses).unwrap();
-    let spec = format!("prune.w4-after-try:{}", pauses.display());
+    let spec = format!(
+        "prune.before-clear-record:{0},prune.w4-after-try:{0}",
+        pauses.display()
+    );
     let mut pruner = prune_cli(
         &lab,
         "surplus",
@@ -4808,10 +4817,20 @@ fn whole_target_delete_clear_retry_keeps_not_durable_observation() {
         ],
     );
     assert!(
+        reached(&pauses, "prune.before-clear-record"),
+        "{}",
+        prune_out(&lab)
+    );
+    let mut changed: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+    let next_gen = changed["generation"].as_u64().unwrap() + 1;
+    changed["generation"] = serde_json::json!(next_gen);
+    go(&pauses, "prune.before-clear-record");
+    assert!(
         reached(&pauses, "prune.w4-after-try"),
         "{}",
         prune_out(&lab)
     );
+    fs::write(&reg, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
     go(&pauses, "prune.w4-after-try");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let report = prune_out(&lab);
@@ -4819,6 +4838,13 @@ fn whole_target_delete_clear_retry_keeps_not_durable_observation() {
         report.contains("the record was cleared, but its directory sync failed"),
         "{report}"
     );
+    assert!(!report.contains("\"result\": \"done\""), "{report}");
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+    assert_eq!(after["generation"].as_u64(), Some(next_gen), "{after}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
 }
 
 #[test]
@@ -4827,7 +4853,10 @@ fn whole_target_claim_prepub_cleanup_reports_error() {
     lab.build(0);
     let pauses = lab.sb.root.join("pauses-prepub-cleanup");
     fs::create_dir(&pauses).unwrap();
-    let spec = format!("prune.before-claim-dir-remove:{}", pauses.display());
+    let spec = format!(
+        "prune.before-claim-dir-remove:{0},fsat.after-private-rename:{0}",
+        pauses.display()
+    );
     let mut pruner = prune_cli(
         &lab,
         "surplus",
@@ -4854,13 +4883,30 @@ fn whole_target_claim_prepub_cleanup_reports_error() {
                 .is_some_and(|n| n.to_string_lossy().starts_with(".ferric-claim-"))
         })
         .expect("staged claim dir");
-    fs::rename(&claim_dir, lab.sb.root.join("swapped-staged-claim")).unwrap();
-    fs::create_dir(&claim_dir).unwrap();
     go(&pauses, "prune.before-claim-dir-remove");
+    assert!(
+        reached(&pauses, "fsat.after-private-rename"),
+        "{}",
+        prune_out(&lab)
+    );
+    let priv_dir = fs::read_dir(&lab.worktrees[0])
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".ferric-rm-"))
+        })
+        .expect("private rename dir");
+    fs::write(priv_dir.join("keep"), "x").unwrap();
+    fs::create_dir(&claim_dir).unwrap();
+    go(&pauses, "fsat.after-private-rename");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let report = prune_out(&lab);
     assert!(report.contains("cleanup "), "{report}");
     assert!(report.contains("private .ferric-rm-"), "{report}");
+    assert!(report.contains("rollback failed"), "{report}");
+    assert!(priv_dir.join("keep").is_file(), "{report}");
 }
 
 #[test]
@@ -4870,7 +4916,7 @@ fn whole_target_delete_refuses_clear_when_private_dir_name_exists() {
     let target = lab.target(0);
     let pauses = lab.sb.root.join("pauses-before-clear");
     fs::create_dir(&pauses).unwrap();
-    let spec = format!("prune.before-clear-pending:{}", pauses.display());
+    let spec = format!("prune.before-clear-record:{}", pauses.display());
     let mut pruner = prune_cli(
         &lab,
         "surplus",
@@ -4881,7 +4927,7 @@ fn whole_target_delete_refuses_clear_when_private_dir_name_exists() {
         ],
     );
     assert!(
-        reached(&pauses, "prune.before-clear-pending"),
+        reached(&pauses, "prune.before-clear-record"),
         "{}",
         prune_out(&lab)
     );
@@ -4893,7 +4939,7 @@ fn whole_target_delete_refuses_clear_when_private_dir_name_exists() {
     let raw: serde_json::Value = serde_json::from_slice(&fs::read(reg).unwrap()).unwrap();
     let dir_rm = raw["pending"]["claims"][0]["dir_rm"].as_str().unwrap();
     fs::create_dir(lab.worktrees[0].join(dir_rm)).unwrap();
-    go(&pauses, "prune.before-clear-pending");
+    go(&pauses, "prune.before-clear-record");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let report = prune_out(&lab);
     assert!(report.contains("could not be confirmed"), "{report}");
