@@ -1952,6 +1952,15 @@ pub fn read_only(dir: &Path) -> ReadOnlyPool {
 /// `ledger.lock` when it exists.
 #[must_use]
 pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
+    read_only_with_nest_hook(dir, wait, &mut || {})
+}
+
+#[doc(hidden)]
+pub fn read_only_with_nest_hook(
+    dir: &Path,
+    wait: Duration,
+    on_nest_probe: &mut dyn FnMut(),
+) -> ReadOnlyPool {
     let pool_name = dir
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
@@ -1982,6 +1991,25 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
     let (ledger_state, ledger_guard, ledger_err) = shared_ledger_readonly(&pool_dir, wait);
     if let Some(detail) = ledger_err {
         return empty(ProbeState::Unknown, ledger_state, detail);
+    }
+    if ledger_guard.is_none() {
+        return match pool_dir.visit_limited(1, &mut |_, _| Ok(())) {
+            Ok((0, false)) => empty(
+                ProbeState::NoRecord,
+                ProbeState::NoRecord,
+                "no capacity or slot files exist".to_owned(),
+            ),
+            Ok(_) => empty(
+                ProbeState::Unknown,
+                ledger_state,
+                "ledger.lock does not exist".to_owned(),
+            ),
+            Err(error) => empty(
+                ProbeState::Unknown,
+                ledger_state,
+                format!("pool listing: {error}"),
+            ),
+        };
     }
 
     match pool_dir.read_text(OsStr::new("format")) {
@@ -2136,6 +2164,7 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
                     else {
                         continue;
                     };
+                    on_nest_probe();
                     if let Some(probed) = probe_lock_file(&nest_dir, &name) {
                         claims.push(ReadOnlyClaim {
                             slot,

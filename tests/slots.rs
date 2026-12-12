@@ -407,13 +407,10 @@ fn slots_read_only_does_not_create_rewrite_or_remove_state() {
         .find(|p| p.pool == "build")
         .expect("build pool");
     assert_eq!(build.ledger, ferric::lease::ProbeState::NoRecord);
-    assert_eq!(build.slots.len(), 2);
-    assert_eq!(build.slots[0].state, ferric::lease::ProbeState::Free);
-    assert_eq!(build.slots[1].state, ferric::lease::ProbeState::NoRecord);
+    assert!(build.slots.is_empty());
+    assert!(build.claims.is_empty());
+    assert!(build.waiters.is_empty());
     assert_eq!(build.state, ferric::lease::ProbeState::Unknown);
-    assert_eq!(build.waiters.len(), 1);
-    assert_eq!(build.waiters[0].name, "999999");
-    assert_eq!(build.waiters[0].state, ferric::lease::ProbeState::Free);
 
     // Existing pool with ledger.lock and ledger.owner:
     // ledger files stay untouched, held slot is busy, unreadable slot is unknown.
@@ -651,7 +648,8 @@ fn slots_read_only_absent_ledger_never_reports_free() {
     assert_eq!(probed.ledger, ferric::lease::ProbeState::NoRecord);
     assert_eq!(probed.state, ferric::lease::ProbeState::NoRecord);
 
-    // Pool directory with unlocked slot records but no ledger.lock reports unknown, never free.
+    // Pool directory with unlocked slot and claim records but no ledger.lock reports unknown
+    // without probing slots or claims.
     let unledgered_pool = temp_root.join("unledgered-build");
     let pool_fd = temp_fd
         .make_child(std::ffi::OsStr::new("unledgered-build"))
@@ -662,6 +660,11 @@ fn slots_read_only_absent_ledger_never_reports_free() {
     pool_fd
         .write_atomic(std::ffi::OsStr::new("slot-0"), b"", false)
         .expect("create slot-0");
+    pool_fd
+        .make_child(std::ffi::OsStr::new("nest"))
+        .expect("create nest dir")
+        .write_atomic(std::ffi::OsStr::new("0-999999-1"), b"", false)
+        .expect("create stale claim");
     let probed = slots::read_only(&unledgered_pool);
     assert!(
         pool_fd
@@ -670,9 +673,10 @@ fn slots_read_only_absent_ledger_never_reports_free() {
             .is_none()
     );
     assert_eq!(probed.ledger, ferric::lease::ProbeState::NoRecord);
-    assert_eq!(probed.slots.len(), 1);
-    assert_eq!(probed.slots[0].state, ferric::lease::ProbeState::Free);
+    assert!(probed.slots.is_empty());
+    assert!(probed.claims.is_empty());
     assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+    assert_eq!(probed.detail.as_deref(), Some("ledger.lock does not exist"));
 }
 
 #[test]
@@ -1100,27 +1104,59 @@ fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
     assert_eq!(probed.slots.len(), 2);
     assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
 
-    // Wide pool directory exceeding the listing cap reports Unknown without unbounded listing.
+    // Exact 2048/2049 listing boundary on a complete pool and its nest/ directory.
     let wide_path = temp_root.join("wide-pool");
-    let wide_fd = temp_fd
-        .make_child(std::ffi::OsStr::new("wide-pool"))
-        .expect("create wide pool");
-    wide_fd
-        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
-        .expect("create ledger.lock");
-    wide_fd
-        .write_atomic(std::ffi::OsStr::new("capacity"), b"1\n", false)
-        .expect("write capacity");
-    for i in 0..2049 {
+    slots::ensure_pool(&wide_path, 1).expect("create complete wide pool");
+    let wide_fd = ferric::fsat::Dir::open_last(&wide_path).expect("open wide pool");
+    let existing = wide_fd.names().expect("count base pool entries").len();
+    for i in 0..(2048 - existing) {
         let name = format!("e-{i}");
         wide_fd
             .write_atomic(std::ffi::OsStr::new(&name), b"", false)
-            .expect("create filler");
+            .expect("create pool filler");
     }
-    let probed = slots::read_only(&wide_path);
-    assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+    assert_eq!(
+        slots::read_only(&wide_path).state,
+        ferric::lease::ProbeState::Free
+    );
+    wide_fd
+        .write_atomic(std::ffi::OsStr::new("e-over"), b"", false)
+        .expect("create 2049th pool entry");
+    let over_pool = slots::read_only(&wide_path);
+    assert_eq!(over_pool.state, ferric::lease::ProbeState::Unknown);
+    assert_eq!(
+        over_pool.detail.as_deref(),
+        Some("pool directory exceeds 2048 entries")
+    );
+    wide_fd
+        .unlink(std::ffi::OsStr::new("e-over"))
+        .expect("remove 2049th pool entry");
 
-    // Stale claim in nest/ is probed only under the shared ledger, never racing admission.
+    let wide_nest_fd = wide_fd
+        .child(std::ffi::OsStr::new("nest"))
+        .expect("open wide nest dir");
+    for i in 0..2048 {
+        let name = format!("n-{i}");
+        wide_nest_fd
+            .write_atomic(std::ffi::OsStr::new(&name), b"", false)
+            .expect("create nest filler");
+    }
+    assert_eq!(
+        slots::read_only(&wide_path).state,
+        ferric::lease::ProbeState::Free
+    );
+    wide_nest_fd
+        .write_atomic(std::ffi::OsStr::new("n-over"), b"", false)
+        .expect("create 2049th nest entry");
+    let over_nest = slots::read_only(&wide_path);
+    assert_eq!(over_nest.state, ferric::lease::ProbeState::Unknown);
+    assert_eq!(
+        over_nest.detail.as_deref(),
+        Some("nest directory exceeds 2048 entries")
+    );
+
+    // Synchronize at the stale-claim probe in nest/: admission's exclusive ledger.lock
+    // must block while read_only probes nest/ (fails if ledger_guard drops before nest/).
     let nest_path = temp_root.join("nest-stale");
     slots::ensure_pool(&nest_path, 1).expect("create nest pool");
     let nest_pool_fd = ferric::fsat::Dir::open_last(&nest_path).expect("open nest pool");
@@ -1128,17 +1164,21 @@ fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
         .child(std::ffi::OsStr::new("nest"))
         .expect("open nest dir");
     nest_fd
-        .write_atomic(std::ffi::OsStr::new("0-999999-1"), b"", false)
+        .write_atomic(std::ffi::OsStr::new("0-999999-0"), b"", false)
         .expect("write stale claim");
-    let ledger_excl = nest_pool_fd
-        .open_file(std::ffi::OsStr::new("ledger.lock"), libc::O_RDWR)
-        .expect("open ledger.lock");
-    ledger_excl.try_lock().expect("lock ledger exclusively");
-    let blocked = slots::read_only_within(&nest_path, std::time::Duration::from_millis(20));
-    assert_eq!(blocked.state, ferric::lease::ProbeState::Unknown);
-    assert!(blocked.claims.is_empty());
-    drop(ledger_excl);
-    let probed = slots::read_only(&nest_path);
+    let mut probed_claim = false;
+    let probed =
+        slots::read_only_with_nest_hook(&nest_path, std::time::Duration::from_secs(1), &mut || {
+            probed_claim = true;
+            let ledger_excl = nest_pool_fd
+                .open_file(std::ffi::OsStr::new("ledger.lock"), libc::O_RDWR)
+                .expect("open ledger.lock");
+            assert!(
+                ledger_excl.try_lock().is_err(),
+                "exclusive ledger.lock succeeded during nest/ claim probe"
+            );
+        });
+    assert!(probed_claim, "nest/ claim probe hook did not run");
     assert_eq!(probed.state, ferric::lease::ProbeState::Free);
     assert_eq!(probed.claims.len(), 1);
     assert_eq!(probed.claims[0].state, ferric::lease::ProbeState::Free);
@@ -1219,8 +1259,13 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
     );
     let raw_json: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("parse lease json value");
+    let full_warning = "free and no_record mean that ferric found no live holder. Damaged or missing ferric metadata can hide a holder. Never delete on this report alone.";
     assert_eq!(raw_json["advisory_only"], true);
-    assert!(raw_json["advisory"].is_string());
+    assert!(
+        raw_json["advisory"]
+            .as_str()
+            .is_some_and(|s| s.contains(full_warning))
+    );
     let probe: ferric::lease::LeaseProbe =
         serde_json::from_slice(&out.stdout).expect("parse lease probe");
     assert_eq!(probe.state, ferric::lease::ProbeState::Busy);
@@ -1291,7 +1336,11 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
         serde_json::from_slice(&out.stdout).expect("parse unknown lease json");
     assert_eq!(err_json["state"], "unknown");
     assert_eq!(err_json["advisory_only"], true);
-    assert!(err_json["advisory"].is_string());
+    assert!(
+        err_json["advisory"]
+            .as_str()
+            .is_some_and(|s| s.contains(full_warning))
+    );
     assert!(err_json["detail"].is_string());
 
     // `ferric leases --help` states the metadata and no-delete warning plainly.

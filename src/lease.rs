@@ -49,7 +49,7 @@ impl ProbeState {
 }
 
 /// Advisory text included in both JSON and terminal lease reports.
-pub const ADVISORY_NOTICE: &str = "This report is advisory only and describes one instant. Neither free nor no_record authorizes deletion. The lock check does not identify holders.";
+pub const ADVISORY_NOTICE: &str = "This report is advisory only and describes one instant. free and no_record mean that ferric found no live holder. Damaged or missing ferric metadata can hide a holder. Never delete on this report alone. The lock check does not identify holders.";
 
 impl LeaseProbe {
     /// Builds an advisory `unknown` report when lease probing cannot start.

@@ -1144,13 +1144,14 @@ fn describe_record_or_detail(
 }
 
 fn report_unknown_lease_json(target: &std::path::Path, detail: String) -> ExitCode {
+    use std::io::Write as _;
     let probe = crate::lease::LeaseProbe::unknown(target, detail);
-    match serde_json::to_string_pretty(&probe) {
-        Ok(json) => {
-            println!("{json}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => report_error(error.into()),
+    let write_res = serde_json::to_string_pretty(&probe)
+        .map_err(anyhow::Error::from)
+        .and_then(|json| Ok(writeln!(std::io::stdout().lock(), "{json}")?));
+    match write_res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => report_error(error),
     }
 }
 
