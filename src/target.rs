@@ -95,6 +95,9 @@ pub enum Pending {
         ino: u64,
         /// The generation the delete set.
         generation: u64,
+        /// `W`'s device and inode when the delete was decided.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_ids: Option<(u64, u64)>,
     },
     /// Items were (or are being) renamed aside for a trim: (original,
     /// aside) pairs.
@@ -143,12 +146,40 @@ pub enum Pending {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         causes: Vec<String>,
     },
+    /// A removal pass holds these claims. Recovery leaves them for a person.
+    Claiming {
+        /// The prior record also names copies outside the claims.
+        previous: Box<Pending>,
+        /// Both locations and the identities checked by the pass.
+        claims: Vec<RemovalClaim>,
+    },
     /// An in-use aside copy couldn't be renamed back, because `T` exists
     /// again. It is never deleted automatically.
     Conflict {
         /// Where the aside copy is.
         aside: PathBuf,
     },
+}
+
+/// The recorded locations and identities of one removal claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalClaim {
+    /// The path before the claim.
+    pub aside: PathBuf,
+    /// The path in the private claim directory.
+    pub claimed: PathBuf,
+    /// The copy's device and inode.
+    pub ids: (u64, u64),
+    /// The aside parent's device and inode.
+    pub parent_ids: (u64, u64),
+    /// The claim directory's device and inode.
+    pub claim_ids: (u64, u64),
+    /// Private removal name reserved for the claimed copy before the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_rm: Option<String>,
+    /// Private removal name reserved for the claim directory before the move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir_rm: Option<String>,
 }
 
 /// Why a target is refused (exit 87).
@@ -539,6 +570,7 @@ pub fn record(
         let generation = previous.as_ref().map_or(0, |old| old.generation);
         // A pruner's record survives a build: a conflict stays a conflict, and
         // a leftover aside copy can still be finished from its record.
+        let was_conflict = previous.as_ref().is_some_and(|old| old.state == "conflict");
         let (reg_id, pending) = previous.map_or((None, None), |old| (old.reg_id, old.pending));
         let reg_id = match reg_id {
             Some(reg_id) => reg_id,
@@ -546,6 +578,7 @@ pub fn record(
         };
         let state = match &pending {
             Some(Pending::Conflict { .. }) => "conflict",
+            Some(Pending::Claiming { .. }) if was_conflict => "conflict",
             _ => "active",
         };
         let entry = Entry {

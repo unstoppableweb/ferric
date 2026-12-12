@@ -133,6 +133,12 @@ pub(crate) enum Removal {
     AlreadyAbsent,
 }
 
+struct RemoveOps<'a, 's> {
+    step: Option<&'a mut Step<'s>>,
+    guard: Option<&'a mut (dyn FnMut() -> io::Result<()> + 's)>,
+    on_unlinked: Option<&'a mut (dyn FnMut(u64) + 's)>,
+}
+
 impl Dir {
     /// Opens the absolute, canonical `path` as a directory: from `/`, one
     /// component at a time, never through a symlink at any level.
@@ -365,8 +371,12 @@ impl Dir {
     /// # Errors
     ///
     /// The rename failed, `to` exists, or this OS has no exclusive rename.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+        self.rename_new_into(from, self, to)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn rename_new_into(&self, from: &OsStr, dir: &Dir, to: &OsStr) -> io::Result<()> {
         let (from, to) = (single(from)?, single(to)?);
         #[cfg(target_os = "macos")]
         // SAFETY: valid descriptors and C strings.
@@ -374,7 +384,7 @@ impl Dir {
             libc::renameatx_np(
                 self.fd(),
                 from.as_ptr(),
-                self.fd(),
+                dir.fd(),
                 to.as_ptr(),
                 libc::RENAME_EXCL,
             )
@@ -385,7 +395,7 @@ impl Dir {
             libc::renameat2(
                 self.fd(),
                 from.as_ptr(),
-                self.fd(),
+                dir.fd(),
                 to.as_ptr(),
                 libc::RENAME_NOREPLACE,
             )
@@ -396,14 +406,9 @@ impl Dir {
         Ok(())
     }
 
-    /// [`Dir::rename_new`] on an OS without an exclusive rename: refused.
-    ///
-    /// # Errors
-    ///
-    /// Always `Unsupported`.
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub fn rename_new(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
-        let _ = (from, to);
+    pub(crate) fn rename_new_into(&self, from: &OsStr, dir: &Dir, to: &OsStr) -> io::Result<()> {
+        let _ = (from, dir, to);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "no exclusive rename on this OS",
@@ -463,8 +468,25 @@ impl Dir {
         expected: (u64, u64),
         step: Option<&mut Step<'s>>,
     ) -> io::Result<Removal> {
+        self.remove_expected_outcome_guarded(name, expected, step, None, None, None)
+    }
+
+    pub(crate) fn remove_expected_outcome_guarded<'s>(
+        &self,
+        name: &OsStr,
+        expected: (u64, u64),
+        step: Option<&mut Step<'s>>,
+        guard: Option<&mut (dyn FnMut() -> io::Result<()> + 's)>,
+        priv_name: Option<&OsStr>,
+        on_unlinked: Option<&mut (dyn FnMut(u64) + 's)>,
+    ) -> io::Result<Removal> {
         let mut unlinked = false;
-        self.remove_expected_inner(name, expected, step, &mut unlinked)
+        let mut ops = RemoveOps {
+            step,
+            guard,
+            on_unlinked,
+        };
+        self.remove_expected_inner(name, expected, priv_name, &mut ops, &mut unlinked)
             .map_err(|error| {
                 if unlinked || crate::pace::is_stop(&error) {
                     error
@@ -474,11 +496,12 @@ impl Dir {
             })
     }
 
-    fn remove_expected_inner<'s>(
+    fn remove_expected_inner(
         &self,
         name: &OsStr,
         expected: (u64, u64),
-        mut step: Option<&mut Step<'s>>,
+        priv_name: Option<&OsStr>,
+        ops: &mut RemoveOps<'_, '_>,
         unlinked: &mut bool,
     ) -> io::Result<Removal> {
         crate::fault::pause("fsat.before-lookup");
@@ -494,14 +517,12 @@ impl Dir {
                     Path::new(name).display()
                 )));
             }
-            child.empty(step.as_deref_mut(), unlinked)?;
-            let c = single(name)?;
-            // An empty directory only: if `name` changed to another one, it
-            // is not empty, and nothing is removed.
-            // SAFETY: a valid descriptor and C string.
-            if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
-                return Err(io::Error::last_os_error());
+            child.empty(ops, unlinked)?;
+            crate::fault::pause("fsat.before-final-rmdir");
+            if let Some(check) = ops.guard.as_deref_mut() {
+                check()?;
             }
+            self.remove_verified_empty_dir(name, expected, priv_name)?;
         } else {
             if ids != expected {
                 return Err(io::Error::other(format!(
@@ -513,27 +534,85 @@ impl Dir {
             // a directory meanwhile, unlinkat refuses it.
             crate::fault::pause("fsat.before-unlink");
             let c = single(name)?;
-            if let Some(step) = step {
-                step(self.allocated_at(&c)?)?;
+            let bytes = if ops.step.is_some() || ops.on_unlinked.is_some() {
+                self.allocated_at(&c)?
+            } else {
+                0
+            };
+            if let Some(step) = ops.step.as_deref_mut() {
+                step(bytes)?;
             }
             // SAFETY: a valid descriptor and C string.
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), 0) } < 0 {
                 return Err(io::Error::last_os_error());
             }
+            *unlinked = true;
+            if let Some(cb) = ops.on_unlinked.as_deref_mut() {
+                cb(bytes);
+            }
         }
         Ok(Removal::Removed)
+    }
+
+    /// Removes an empty child directory by verified identity: renames `name`
+    /// to a pre-recorded (or fresh) private name in `self` (`RENAME_EXCL`),
+    /// verifies that the renamed entry still has `expected`, and removes that
+    /// private name. Restores `name` on mismatch, lookup error, or failed
+    /// removal, surfacing any rollback error alongside the primary error.
+    pub(crate) fn remove_verified_empty_dir(
+        &self,
+        name: &OsStr,
+        expected: (u64, u64),
+        recorded_priv: Option<&OsStr>,
+    ) -> io::Result<()> {
+        match self.ids(name)? {
+            Some((now, true)) if now == expected => {}
+            _ => {
+                return Err(io::Error::other(format!(
+                    "{} isn't the expected directory",
+                    Path::new(name).display()
+                )));
+            }
+        }
+        let owned;
+        let priv_name = match recorded_priv {
+            Some(p) => p,
+            None => {
+                owned = std::ffi::OsString::from(format!(".ferric-rm-{}", random_hex()?));
+                owned.as_os_str()
+            }
+        };
+        self.rename_new(name, priv_name)?;
+        crate::fault::pause("fsat.after-private-rename");
+        let restore = |primary: io::Error| match self.rename_new(priv_name, name) {
+            Ok(()) => primary,
+            Err(rb) => io::Error::other(format!("{primary}; rollback failed: {rb}")),
+        };
+        match self.ids(priv_name) {
+            Ok(Some((now, true))) if now == expected => self.remove_dir(priv_name).map_err(restore),
+            Ok(_) => Err(restore(io::Error::other(format!(
+                "{} changed before removal",
+                Path::new(name).display()
+            )))),
+            Err(error) => Err(restore(error)),
+        }
     }
 
     /// Deletes everything in this directory, through its descriptor. Never
     /// crosses into another file system: an entry on another device (a
     /// mount point) stops the delete.
-    fn empty<'s>(&self, mut step: Option<&mut Step<'s>>, unlinked: &mut bool) -> io::Result<()> {
+    fn empty(&self, ops: &mut RemoveOps<'_, '_>, unlinked: &mut bool) -> io::Result<()> {
+        // The guard re-verifies the worktree identity once per directory level
+        // before listing or unlinking entries (not once per unlink).
+        if let Some(check) = ops.guard.as_deref_mut() {
+            check()?;
+        }
         let dev = self.own_ids()?.0;
         if crate::fault::active("fsat-remove-list-error") {
             return Err(io::Error::other("injected removal listing error"));
         }
         for entry in self.names()? {
-            self.remove_tree(&entry, dev, step.as_deref_mut(), unlinked)?;
+            self.remove_tree(&entry, dev, ops, unlinked)?;
         }
         Ok(())
     }
@@ -560,11 +639,11 @@ impl Dir {
     ///
     /// Something couldn't be read or deleted (what was deleted before it
     /// stays deleted).
-    fn remove_tree<'s>(
+    fn remove_tree(
         &self,
         name: &OsStr,
         dev: u64,
-        mut step: Option<&mut Step<'s>>,
+        ops: &mut RemoveOps<'_, '_>,
         unlinked: &mut bool,
     ) -> io::Result<()> {
         let Some((ids, is_dir)) = self.ids(name)? else {
@@ -588,21 +667,29 @@ impl Dir {
                     Path::new(name).display()
                 )));
             }
-            child.empty(step.as_deref_mut(), unlinked)?;
+            child.empty(ops, unlinked)?;
             // SAFETY: a valid descriptor and C string.
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
                 return Err(io::Error::last_os_error());
             }
             *unlinked = true;
         } else {
-            if let Some(step) = step {
-                step(self.allocated_at(&c)?)?;
+            let bytes = if ops.step.is_some() || ops.on_unlinked.is_some() {
+                self.allocated_at(&c)?
+            } else {
+                0
+            };
+            if let Some(step) = ops.step.as_deref_mut() {
+                step(bytes)?;
             }
             // SAFETY: a valid descriptor and C string.
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), 0) } < 0 {
                 return Err(io::Error::last_os_error());
             }
             *unlinked = true;
+            if let Some(cb) = ops.on_unlinked.as_deref_mut() {
+                cb(bytes);
+            }
             // Debug builds only: a failure right after a confirmed unlink,
             // so tests of a partial delete don't depend on readdir order.
             if crate::fault::active("fsat-fail-after-unlink") {
@@ -780,9 +867,13 @@ impl Dir {
     ///
     /// As [`Dir::child`], or it isn't this user's.
     pub fn child_owned(&self, name: &OsStr) -> io::Result<Dir> {
+        self.child_owned_stat(name).map(|(dir, _)| dir)
+    }
+
+    pub(crate) fn child_owned_stat(&self, name: &OsStr) -> io::Result<(Dir, Stat)> {
         let dir = self.child(name)?;
-        owned(dir.fd(), true, Path::new(name))?;
-        Ok(dir)
+        let st = owned(dir.fd(), true, Path::new(name))?;
+        Ok((dir, st))
     }
 
     /// Makes the directory `name` here (mode 0o755 before the umask) if it
@@ -1009,12 +1100,20 @@ impl Dir {
     ///
     /// It exists already, or it can't be made or opened.
     pub fn make_new_child(&self, name: &OsStr, mode: libc::mode_t) -> io::Result<Dir> {
+        self.make_new_child_stat(name, mode).map(|(dir, _)| dir)
+    }
+
+    pub(crate) fn make_new_child_stat(
+        &self,
+        name: &OsStr,
+        mode: libc::mode_t,
+    ) -> io::Result<(Dir, Stat)> {
         let cname = single(name)?;
         // SAFETY: a valid descriptor and C string.
         if unsafe { libc::mkdirat(self.fd(), cname.as_ptr(), mode) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        self.child_owned(name)
+        self.child_owned_stat(name)
     }
 }
 
@@ -1041,7 +1140,7 @@ fn single_link(fd: RawFd, name: &Path) -> io::Result<()> {
 
 /// Requires that the open descriptor `fd` is a directory (`dir`) or a
 /// regular file, owned by this user.
-fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<()> {
+fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<Stat> {
     // SAFETY: zeroed is a valid `stat` to fill.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: a valid descriptor and output buffer.
@@ -1067,7 +1166,7 @@ fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<()> {
             format!("{} belongs to another user", name.display()),
         ));
     }
-    Ok(())
+    Ok(Stat::from_raw(&st))
 }
 
 #[cfg(target_os = "macos")]

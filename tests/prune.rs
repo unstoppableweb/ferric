@@ -862,6 +862,7 @@ fn a_leftover_copy_is_not_removed_before_the_worktree_directory_is_synced() {
         dev,
         ino,
         generation: entry.generation,
+        parent_ids: ferric::target::ids(&entry.worktree),
     });
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
     fs::rename(&t, &aside).unwrap();
@@ -884,6 +885,146 @@ fn a_leftover_copy_is_not_removed_before_the_worktree_directory_is_synced() {
         "{report}"
     );
     assert!(report.contains("can't be synced"), "{report}");
+}
+
+fn whole_target_recovery_record(lab: &Lab) -> (PathBuf, PathBuf, ferric::target::Pending) {
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    let (dev, ino) = ferric::target::ids(&target).unwrap();
+    let worktree = &lab.worktrees[0];
+    let aside = worktree.join(".target.ferric-removing-1-1");
+    entry.generation += 1;
+    entry.state = "deleting".to_owned();
+    let pending = ferric::target::Pending::Deleting {
+        aside: aside.clone(),
+        dev,
+        ino,
+        generation: entry.generation,
+        parent_ids: ferric::target::ids(&entry.worktree),
+    };
+    entry.pending = Some(pending.clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    fs::rename(&target, &aside).unwrap();
+    (target, aside, pending)
+}
+
+#[test]
+fn whole_target_recovery_checks_the_worktree_when_an_aside_is_missing() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = whole_target_recovery_record(&lab);
+    let worktree = &lab.worktrees[0];
+    let saved = lab.sb.root.join("saved-worktree");
+    fs::rename(worktree, &saved).unwrap();
+    let replacement = lab.sb.root.join("replacement-worktree");
+    fs::create_dir(&replacement).unwrap();
+    std::os::unix::fs::symlink(&replacement, worktree).unwrap();
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(saved.join(aside.file_name().unwrap()).is_dir(), "{report}");
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+}
+
+#[test]
+fn whole_target_recovery_keeps_the_record_when_the_absence_sync_fails() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = whole_target_recovery_record(&lab);
+    fs::rename(&aside, lab.sb.root.join("saved-aside")).unwrap();
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", "recovery-worktree-sync-error#1")],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert!(report.contains("can't be synced"), "{report}");
+}
+
+#[test]
+fn whole_target_recovery_checks_the_absent_name_at_clear() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = whole_target_recovery_record(&lab);
+    let saved = lab.sb.root.join("saved-aside");
+    fs::rename(&aside, &saved).unwrap();
+    let pauses = lab.sb.root.join("pauses-whole-target-clear");
+    fs::create_dir(&pauses).unwrap();
+    let point = "prune.whole-recovery-before-clear";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, point), "{}", prune_out(&lab));
+    fs::rename(&saved, &aside).unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert!(aside.join("debug").is_dir(), "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+}
+
+#[test]
+fn whole_target_recovery_checks_the_worktree_before_removal() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = whole_target_recovery_record(&lab);
+    let pauses = lab.sb.root.join("pauses-whole-target-recovery");
+    fs::create_dir(&pauses).unwrap();
+    let point = "prune.whole-recovery-before-git";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, point), "{}", prune_out(&lab));
+    let claim = match pending_of(&lab, &target) {
+        Some(ferric::target::Pending::Claiming { claims, .. }) => claims[0].clone(),
+        other => panic!("{other:?}"),
+    };
+    let saved = lab.sb.root.join("saved-worktree");
+    fs::rename(&lab.worktrees[0], &saved).unwrap();
+    fs::create_dir_all(&aside).unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    let rel = claim.claimed.strip_prefix(&lab.worktrees[0]).unwrap();
+    assert!(saved.join(rel).is_dir(), "{report}");
+    assert!(aside.is_dir(), "{report}");
+    assert_claiming(&lab, &target, &pending, &report);
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+}
+
+#[test]
+fn whole_target_recovery_keeps_the_copy_when_the_mount_list_fails() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = whole_target_recovery_record(&lab);
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,mount-list-error",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(aside.join("debug").is_dir(), "{report}");
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(report.contains("the mount list can't be read"), "{report}");
 }
 
 #[test]
@@ -1019,6 +1160,7 @@ fn a_leftover_aside_is_finished_only_from_its_record() {
         dev,
         ino,
         generation: entry.generation,
+        parent_ids: ferric::target::ids(&entry.worktree),
     });
     fs::write(
         home.targets_dir().join(format!("{id0}.json")),
@@ -1595,6 +1737,7 @@ fn leftover_recovery_honors_protection_and_sets_the_state() {
             dev,
             ino,
             generation: entry.generation,
+            parent_ids: ferric::target::ids(&entry.worktree),
         });
         fs::write(
             home.targets_dir().join(format!("{id}.json")),
@@ -3307,6 +3450,7 @@ fn whole_target_recovery_counts_bytes_from_an_incomplete_measurement() {
         dev,
         ino,
         generation: entry.generation,
+        parent_ids: ferric::target::ids(&entry.worktree),
     });
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
     let mut pruner = prune_cli(
@@ -3773,6 +3917,7 @@ fn leftover_recovery_honors_target_and_a_returned_binary_keeps_its_dsym() {
             dev,
             ino,
             generation: entry.generation,
+            parent_ids: ferric::target::ids(&entry.worktree),
         });
         fs::write(
             home.targets_dir().join(format!("{id}.json")),
@@ -3867,12 +4012,7 @@ fn a_directory_swapped_in_under_the_aside_name_is_never_emptied() {
         &[("FERRIC_TEST_PAUSE", &spec)],
     );
     assert!(reached(&pauses, "fsat.before-open"), "{}", prune_out(&lab));
-    let aside = fs::read_dir(&w)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| p.to_string_lossy().contains("ferric-removing"))
-        .expect("the aside copy");
+    let aside = claimed_path(&lab, &lab.target(0));
     fs::rename(&aside, lab.sb.root.join("moved-copy")).unwrap();
     fs::rename(w.join("src"), &aside).unwrap();
     go(&pauses, "fsat.before-open");
@@ -3931,7 +4071,7 @@ fn a_directory_swapped_in_below_the_aside_is_never_emptied() {
         "{}",
         prune_out(&lab)
     );
-    let aside = find_aside(&w, "ferric-removing");
+    let aside = claimed_path(&lab, &lab.target(0));
     fs::rename(aside.join("debug"), lab.sb.root.join("moved-debug")).unwrap();
     fs::rename(w.join("src"), aside.join("debug")).unwrap();
     go(&pauses, "fsat.nested-before-open");
@@ -3974,6 +4114,865 @@ fn a_file_aside_that_became_a_directory_is_never_emptied() {
     );
 }
 
+fn claimed_path(lab: &Lab, target: &Path) -> PathBuf {
+    match pending_of(lab, target) {
+        Some(ferric::target::Pending::Claiming { claims, .. }) => claims[0].claimed.clone(),
+        other => panic!("expected Pending::Claiming, got {other:?}"),
+    }
+}
+
+fn assert_claiming(lab: &Lab, target: &Path, expected: &ferric::target::Pending, report: &str) {
+    match pending_of(lab, target) {
+        Some(ferric::target::Pending::Claiming { previous, claims }) => {
+            assert_eq!(previous.as_ref(), expected, "{report}");
+            assert!(!claims.is_empty(), "{report}");
+        }
+        other => panic!("expected Pending::Claiming, got {other:?}: {report}"),
+    }
+}
+
+#[test]
+fn a_second_pruner_leaves_the_active_removal_record() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-concurrent-removal");
+    fs::create_dir(&pauses).unwrap();
+    let point = "fsat.before-final-rmdir";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut first = prune_cli_to(
+        &lab,
+        "first.json",
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, point), "the first prune reached removal");
+    let held = pending_of(&lab, &target).expect("the active removal record");
+    let mut second = prune_cli_to(
+        &lab,
+        "second.json",
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")],
+    );
+    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
+    let after_second = pending_of(&lab, &target);
+    let report = fs::read_to_string(lab.sb.root.join("second.json")).unwrap();
+    go(&pauses, point);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    assert_eq!(after_second, Some(held), "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    assert_eq!(pending_of(&lab, &target), None);
+}
+
+#[test]
+fn whole_target_prune_keeps_a_directory_at_the_original_aside_name() {
+    use ferric::target::Pending;
+
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-directory-removal");
+    fs::create_dir(&pauses).unwrap();
+    let point = "fsat.before-final-rmdir";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, point), "{}", prune_out(&lab));
+    let pending = pending_of(&lab, &target).expect("the removal record");
+    let Pending::Claiming { previous, .. } = &pending else {
+        panic!("{pending:?}");
+    };
+    let Pending::Deleting { aside, .. } = previous.as_ref() else {
+        panic!("{previous:?}");
+    };
+    fs::create_dir(aside).unwrap();
+    let replacement = ferric::target::ids(aside).unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_eq!(
+        ferric::target::ids(aside),
+        Some(replacement),
+        "{}",
+        prune_out(&lab)
+    );
+}
+
+fn check_interrupted_claim(point: &str, moved: bool) {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join(format!("pauses-{point}"));
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("{point}:{}", pauses.display());
+    let first = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, point));
+    let held = pending_of(&lab, &target).expect("the claim record");
+    let ferric::target::Pending::Claiming { claims, .. } = &held else {
+        panic!("{held:?}");
+    };
+    assert_eq!(claims[0].aside.is_dir(), !moved);
+    assert_eq!(claims[0].claimed.is_dir(), moved);
+    drop(first);
+    let mut second = prune_cli_to(
+        &lab,
+        "restart.json",
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")],
+    );
+    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
+    let report = fs::read_to_string(lab.sb.root.join("restart.json")).unwrap();
+    assert_eq!(claims[0].aside.is_dir(), !moved, "{report}");
+    assert_eq!(claims[0].claimed.is_dir(), moved, "{report}");
+    let (a, c) = (claims[0].aside.display(), claims[0].claimed.display());
+    assert!(report.contains(&format!("{a} -> {c}")), "{report}");
+    assert_eq!(pending_of(&lab, &target), Some(held), "{report}");
+}
+
+#[test]
+fn interrupted_claim_after_intent_stays_for_a_person() {
+    check_interrupted_claim("prune.claim-recorded", false);
+}
+
+#[test]
+fn interrupted_claim_after_rename_stays_for_a_person() {
+    check_interrupted_claim("prune.claim-renamed", true);
+}
+
+#[test]
+fn failed_claim_sync_preserves_the_record_and_both_locations() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let mut first = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,claim-sync-error",
+        )],
+    );
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let held = pending_of(&lab, &target).expect("the claim record");
+    let ferric::target::Pending::Claiming { claims, .. } = &held else {
+        panic!("{held:?}");
+    };
+    assert!(claims[0].claimed.is_dir());
+    let mut second = prune_cli_to(
+        &lab,
+        "restart.json",
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")],
+    );
+    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
+    let report = fs::read_to_string(lab.sb.root.join("restart.json")).unwrap();
+    assert!(claims[0].claimed.is_dir(), "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    assert_eq!(pending_of(&lab, &target), Some(held), "{report}");
+}
+
+#[test]
+fn whole_target_delete_reports_partial_when_clear_fails() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,record-w4-before",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(report.contains("\"result\": \"partial\""), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 1, "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_delete_keeps_a_replaced_claim_directory() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-claim-dir");
+    fs::create_dir(&pauses).unwrap();
+    let point = "prune.before-claim-dir-remove";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, point), "{}", prune_out(&lab));
+    let claim_dir = claimed_path(&lab, &target).parent().unwrap().to_path_buf();
+    fs::rename(&claim_dir, lab.sb.root.join("saved-claim-dir")).unwrap();
+    fs::create_dir(&claim_dir).unwrap();
+    let replacement = ferric::target::ids(&claim_dir).unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(
+        ferric::target::ids(&claim_dir),
+        Some(replacement),
+        "{report}"
+    );
+    assert!(report.contains("\"result\": \"partial\""), "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_delete_stops_when_the_claim_directory_moves_aside() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-moved-claim-dir");
+    fs::create_dir(&pauses).unwrap();
+    let point = "prune.unlocked";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, point), "{}", prune_out(&lab));
+    let claim_dir = claimed_path(&lab, &target).parent().unwrap().to_path_buf();
+    let saved = lab.sb.root.join("moved-claim-dir");
+    fs::rename(&claim_dir, &saved).unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(saved.join("copy/debug").is_dir(), "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_delete_skips_stale_conflict_when_claim_moves_during_git_scan() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-git-move");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("prune.unlocked:{0},prune.after-git:{0}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.unlocked"), "{}", prune_out(&lab));
+    let claimed = claimed_path(&lab, &target);
+    fs::write(claimed.join("debug/.git"), "x").unwrap();
+    go(&pauses, "prune.unlocked");
+    assert!(reached(&pauses, "prune.after-git"), "{}", prune_out(&lab));
+    let claim_dir = claimed.parent().unwrap().to_path_buf();
+    let saved = lab.sb.root.join("moved-after-git");
+    fs::rename(&claim_dir, &saved).unwrap();
+    go(&pauses, "prune.after-git");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(saved.join("copy/debug").is_dir(), "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    assert_eq!(events(&lab, "prune.conflict"), 0, "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_delete_keeps_claim_when_copy_vanishes_before_remove() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-vanished-copy");
+    fs::create_dir(&pauses).unwrap();
+    let point = "fsat.before-lookup";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, point), "{}", prune_out(&lab));
+    let claimed = claimed_path(&lab, &target);
+    let claim_dir = claimed.parent().unwrap().to_path_buf();
+    let saved = lab.sb.root.join("returned-copy");
+    fs::rename(&claimed, &saved).unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(saved.join("debug").is_dir(), "{report}");
+    assert!(claim_dir.is_dir(), "{report}");
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_delete_stops_when_worktree_moves_before_removal() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-moved-wt");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("prune.after-git:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&pauses, "prune.after-git"), "{}", prune_out(&lab));
+    let claim_name = claimed_path(&lab, &target)
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_os_string();
+    let moved_wt = lab.sb.root.join("moved-wt");
+    fs::rename(&lab.worktrees[0], &moved_wt).unwrap();
+    fs::create_dir(&lab.worktrees[0]).unwrap();
+    go(&pauses, "prune.after-git");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(
+        moved_wt.join(&claim_name).join("copy/debug").is_dir(),
+        "{report}"
+    );
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_delete_keeps_unrelated_empty_dir_at_copy_name() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-final-rmdir");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("fsat.before-final-rmdir:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(
+        reached(&pauses, "fsat.before-final-rmdir"),
+        "{}",
+        prune_out(&lab)
+    );
+    let claimed = claimed_path(&lab, &target);
+    fs::rename(&claimed, lab.sb.root.join("emptied-copy")).unwrap();
+    fs::create_dir(&claimed).unwrap();
+    let replacement = ferric::target::ids(&claimed).unwrap();
+    go(&pauses, "fsat.before-final-rmdir");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(ferric::target::ids(&claimed), Some(replacement), "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_recovery_refuses_absence_in_replacement_worktree_and_legacy_record() {
+    let lab = lab(2);
+    lab.build(0);
+    lab.build(1);
+    let home = lab.sb.home();
+    // (a) Replacement worktree at same path: recorded parent_ids mismatches.
+    let t0 = lab.target(0);
+    let id0 = lab.id(&t0);
+    let mut e0 = ferric::target::entry(&home, &id0).unwrap();
+    let (d0, i0) = ferric::target::ids(&t0).unwrap();
+    e0.generation += 1;
+    e0.state = "deleting".to_owned();
+    let p0 = ferric::target::Pending::Deleting {
+        aside: lab.worktrees[0].join(".target.ferric-removing-a-1"),
+        dev: d0,
+        ino: i0,
+        generation: e0.generation,
+        parent_ids: ferric::target::ids(&lab.worktrees[0]),
+    };
+    e0.pending = Some(p0.clone());
+    write_entry(&home, &id0, &serde_json::to_vec(&e0).unwrap());
+    fs::rename(&lab.worktrees[0], lab.sb.root.join("orig-wt0")).unwrap();
+    fs::create_dir(&lab.worktrees[0]).unwrap();
+    // (b) Legacy record with parent_ids: None refuses absence clear.
+    let t1 = lab.target(1);
+    let id1 = lab.id(&t1);
+    let mut e1 = ferric::target::entry(&home, &id1).unwrap();
+    let (d1, i1) = ferric::target::ids(&t1).unwrap();
+    e1.generation += 1;
+    e1.state = "deleting".to_owned();
+    let p1 = ferric::target::Pending::Deleting {
+        aside: lab.worktrees[1].join(".target.ferric-removing-b-1"),
+        dev: d1,
+        ino: i1,
+        generation: e1.generation,
+        parent_ids: None,
+    };
+    e1.pending = Some(p1.clone());
+    write_entry(&home, &id1, &serde_json::to_vec(&e1).unwrap());
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(pending_of(&lab, &t0), Some(p0), "{report}");
+    assert_eq!(pending_of(&lab, &t1), Some(p1), "{report}");
+    assert!(report.contains("no worktree identity"), "{report}");
+}
+
+#[test]
+fn whole_target_delete_refusal_before_first_unlink_counts_zero_bytes() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,fsat-remove-list-error",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+    assert!(
+        claimed_path(&lab, &target).join("debug").is_dir(),
+        "{report}"
+    );
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_claim_fsync_failure_prevents_moving_aside() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,record-claim-after",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    let Some(ferric::target::Pending::Claiming { claims, .. }) = pending_of(&lab, &target) else {
+        panic!("expected Claiming record: {report}");
+    };
+    assert!(claims[0].aside.join("debug").is_dir(), "{report}");
+    assert!(!claims[0].claimed.exists(), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+}
+
+#[test]
+fn whole_target_claim_records_private_removal_names_and_restores_on_enotempty() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-enotempty");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!(
+        "prune.claim-recorded:{0},fsat.before-final-rmdir:{0}",
+        pauses.display()
+    );
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(
+        reached(&pauses, "prune.claim-recorded"),
+        "{}",
+        prune_out(&lab)
+    );
+    let raw: serde_json::Value = serde_json::from_slice(
+        &fs::read(
+            lab.sb
+                .home()
+                .targets_dir()
+                .join(format!("{}.json", lab.id(&target))),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let claim0 = &raw["pending"]["claims"][0];
+    assert!(
+        claim0["copy_rm"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(".ferric-rm-")),
+        "{raw}"
+    );
+    assert!(
+        claim0["dir_rm"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(".ferric-rm-")),
+        "{raw}"
+    );
+    go(&pauses, "prune.claim-recorded");
+    assert!(
+        reached(&pauses, "fsat.before-final-rmdir"),
+        "{}",
+        prune_out(&lab)
+    );
+    let claimed = claimed_path(&lab, &target);
+    fs::write(claimed.join("keep"), b"keep").unwrap();
+    go(&pauses, "fsat.before-final-rmdir");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(claimed.join("keep").is_file(), "not restored: {report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_recovery_refuses_present_aside_in_replacement_worktree() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let target = lab.target(0);
+    let id = lab.id(&target);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    let (dev, ino) = ferric::target::ids(&target).unwrap();
+    let aside = lab.worktrees[0].join(".target.ferric-removing-present-1");
+    entry.generation += 1;
+    entry.state = "deleting".to_owned();
+    let pending = ferric::target::Pending::Deleting {
+        aside: aside.clone(),
+        dev,
+        ino,
+        generation: entry.generation,
+        parent_ids: ferric::target::ids(&lab.worktrees[0]),
+    };
+    entry.pending = Some(pending.clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let moved_aside = lab.sb.root.join("aside-moved-for-swap");
+    fs::rename(&target, &moved_aside).unwrap();
+    fs::rename(&lab.worktrees[0], lab.sb.root.join("orig-wt-present")).unwrap();
+    fs::create_dir(&lab.worktrees[0]).unwrap();
+    fs::rename(&moved_aside, &aside).unwrap();
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(aside.join("debug").is_dir(), "{report}");
+    assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
+    assert_eq!(events(&lab, "prune.gc"), 0, "{report}");
+}
+
+#[test]
+fn whole_target_delete_stops_between_directory_levels_when_worktree_moves() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    fs::create_dir_all(target.join("nested-keep/sub")).unwrap();
+    fs::write(target.join("nested-keep/sub/file"), b"keep").unwrap();
+    let pauses = lab.sb.root.join("pauses-levels");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("fsat.nested-before-open:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(
+        reached(&pauses, "fsat.nested-before-open"),
+        "{}",
+        prune_out(&lab)
+    );
+    let claim_name = claimed_path(&lab, &target)
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_os_string();
+    let moved_wt = lab.sb.root.join("moved-wt-mid-level");
+    fs::rename(&lab.worktrees[0], &moved_wt).unwrap();
+    fs::create_dir(&lab.worktrees[0]).unwrap();
+    go(&pauses, "fsat.nested-before-open");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    let moved_copy = moved_wt.join(&claim_name).join("copy");
+    assert!(
+        moved_copy.join("debug").is_dir() || moved_copy.join("nested-keep/sub/file").is_file(),
+        "{report}"
+    );
+    assert!(!report.contains("\"result\": \"done\""), "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_delete_clear_retry_keeps_not_durable_observation() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let reg = lab
+        .sb
+        .home()
+        .targets_dir()
+        .join(format!("{}.json", lab.id(&target)));
+    let pauses = lab.sb.root.join("pauses-w4-retry");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!(
+        "prune.before-clear-record:{0},prune.w4-after-try:{0}",
+        pauses.display()
+    );
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            (
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,record-w4-after",
+            ),
+        ],
+    );
+    assert!(
+        reached(&pauses, "prune.before-clear-record"),
+        "{}",
+        prune_out(&lab)
+    );
+    let mut changed: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+    let next_gen = changed["generation"].as_u64().unwrap() + 1;
+    changed["generation"] = serde_json::json!(next_gen);
+    go(&pauses, "prune.before-clear-record");
+    assert!(
+        reached(&pauses, "prune.w4-after-try"),
+        "{}",
+        prune_out(&lab)
+    );
+    fs::write(&reg, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+    go(&pauses, "prune.w4-after-try");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(
+        report.contains("the record was cleared, but its directory sync failed"),
+        "{report}"
+    );
+    assert!(!report.contains("\"result\": \"done\""), "{report}");
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+    assert_eq!(after["generation"].as_u64(), Some(next_gen), "{after}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_claim_prepub_cleanup_reports_error() {
+    let lab = lab(1);
+    lab.build(0);
+    let pauses = lab.sb.root.join("pauses-prepub-cleanup");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!(
+        "prune.before-claim-dir-remove:{0},fsat.after-private-rename:{0}",
+        pauses.display()
+    );
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            (
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,record-claim-before",
+            ),
+        ],
+    );
+    assert!(
+        reached(&pauses, "prune.before-claim-dir-remove"),
+        "{}",
+        prune_out(&lab)
+    );
+    let claim_dir = fs::read_dir(&lab.worktrees[0])
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".ferric-claim-"))
+        })
+        .expect("staged claim dir");
+    go(&pauses, "prune.before-claim-dir-remove");
+    assert!(
+        reached(&pauses, "fsat.after-private-rename"),
+        "{}",
+        prune_out(&lab)
+    );
+    let priv_dir = fs::read_dir(&lab.worktrees[0])
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with(".ferric-rm-"))
+        })
+        .expect("private rename dir");
+    fs::write(priv_dir.join("keep"), "x").unwrap();
+    fs::create_dir(&claim_dir).unwrap();
+    go(&pauses, "fsat.after-private-rename");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(report.contains("cleanup "), "{report}");
+    assert!(report.contains("private .ferric-rm-"), "{report}");
+    assert!(report.contains("rollback failed"), "{report}");
+    assert!(priv_dir.join("keep").is_file(), "{report}");
+}
+
+#[test]
+fn whole_target_delete_refuses_clear_when_private_dir_name_exists() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses-before-clear");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("prune.before-clear-record:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(
+        reached(&pauses, "prune.before-clear-record"),
+        "{}",
+        prune_out(&lab)
+    );
+    let reg = lab
+        .sb
+        .home()
+        .targets_dir()
+        .join(format!("{}.json", lab.id(&target)));
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(reg).unwrap()).unwrap();
+    let dir_rm = raw["pending"]["claims"][0]["dir_rm"].as_str().unwrap();
+    fs::create_dir(lab.worktrees[0].join(dir_rm)).unwrap();
+    go(&pauses, "prune.before-clear-record");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(report.contains("could not be confirmed"), "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn whole_target_claim_staging_sync_failure_leaves_no_orphan_claim_dir() {
+    let lab = lab(1);
+    lab.build(0);
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[(
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,claim-stage-sync-error",
+        )],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(report.contains("sync claim dir"), "{report}");
+    let any = fs::read_dir(&lab.worktrees[0]).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with(".ferric-claim-")
+    });
+    assert!(!any, "orphan claim dir: {report}");
+}
+
 #[test]
 fn a_delete_that_fails_partway_still_runs_kache_gc() {
     let lab = lab(1);
@@ -3985,7 +4984,7 @@ fn a_delete_that_fails_partway_still_runs_kache_gc() {
     let mut pruner = prune_cli(&lab, "surplus", &["--apply"], &[]);
     let code = pruner.wait();
     // Let the temp dir clean up.
-    let aside = find_aside(&lab.worktrees[0], "ferric-removing");
+    let aside = claimed_path(&lab, &t);
     fs::set_permissions(aside.join("debug/deps"), fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(code, Some(0), "{}", pruner.stderr());
     assert!(prune_out(&lab).contains("partial"), "{}", prune_out(&lab));
@@ -4014,6 +5013,7 @@ fn a_permission_error_never_clears_a_leftover_record() {
         dev,
         ino,
         generation: entry.generation,
+        parent_ids: ferric::target::ids(&entry.worktree),
     });
     fs::write(
         home.targets_dir().join(format!("{id}.json")),
@@ -4873,6 +5873,7 @@ fn recovery_keeps_the_record_when_it_cant_sync_a_gone_aside() {
         dev,
         ino,
         generation: entry.generation,
+        parent_ids: ferric::target::ids(&entry.worktree),
     });
     fs::write(
         home.targets_dir().join(format!("{id}.json")),
@@ -5315,6 +6316,10 @@ fn prune_apply_refuses_on_another_os() {
 
 /// The aside copy of w0's target, while a prune holds it aside.
 fn aside_copy(lab: &Lab) -> PathBuf {
+    if let Some(ferric::target::Pending::Claiming { claims, .. }) = pending_of(lab, &lab.target(0))
+    {
+        return claims[0].claimed.clone();
+    }
     fs::read_dir(&lab.worktrees[0])
         .unwrap()
         .filter_map(Result::ok)
@@ -5353,10 +6358,17 @@ fn a_checkout_that_appears_in_the_copy_after_the_locks_is_kept() {
     );
     let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&t)).unwrap();
     assert_eq!(entry.state, "conflict", "{}", prune_out(&lab));
-    assert!(matches!(
-        entry.pending,
-        Some(ferric::target::Pending::Conflict { .. })
-    ));
+    let Some(ferric::target::Pending::Claiming { claims, .. }) = &entry.pending else {
+        panic!("expected Claiming: {:?}", entry.pending);
+    };
+    assert_eq!(claims[0].claimed, aside);
+    assert_ne!(claims[0].aside, claims[0].claimed);
+    let mut again = prune_cli_to(&lab, "conflict-again.json", "surplus", &["--apply"], &[]);
+    assert_eq!(again.wait(), Some(0), "{}", again.stderr());
+    let report = fs::read_to_string(lab.sb.root.join("conflict-again.json")).unwrap();
+    let (a, c) = (claims[0].aside.display(), claims[0].claimed.display());
+    assert!(report.contains(&format!("{a} -> {c}")), "{report}");
+    assert_eq!(pending_of(&lab, &t), entry.pending, "{report}");
 }
 
 #[test]
