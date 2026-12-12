@@ -964,7 +964,7 @@ fn target_lease_read_only_aliases_and_non_utf8_paths() {
     raw_bytes.extend_from_slice(b"/wt/target-\xff");
     let non_utf8_path = PathBuf::from(OsString::from_vec(raw_bytes));
     let expected_id = ferric::target::target_id(&non_utf8_path);
-    let _held = ferric::lease::shared(&home, &expected_id, || {}).expect("hold shared lease");
+    let held = ferric::lease::shared(&home, &expected_id, || {}).expect("hold shared lease");
 
     let out = Command::new(ferric_bin())
         .args(["--home"])
@@ -989,6 +989,7 @@ fn target_lease_read_only_aliases_and_non_utf8_paths() {
         serde_json::from_slice(&out.stdout).expect("deserialize non-UTF-8 LeaseProbe");
     assert_eq!(roundtrip.requested_path, non_utf8_path);
     assert_eq!(roundtrip.state, ferric::lease::ProbeState::Busy);
+    drop(held);
 
     // Equivalent missing target paths with duplicate slashes must probe the same lease.
     let missing_canonical = temp_root.join("wt/missing/target");
@@ -1074,6 +1075,30 @@ fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
         .expect("create slot-0");
     let probed = slots::read_only(&sparse_path);
     assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+
+    // Low high_water below an existing slot file scans that slot and reports Unknown.
+    let low_high_path = temp_root.join("low-high-water");
+    let low_high_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("low-high-water"))
+        .expect("create low high_water pool");
+    low_high_fd
+        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
+        .expect("create ledger.lock");
+    low_high_fd
+        .write_atomic(std::ffi::OsStr::new("capacity"), b"1\n", false)
+        .expect("write capacity");
+    low_high_fd
+        .write_atomic(std::ffi::OsStr::new("high_water"), b"1\n", false)
+        .expect("write low high_water");
+    low_high_fd
+        .write_atomic(std::ffi::OsStr::new("slot-0"), b"", false)
+        .expect("create slot-0");
+    low_high_fd
+        .write_atomic(std::ffi::OsStr::new("slot-1"), b"", false)
+        .expect("create slot-1");
+    let probed = slots::read_only(&low_high_path);
+    assert_eq!(probed.slots.len(), 2);
+    assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
 }
 
 #[test]
@@ -1149,9 +1174,16 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
         "{:?}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let raw_json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse lease json value");
+    assert_eq!(raw_json["advisory_only"], true);
+    assert!(raw_json["advisory"].is_string());
     let probe: ferric::lease::LeaseProbe =
         serde_json::from_slice(&out.stdout).expect("parse lease probe");
     assert_eq!(probe.state, ferric::lease::ProbeState::Busy);
+    assert_eq!(probe.exact_state, ferric::lease::ProbeState::NoRecord);
+    assert!(probe.advisory_only);
+    assert!(!probe.advisory.is_empty());
     assert_eq!(probe.overlapping.len(), 1);
     assert_eq!(probe.overlapping[0].target, other_target);
     assert_eq!(probe.overlapping[0].state, ferric::lease::ProbeState::Busy);
@@ -1164,9 +1196,25 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
     assert_eq!(probe.overlapping[0].target, other_target);
     assert_eq!(probe.overlapping[0].state, ferric::lease::ProbeState::Busy);
 
-    // Advisory-only check: after release, probe returns Free, then a build can immediately
-    // take the lease and the next probe reports Busy.
+    // A known busy lease must not skip the unmapped active lease check.
+    let unmapped_id = ferric::target::target_id(&temp_root.join("unregistered/target"));
+    let unmapped_held =
+        ferric::lease::shared(&home, &unmapped_id, || {}).expect("hold unmapped lease");
+    let unknown_probe = ferric::lease::probe_path(&home, &wt_path);
+    assert_eq!(unknown_probe.state, ferric::lease::ProbeState::Unknown);
+    assert_eq!(unknown_probe.overlapping.len(), 1);
+    assert_eq!(
+        unknown_probe.overlapping[0].state,
+        ferric::lease::ProbeState::Busy
+    );
+    drop(unmapped_held);
+
+    // Advisory-only check: after release, parent query summarizes as Free (not NoRecord)
+    // while keeping exact_state as NoRecord, and a build can still take the lease.
     drop(held);
+    let parent_free = ferric::lease::probe_path(&home, &wt_path);
+    assert_eq!(parent_free.exact_state, ferric::lease::ProbeState::NoRecord);
+    assert_eq!(parent_free.state, ferric::lease::ProbeState::Free);
     let free_probe = ferric::lease::probe_path(&home, &other_target);
     assert_eq!(free_probe.state, ferric::lease::ProbeState::Free);
     let raced = ferric::lease::shared(&home, &other_id, || {}).expect("admit after free probe");
@@ -1174,11 +1222,13 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
     assert_eq!(after_race.state, ferric::lease::ProbeState::Busy);
     drop(raced);
 
-    // An active lease with no target registry entry makes overlapping path state Unknown.
-    let unmapped_id = ferric::target::target_id(&temp_root.join("unregistered/target"));
-    let unmapped_held =
-        ferric::lease::shared(&home, &unmapped_id, || {}).expect("hold unmapped lease");
-    let unknown_probe = ferric::lease::probe_path(&home, &wt_path);
-    assert_eq!(unknown_probe.state, ferric::lease::ProbeState::Unknown);
-    drop(unmapped_held);
+    // A damaged registration (id does not match filename or target path) reports Unknown.
+    let mut bad_reg = reg;
+    bad_reg.id = "0000000000000000".to_owned();
+    let bad_json = serde_json::to_vec(&bad_reg).expect("serialize bad target entry");
+    targets_fd
+        .write_atomic(std::ffi::OsStr::new(&reg_name), &bad_json, false)
+        .expect("write damaged registry entry");
+    let bad_probe = ferric::lease::probe_path(&home, &wt_path);
+    assert_eq!(bad_probe.state, ferric::lease::ProbeState::Unknown);
 }

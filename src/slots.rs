@@ -2045,34 +2045,40 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
 
     const READ_ONLY_MAX_SLOTS: usize = 1024;
 
-    let bound = if let Some(high) = recorded_high {
-        high.max(capacity.unwrap_or(0))
-    } else {
-        let highest = match pool_dir.names() {
-            Ok(names) => {
-                let mut max_bound = 0usize;
-                for name in &names {
-                    let Some(slot) = name.to_str().and_then(canonical_slot) else {
-                        continue;
-                    };
-                    let Some(next) = slot.checked_add(1) else {
-                        return empty(
-                            ProbeState::Unknown,
-                            ledger_state,
-                            "slot index overflow".to_owned(),
-                        );
-                    };
-                    max_bound = max_bound.max(next);
-                }
-                max_bound
+    let highest_real = match pool_dir.names() {
+        Ok(names) => {
+            let mut max_bound = 0usize;
+            for name in &names {
+                let Some(slot) = name.to_str().and_then(canonical_slot) else {
+                    continue;
+                };
+                let Some(next) = slot.checked_add(1) else {
+                    return empty(
+                        ProbeState::Unknown,
+                        ledger_state,
+                        "slot index overflow".to_owned(),
+                    );
+                };
+                max_bound = max_bound.max(next);
             }
-            Err(error) => {
-                unknown_detail.get_or_insert_with(|| format!("pool listing: {error}"));
-                0
-            }
-        };
-        capacity.unwrap_or(0).max(highest)
+            max_bound
+        }
+        Err(error) => {
+            unknown_detail.get_or_insert_with(|| format!("pool listing: {error}"));
+            0
+        }
     };
+    if let Some(high) = recorded_high
+        && highest_real > high
+    {
+        unknown_detail.get_or_insert_with(|| {
+            format!("high_water {high} is below existing slot files ({highest_real})")
+        });
+    }
+    let bound = capacity
+        .unwrap_or(0)
+        .max(recorded_high.unwrap_or(0))
+        .max(highest_real);
 
     if bound > READ_ONLY_MAX_SLOTS {
         return empty(
@@ -2108,6 +2114,9 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
         });
     }
 
+    // Release the shared ledger before scanning `nest/` so build admission is not blocked.
+    drop(ledger_guard);
+
     let mut claims = Vec::new();
     match sub(&pool_dir, "nest") {
         Ok(Some(nest_dir)) => match nest_dir.names() {
@@ -2142,8 +2151,6 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
             unknown_detail.get_or_insert_with(|| format!("nest: {error}"));
         }
     }
-
-    drop(ledger_guard);
 
     let (waiters, _, waiting_err) = probe_waiters(&pool_dir);
     if let Some(error) = waiting_err {

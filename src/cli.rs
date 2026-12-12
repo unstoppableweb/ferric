@@ -1145,6 +1145,7 @@ fn target_lease_read_only(
             println!("lease: {}", lease_path.display());
         }
         println!("state: {}", probe.state.label());
+        println!("exact_state: {}", probe.exact_state.label());
         for overlap in &probe.overlapping {
             let extra = overlap
                 .detail
@@ -1161,9 +1162,7 @@ fn target_lease_read_only(
         if let Some(detail) = &probe.detail {
             println!("detail: {detail}");
         }
-        println!(
-            "note: This report is advisory only and describes one instant. Neither free nor no record authorizes deletion. The lock check does not identify holders."
-        );
+        println!("note: {}", probe.advisory);
     }
     Ok(ExitCode::SUCCESS)
 }

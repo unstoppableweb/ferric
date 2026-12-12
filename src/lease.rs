@@ -48,6 +48,9 @@ impl ProbeState {
     }
 }
 
+/// Advisory text included in both JSON and terminal lease reports.
+pub const ADVISORY_NOTICE: &str = "This report is advisory only and describes one instant. Neither free nor no_record authorizes deletion. The lock check does not identify holders.";
+
 /// One registered target whose path overlaps the requested path (ancestor or descendant).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlappingLease {
@@ -91,6 +94,12 @@ pub struct LeaseProbe {
     pub lease_path: Option<PathBuf>,
     /// Summary probe state across the requested path and overlapping registered targets.
     pub state: ProbeState,
+    /// Probe state of the exact requested path's own lease.
+    pub exact_state: ProbeState,
+    /// Always true: this report is advisory only and does not authorize deletion.
+    pub advisory_only: bool,
+    /// Plain-language advisory notice carried in JSON and terminal output.
+    pub advisory: String,
     /// Registered targets whose paths are ancestors or descendants of `resolved_path`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlapping: Vec<OverlappingLease>,
@@ -539,6 +548,17 @@ fn scan_registered_overlaps(
             .map_err(|error| format!("targets registry: {}: {error}", name.to_string_lossy()));
         match parsed {
             Ok(other) => {
+                let expected_stem = Path::new(&name).file_stem().and_then(OsStr::to_str);
+                let computed_id = crate::target::target_id(&other.target);
+                if expected_stem != Some(other.id.as_str()) || other.id != computed_id {
+                    registry_error.get_or_insert_with(|| {
+                        format!(
+                            "targets registry: {}: target id does not match filename or path",
+                            name.to_string_lossy()
+                        )
+                    });
+                    continue;
+                }
                 let overlaps =
                     other.target.starts_with(resolved) || resolved.starts_with(&other.target);
                 known_ids.insert(other.id.clone());
@@ -622,6 +642,9 @@ pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
                 target_id: None,
                 lease_path: None,
                 state: ProbeState::Unknown,
+                exact_state: ProbeState::Unknown,
+                advisory_only: true,
+                advisory: ADVISORY_NOTICE.to_owned(),
                 overlapping: Vec::new(),
                 detail: Some(error.to_string()),
             };
@@ -659,8 +682,9 @@ pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
     }
     let has_busy =
         exact_state == ProbeState::Busy || overlapping.iter().any(|o| o.state == ProbeState::Busy);
-    if !has_busy
-        && unknown_detail.is_none()
+    let has_free =
+        exact_state == ProbeState::Free || overlapping.iter().any(|o| o.state == ProbeState::Free);
+    if unknown_detail.is_none()
         && let Some(unmapped) = check_unmapped_active_leases(home, &id, &known_ids)
     {
         unknown_detail = Some(unmapped);
@@ -674,6 +698,8 @@ pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
         (ProbeState::Unknown, unknown_detail)
     } else if has_busy {
         (ProbeState::Busy, None)
+    } else if has_free {
+        (ProbeState::Free, None)
     } else {
         (exact_state, exact_detail)
     };
@@ -684,6 +710,9 @@ pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
         target_id: Some(id),
         lease_path: Some(lease_path),
         state,
+        exact_state,
+        advisory_only: true,
+        advisory: ADVISORY_NOTICE.to_owned(),
         overlapping,
         detail,
     }
