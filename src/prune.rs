@@ -4819,7 +4819,6 @@ fn delete(
                 copy,
                 &aside_name,
                 &claiming,
-                plan.bytes,
                 freed,
             ),
             Err(error) => Outcome::Partial {
@@ -4950,17 +4949,20 @@ fn clear_pending(
     copy: &ClaimedCopy,
     aside_name: &OsStr,
     pending: &Pending,
-    done_bytes: u64,
-    freed_bytes: u64,
+    bytes: u64,
 ) -> Outcome {
+    crate::fault::pause("prune.before-clear-pending");
     let absent_in_recorded = || {
         open_verified_parent(worktree, copy.parent_ids).is_ok_and(|w| {
-            matches!(w.ids(&copy.dir_name), Ok(None)) && matches!(w.ids(aside_name), Ok(None))
+            matches!(w.ids(&copy.dir_name), Ok(None))
+                && matches!(w.ids(&copy.dir_rm), Ok(None))
+                && matches!(w.ids(aside_name), Ok(None))
         })
     };
     let note = match open_verified_parent(worktree, copy.parent_ids) {
         Ok(w)
             if matches!(w.ids(&copy.dir_name), Ok(None))
+                && matches!(w.ids(&copy.dir_rm), Ok(None))
                 && matches!(w.ids(aside_name), Ok(None)) =>
         {
             if w.sync().is_err() {
@@ -4982,11 +4984,9 @@ fn clear_pending(
         }
         _ => Some("the worktree or claim absence could not be confirmed".to_owned()),
     };
-    note.map_or(Outcome::Done { bytes: done_bytes }, |error| {
-        Outcome::Partial {
-            bytes: freed_bytes,
-            error,
-        }
+    note.map_or(Outcome::Done { bytes }, |error| Outcome::Partial {
+        bytes,
+        error,
     })
 }
 
@@ -5093,7 +5093,11 @@ fn clear_record(
             _ => format!("to clear it, {hint}"),
         };
         let Some(landed) = write_tries_checked(&registry, "W4", &before, &entry, || {
-            before.pending.as_ref().is_some_and(&matches)
+            matches!(
+                target::stored(home, id),
+                Ok(target::Stored::Entry(cur))
+                    if cur.pending == before.pending && cur.pending.as_ref().is_some_and(&matches)
+            )
         }) else {
             return Ok(None);
         };
@@ -5197,17 +5201,6 @@ fn claim_copies(
             ".ferric-claim-{}",
             crate::fsat::random_hex().map_err(|e| format!("claim name: {e}"))?
         ));
-        let dir =
-            s.0.make_new_child(&name, 0o700)
-                .map_err(|e| format!("claim dir: {e}"))?;
-        let st = dir.self_stat().map_err(|e| format!("claim dir: {e}"))?;
-        if st.ids.0 != p_ids.0 || !ok(s.0, an, s.2, s.3) {
-            let _ = remove_claim_dir_in(s.0, &name, st.ids, None);
-            return Err("the aside copy or claim directory changed".to_owned());
-        }
-        dir.sync()
-            .and_then(|()| s.0.sync())
-            .map_err(|e| format!("sync claim dir: {e}"))?;
         let copy_rm = format!(
             ".ferric-rm-{}",
             crate::fsat::random_hex().map_err(|e| format!("claim name: {e}"))?
@@ -5216,6 +5209,32 @@ fn claim_copies(
             ".ferric-rm-{}",
             crate::fsat::random_hex().map_err(|e| format!("claim name: {e}"))?
         );
+        let dir =
+            s.0.make_new_child(&name, 0o700)
+                .map_err(|e| format!("claim dir: {e}"))?;
+        let st = dir.self_stat().map_err(|e| format!("claim dir: {e}"))?;
+        let cleanup_one = |primary: String| -> String {
+            match remove_claim_dir_in(s.0, &name, st.ids, Some(OsStr::new(&dir_rm))) {
+                Ok(()) => primary,
+                Err(rb) => format!(
+                    "{primary}; cleanup {} (private {dir_rm}): {rb}",
+                    pp.join(&name).display()
+                ),
+            }
+        };
+        if st.ids.0 != p_ids.0 || !ok(s.0, an, s.2, s.3) {
+            return Err(cleanup_one(
+                "the aside copy or claim directory changed".to_owned(),
+            ));
+        }
+        let synced = if crate::fault::active("claim-stage-sync-error") {
+            Err(io::Error::other("injected staging sync error"))
+        } else {
+            dir.sync().and_then(|()| s.0.sync())
+        };
+        if let Err(e) = synced {
+            return Err(cleanup_one(format!("sync claim dir: {e}")));
+        }
         let claim_ids = st.ids;
         let claim = RemovalClaim {
             aside: s.1.to_path_buf(),
@@ -5228,16 +5247,24 @@ fn claim_copies(
         };
         Ok((name, claim, an.to_os_string()))
     };
+    let cleanup_staged = |mut primary: String, staged: &[(OsString, RemovalClaim, OsString)]| {
+        for (s, (name, c, _)) in specs.iter().zip(staged) {
+            let priv_rm = c.dir_rm.as_deref().map(OsStr::new);
+            if let Err(rb) = remove_claim_dir_in(s.0, name, c.claim_ids, priv_rm) {
+                primary.push_str(&format!(
+                    "; cleanup {} (private {}): {rb}",
+                    Path::new(name).display(),
+                    c.dir_rm.as_deref().unwrap_or("")
+                ));
+            }
+        }
+        primary
+    };
     let mut staged = Vec::with_capacity(specs.len());
     for s in specs {
         match stage(s) {
             Ok(item) => staged.push(item),
-            Err(e) => {
-                for (s, (name, c, _)) in specs.iter().zip(&staged) {
-                    let _ = remove_claim_dir_in(s.0, name, c.claim_ids, None);
-                }
-                return Err(e);
-            }
+            Err(e) => return Err(cleanup_staged(e, &staged)),
         }
     }
     let record = Pending::Claiming {
@@ -5249,12 +5276,11 @@ fn claim_copies(
     next.pending = Some(record.clone());
     let registry = home.targets_dir().join(format!("{}.json", before.id));
     if let Err(failed) = target::write_observed(&registry, "claim", before, &next) {
+        let mut msg = format!("record the removal claim: {}", failed.error);
         if matches!(failed.observed, target::Observed::Old) {
-            for (s, (name, c, _)) in specs.iter().zip(&staged) {
-                let _ = remove_claim_dir_in(s.0, name, c.claim_ids, None);
-            }
+            msg = cleanup_staged(msg, &staged);
         }
-        return Err(format!("record the removal claim: {}", failed.error));
+        return Err(msg);
     }
     crate::fault::pause("prune.claim-recorded");
     let ent = OsStr::new(CLAIM_ENTRY);
@@ -5427,19 +5453,28 @@ fn write_tries_checked(
     mut check: impl FnMut() -> bool,
 ) -> Option<Landed> {
     let mut last = None;
+    let mut saw_new = None;
     for _ in 0..RECORD_TRIES {
         if !check() {
-            return None;
+            return saw_new.map(Landed::NotDurable).or_else(|| {
+                last.map(|f: target::WriteFailed| Landed::Missed(f.observed, f.error))
+            });
         }
         match target::write_observed(registry, label, from, to) {
             Ok(()) => return Some(Landed::Durable),
-            Err(failed) => last = Some(failed),
+            Err(failed) => {
+                if failed.observed == target::Observed::New && saw_new.is_none() {
+                    saw_new = Some(io::Error::other(failed.error.to_string()));
+                }
+                last = Some(failed);
+                crate::fault::pause("prune.w4-after-try");
+            }
         }
     }
+    if let Some(error) = saw_new {
+        return Some(Landed::NotDurable(error));
+    }
     Some(match last {
-        Some(failed) if failed.observed == target::Observed::New => {
-            Landed::NotDurable(failed.error)
-        }
         Some(failed) => Landed::Missed(failed.observed, failed.error),
         None => Landed::Durable,
     })
@@ -7177,7 +7212,6 @@ fn finish_one(
                             claim_copy,
                             name,
                             &claiming,
-                            bytes,
                             freed,
                         ),
                         Err(error) => Outcome::Partial {
