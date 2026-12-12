@@ -95,6 +95,9 @@ pub enum Pending {
         ino: u64,
         /// The generation the delete set.
         generation: u64,
+        /// `W`'s device and inode when the delete was decided.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_ids: Option<(u64, u64)>,
     },
     /// Items were (or are being) renamed aside for a trim: (original,
     /// aside) pairs.

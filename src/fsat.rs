@@ -461,14 +461,8 @@ impl Dir {
                 )));
             }
             child.empty(step.as_deref_mut(), unlinked)?;
-            let c = single(name)?;
             crate::fault::pause("fsat.before-final-rmdir");
-            // An empty directory only: if `name` changed to another one, it
-            // is not empty, and nothing is removed.
-            // SAFETY: a valid descriptor and C string.
-            if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
+            self.remove_verified_empty_dir(name, expected)?;
         } else {
             if ids != expected {
                 return Err(io::Error::other(format!(
@@ -489,6 +483,38 @@ impl Dir {
             }
         }
         Ok(Removal::Removed)
+    }
+
+    /// Removes an empty child directory by verified identity: renames `name`
+    /// to a fresh private name in `self` (`RENAME_EXCL`), verifies that the
+    /// renamed entry still has `expected`, and removes that private name.
+    pub(crate) fn remove_verified_empty_dir(
+        &self,
+        name: &OsStr,
+        expected: (u64, u64),
+    ) -> io::Result<()> {
+        match self.ids(name)? {
+            Some((now, true)) if now == expected => {}
+            _ => {
+                return Err(io::Error::other(format!(
+                    "{} isn't the expected directory",
+                    Path::new(name).display()
+                )));
+            }
+        }
+        let priv_name = std::ffi::OsString::from(format!(".ferric-rm-{}", random_hex()?));
+        self.rename_new(name, &priv_name)?;
+        match self.ids(&priv_name) {
+            Ok(Some((now, true))) if now == expected => self.remove_dir(&priv_name),
+            Ok(_) => {
+                let _ = self.rename_new(&priv_name, name);
+                Err(io::Error::other(format!(
+                    "{} changed before removal",
+                    Path::new(name).display()
+                )))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Deletes everything in this directory, through its descriptor. Never

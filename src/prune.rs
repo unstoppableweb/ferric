@@ -4626,6 +4626,7 @@ fn delete(
         dev: ids.0,
         ino: ids.1,
         generation: entry.generation,
+        parent_ids: w.self_stat().ok().map(|st| st.ids),
     });
     if let Err(error) = target::write_atomic_json(&registry, entry) {
         return Outcome::Failed {
@@ -4749,12 +4750,10 @@ fn delete(
         Err(error) => return Outcome::Failed { error },
     };
     let copy = &copies[0];
-    let copy_dir = copy.dir.as_ref().expect("claim dir");
     let ent = OsStr::new(CLAIM_ENTRY);
     let bound = || {
-        parent_still(&plan.worktree, &w)
-            && matches!(w.ids(&copy.dir_name), Ok(Some((now, true))) if now == copy.claim_ids)
-            && matches!(copy_dir.ids(ent), Ok(Some((now, true))) if now == ids)
+        open_verified_claim_dir(&plan.worktree, copy)
+            .is_ok_and(|(_, dir)| matches!(dir.ids(ent), Ok(Some((now, true))) if now == ids))
     };
     drop((cargo_locks, kache, lease));
     // A checkout that appeared in T since the plan's deep walk (a `git
@@ -4777,31 +4776,72 @@ fn delete(
     if let Err(why) = git {
         return conflict_after_unlock(home, plan, &copy.path, &why);
     }
-    // The copy is still the renamed directory (in W, by its descriptor).
-    let removed = match copy_dir.ids(ent) {
-        Ok(Some((now, true))) if now == ids => copy_dir.remove_expected_outcome(ent, ids, None),
-        Ok(_) => Err(io::Error::other(
-            "the aside copy isn't the renamed directory",
-        )),
-        Err(error) => Err(error),
-    };
-    if matches!(removed, Ok(crate::fsat::Removal::AlreadyAbsent)) {
+    let Ok((_, claim_dir)) = open_verified_claim_dir(&plan.worktree, copy) else {
         return Outcome::Skipped {
             reason: "the aside copy changed".to_owned(),
         };
-    }
-    let outcome = match removed.and_then(|_| remove_claim_dir(&w, &copy.dir_name, copy.claim_ids)) {
-        // The removal reaches the disk before the record goes. If the
-        // sync or clear fails, the record stays for a person to reconcile.
-        Ok(()) => clear_pending(home, &plan.id, &w, &claiming, plan.bytes),
-        // Part of the copy may be gone: count the plan's bytes (an upper
-        // bound), so `kache gc` runs.
+    };
+    let mut freed = 0u64;
+    let removed = match claim_dir.ids(ent) {
+        Ok(Some((now, true))) if now == ids => claim_dir.remove_expected_outcome(
+            ent,
+            ids,
+            Some(&mut |b: u64| {
+                freed += b;
+                Ok(())
+            }),
+        ),
+        Ok(_) => {
+            return Outcome::Skipped {
+                reason: "the aside copy isn't the renamed directory".to_owned(),
+            };
+        }
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("the aside copy can't be checked: {error}"),
+            };
+        }
+    };
+    drop(claim_dir);
+    let outcome = match removed {
+        Ok(crate::fsat::Removal::AlreadyAbsent) => {
+            return Outcome::Skipped {
+                reason: "the aside copy changed".to_owned(),
+            };
+        }
+        Ok(crate::fsat::Removal::Removed) => match remove_claim_dir(&plan.worktree, copy) {
+            // The removal reaches the disk before the record goes. If the
+            // sync or clear fails, the record stays for a person to reconcile.
+            Ok(()) => clear_pending(
+                home,
+                &plan.id,
+                &plan.worktree,
+                copy,
+                &aside_name,
+                &claiming,
+                plan.bytes,
+            ),
+            Err(error) => Outcome::Partial {
+                bytes: freed,
+                error: format!("delete {}: {error}", copy.path.display()),
+            },
+        },
+        Err(error) if crate::fsat::is_refusal(&error) => Outcome::Skipped {
+            reason: error.to_string(),
+        },
         Err(error) => Outcome::Partial {
-            bytes: plan.bytes,
+            bytes: freed,
             error: format!("delete {}: {error}", copy.path.display()),
         },
     };
-    emit_action(home, plan, "delete", &plan.target, plan.bytes, &outcome);
+    emit_action(
+        home,
+        plan,
+        "delete",
+        &plan.target,
+        outcome.freed(),
+        &outcome,
+    );
     outcome
 }
 
@@ -4898,19 +4938,46 @@ fn conflict_after_unlock(home: &Home, plan: &Plan, aside: &Path, why: &str) -> O
     outcome
 }
 
-/// Syncs `w` and clears `pending` through [`clear_record`]; any sync or clear
-/// failure keeps the record and returns [`Outcome::Partial`].
+/// Re-verifies the recorded worktree identity and absence of both claim and
+/// aside names, syncs the worktree, and clears `pending` through
+/// [`clear_record`]; any check, sync, or clear failure keeps the record.
 fn clear_pending(
     home: &Home,
     id: &str,
-    w: &crate::fsat::Dir,
+    worktree: &Path,
+    copy: &ClaimedCopy,
+    aside_name: &OsStr,
     pending: &Pending,
     bytes: u64,
 ) -> Outcome {
-    let note = if w.sync().is_err() {
-        Some(ClearFailure::ParentSyncFailed.note(pending))
-    } else {
-        clear_record(home, id, |p| p == pending).unwrap_or_else(|e| Some(e.note(pending)))
+    let absent_in_recorded = || {
+        open_verified_parent(worktree, copy.parent_ids).is_ok_and(|w| {
+            matches!(w.ids(&copy.dir_name), Ok(None)) && matches!(w.ids(aside_name), Ok(None))
+        })
+    };
+    let note = match open_verified_parent(worktree, copy.parent_ids) {
+        Ok(w)
+            if matches!(w.ids(&copy.dir_name), Ok(None))
+                && matches!(w.ids(aside_name), Ok(None)) =>
+        {
+            if w.sync().is_err() {
+                Some(ClearFailure::ParentSyncFailed.note(pending))
+            } else {
+                let refused = std::cell::Cell::new(false);
+                match clear_record(home, id, |p| {
+                    let ok = p == pending && absent_in_recorded();
+                    refused.set(p == pending && !ok);
+                    ok
+                }) {
+                    Ok(None) if refused.get() => {
+                        Some("the worktree or claim absence could not be confirmed".to_owned())
+                    }
+                    Ok(note) => note,
+                    Err(e) => Some(e.note(pending)),
+                }
+            }
+        }
+        _ => Some("the worktree or claim absence could not be confirmed".to_owned()),
     };
     note.map_or(Outcome::Done { bytes }, |error| Outcome::Partial {
         bytes,
@@ -5056,22 +5123,48 @@ struct ClaimSpec<'a>(&'a crate::fsat::Dir, &'a Path, (u64, u64), bool);
 
 struct ClaimedCopy {
     dir_name: OsString,
+    parent_ids: (u64, u64),
     claim_ids: (u64, u64),
-    dir: Option<crate::fsat::Dir>,
     path: PathBuf,
     dir_copy: Option<crate::fsat::Dir>,
 }
 
-fn remove_claim_dir(
+fn open_verified_parent(path: &Path, expected: (u64, u64)) -> io::Result<crate::fsat::Dir> {
+    let dir = crate::fsat::Dir::open(path)?;
+    if dir.self_stat()?.ids != expected {
+        return Err(io::Error::other("the worktree directory changed"));
+    }
+    Ok(dir)
+}
+
+fn open_verified_claim_dir(
+    worktree: &Path,
+    copy: &ClaimedCopy,
+) -> io::Result<(crate::fsat::Dir, crate::fsat::Dir)> {
+    let w = open_verified_parent(worktree, copy.parent_ids)?;
+    match w.ids(&copy.dir_name)? {
+        Some((now, true)) if now == copy.claim_ids => {}
+        _ => return Err(io::Error::other("the claim directory changed")),
+    }
+    let dir = w.child_owned(&copy.dir_name)?;
+    if dir.self_stat()?.ids != copy.claim_ids {
+        return Err(io::Error::other("the claim directory changed"));
+    }
+    Ok((w, dir))
+}
+
+fn remove_claim_dir_in(
     parent: &crate::fsat::Dir,
     name: &OsStr,
     expected: (u64, u64),
 ) -> io::Result<()> {
     crate::fault::pause("prune.before-claim-dir-remove");
-    match parent.ids(name)? {
-        Some((now, true)) if now == expected => parent.remove_dir(name),
-        _ => Err(io::Error::other("the claim directory changed")),
-    }
+    parent.remove_verified_empty_dir(name, expected)
+}
+
+fn remove_claim_dir(worktree: &Path, copy: &ClaimedCopy) -> io::Result<()> {
+    let w = open_verified_parent(worktree, copy.parent_ids)?;
+    remove_claim_dir_in(&w, &copy.dir_name, copy.claim_ids)
 }
 
 fn claim_copies(
@@ -5096,7 +5189,7 @@ fn claim_copies(
                 .map_err(|e| format!("claim dir: {e}"))?;
         let st = dir.self_stat().map_err(|e| format!("claim dir: {e}"))?;
         if st.ids.0 != p_ids.0 || !ok(s.0, an, s.2, s.3) {
-            let _ = remove_claim_dir(s.0, &name, st.ids);
+            let _ = remove_claim_dir_in(s.0, &name, st.ids);
             return Err("the aside copy or claim directory changed".to_owned());
         }
         let claim_ids = st.ids;
@@ -5115,7 +5208,7 @@ fn claim_copies(
             Ok(item) => staged.push(item),
             Err(e) => {
                 for (s, (name, c, _)) in specs.iter().zip(&staged) {
-                    let _ = remove_claim_dir(s.0, name, c.claim_ids);
+                    let _ = remove_claim_dir_in(s.0, name, c.claim_ids);
                 }
                 return Err(e);
             }
@@ -5132,7 +5225,7 @@ fn claim_copies(
     if let Err(failed) = target::write_observed(&registry, "claim", before, &next) {
         if matches!(failed.observed, target::Observed::Old) {
             for (s, (name, c, _)) in specs.iter().zip(&staged) {
-                let _ = remove_claim_dir(s.0, name, c.claim_ids);
+                let _ = remove_claim_dir_in(s.0, name, c.claim_ids);
             }
         }
         return Err(format!("record the removal claim: {}", failed.error));
@@ -5185,8 +5278,8 @@ fn claim_copies(
             .map_err(|e| format!("a directory could not be synced: {e}"))?;
         copies.push(ClaimedCopy {
             dir_name,
+            parent_ids: c.parent_ids,
             claim_ids: c.claim_ids,
-            dir: s.3.then_some(dir),
             path: c.claimed,
             dir_copy: copy,
         });
@@ -6837,6 +6930,7 @@ fn finish_one(
             dev,
             ino,
             generation,
+            parent_ids,
         } => {
             let absent = provably_absent(aside);
             // The copy must sit directly in its worktree, and be the
@@ -6872,7 +6966,15 @@ fn finish_one(
                 };
             }
             if absent {
-                if !matches!(seen, Ok(None)) || !parent_still(&entry.worktree, &w) {
+                let Some(expected_parent) = *parent_ids else {
+                    return Outcome::Skipped {
+                        reason: "the delete record has no worktree identity".to_owned(),
+                    };
+                };
+                if !matches!(seen, Ok(None))
+                    || !w.self_stat().is_ok_and(|st| st.ids == expected_parent)
+                    || !parent_still(&entry.worktree, &w)
+                {
                     return Outcome::Skipped {
                         reason: "the aside's absence could not be confirmed".to_owned(),
                     };
@@ -6888,8 +6990,8 @@ fn finish_one(
                 let result = clear_record(home, &entry.id, |p| {
                     let bound = p == pending
                         && provably_absent(aside)
-                        && matches!(w.ids(name), Ok(None))
-                        && parent_still(&entry.worktree, &w);
+                        && open_verified_parent(&entry.worktree, expected_parent)
+                            .is_ok_and(|w_now| matches!(w_now.ids(name), Ok(None)));
                     refused.set(!bound);
                     bound
                 });
@@ -6962,13 +7064,12 @@ fn finish_one(
                 Err(error) => return Outcome::Failed { error },
             };
             let claim_copy = &copies[0];
-            let claim_dir = claim_copy.dir.as_ref().expect("claim dir");
             let copy = claim_copy.dir_copy.as_ref().expect("dir copy");
             let ent = OsStr::new(CLAIM_ENTRY);
             let bound = || {
-                parent_still(&entry.worktree, &w)
-                    && matches!(w.ids(&claim_copy.dir_name), Ok(Some((now, true))) if now == claim_copy.claim_ids)
-                    && matches!(claim_dir.ids(ent), Ok(Some((now, true))) if now == recorded)
+                open_verified_claim_dir(&entry.worktree, claim_copy).is_ok_and(
+                    |(_, dir)| matches!(dir.ids(ent), Ok(Some((now, true))) if now == recorded),
+                )
             };
             drop((kache, lease));
             crate::fault::pause("prune.whole-recovery-before-git");
@@ -6991,27 +7092,58 @@ fn finish_one(
                     aside: claim_copy.path.clone(),
                 };
             }
-            let before = pacer.counted();
-            let removed = match claim_dir.ids(ent) {
-                Ok(Some((now, true))) if now == recorded => {
-                    paced_remove(claim_dir, ent, recorded, pacer)
-                }
-                Ok(_) => Err(io::Error::other("the aside copy changed")),
-                Err(error) => Err(error),
-            };
-            if matches!(removed, Ok(crate::fsat::Removal::AlreadyAbsent)) {
+            let Ok((_, claim_dir)) = open_verified_claim_dir(&entry.worktree, claim_copy) else {
                 return changed();
-            }
-            match removed
-                .and_then(|_| remove_claim_dir(&w, &claim_copy.dir_name, claim_copy.claim_ids))
-            {
-                Ok(()) => clear_pending(home, &entry.id, &w, &claiming, bytes),
+            };
+            let mut freed = 0u64;
+            let removed = match claim_dir.ids(ent) {
+                Ok(Some((now, true))) if now == recorded => claim_dir.remove_expected_outcome(
+                    ent,
+                    recorded,
+                    Some(&mut |b: u64| {
+                        if pacer.limited() {
+                            pacer.step(b)?;
+                        }
+                        freed += b;
+                        Ok(())
+                    }),
+                ),
+                Ok(_) => return changed(),
+                Err(error) => {
+                    return Outcome::Skipped {
+                        reason: format!("the aside copy can't be checked: {error}"),
+                    };
+                }
+            };
+            drop(claim_dir);
+            match removed {
+                Ok(crate::fsat::Removal::AlreadyAbsent) => changed(),
+                Ok(crate::fsat::Removal::Removed) => {
+                    match remove_claim_dir(&entry.worktree, claim_copy) {
+                        Ok(()) => clear_pending(
+                            home,
+                            &entry.id,
+                            &entry.worktree,
+                            claim_copy,
+                            name,
+                            &claiming,
+                            bytes,
+                        ),
+                        Err(error) => Outcome::Partial {
+                            bytes: freed,
+                            error: format!("delete {}: {error}", claim_copy.path.display()),
+                        },
+                    }
+                }
+                Err(error) if crate::fsat::is_refusal(&error) => Outcome::Skipped {
+                    reason: error.to_string(),
+                },
                 Err(error) if crate::pace::is_stop(&error) => Outcome::Deferred {
-                    bytes: pacer.counted() - before,
+                    bytes: freed,
                     reason: error.to_string(),
                 },
                 Err(error) => Outcome::Partial {
-                    bytes,
+                    bytes: freed,
                     error: format!("delete {}: {error}", claim_copy.path.display()),
                 },
             }
