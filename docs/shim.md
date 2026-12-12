@@ -139,6 +139,12 @@ Records have a fixed size and a checksum. ferric writes each record in one write
 ferric treats an unreadable held record as unknown. It also treats a record as unknown if it names a build ancestor but ferric cannot verify the holder. An identity read can fail temporarily. ferric retries an unknown result up to three times over about 1 s. Each retry starts a fresh section, reads the records, and verifies the holders again. The wait between retries is outside the ledger.
 A build with an unknown result can take a free slot. It never waits for a slot because it could wait on its own ancestor.
 
+#### Read-only slot report
+
+Run `ferric slots --read-only --json` to inspect slots, claims, and waiters without changing their files or the ledger. The report keeps stale records on disk. Omit `--json` for terminal output.
+
+Read the `state` fields for the result. `busy` means a lock blocked a probe. `free` means the required probes succeeded. `no_record` means the expected state is absent. `unknown` means the available evidence is incomplete. The report samples locks as it reads them. A lock does not identify its holder.
+
 #### Orphaned slots
 
 A holder keeps its slot until it can prove the build ended. If the shim and build are both gone but the holder still runs, the slot is orphaned. For example, someone can stop the holder. `ferric slots` shows the orphaned slot and names the processes.

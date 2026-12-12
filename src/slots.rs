@@ -62,6 +62,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::fsat::Dir;
+use crate::lease::ProbeState;
 
 /// The pool format this ferric writes and expects.
 pub const FORMAT: &str = "2";
@@ -568,6 +569,20 @@ impl Drop for Ledger {
         crate::fault::trace("ledger.released");
         restore_mask(&self.mask);
     }
+}
+
+/// Restores the thread's signal mask on drop after [`block_job_control_guard`].
+pub(crate) struct JobControlMask(libc::sigset_t);
+
+impl Drop for JobControlMask {
+    fn drop(&mut self) {
+        restore_mask(&self.0);
+    }
+}
+
+/// Blocks SIGTSTP, SIGTTIN and SIGTTOU in this thread until the guard drops.
+pub(crate) fn block_job_control_guard() -> io::Result<JobControlMask> {
+    block_job_control().map(JobControlMask)
 }
 
 /// Blocks SIGTSTP, SIGTTIN and SIGTTOU in this thread: a process stopped
@@ -1659,6 +1674,692 @@ pub fn usage_within(dir: &Path, wait: Duration) -> io::Result<Usage> {
     }
     result.waiting.sort_by_key(|entry| entry.since);
     Ok(result)
+}
+
+/// Decoded state of a lock file's metadata record (never a kernel-proven holder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordState {
+    /// Checksummed format-2 record decoded cleanly.
+    Valid,
+    /// Record is empty (zero bytes).
+    NoRecord,
+    /// Record uses an older JSON format before format 2.
+    Legacy,
+    /// Record is damaged or unreadable.
+    Unknown,
+}
+
+/// One slot reported by [`read_only`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadOnlySlot {
+    /// Slot index.
+    pub slot: usize,
+    /// Lock probe state at this instant.
+    pub state: ProbeState,
+    /// The slot index is at or above the recorded capacity.
+    pub draining: bool,
+    /// Record decode state when `state` is `Busy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_state: Option<RecordState>,
+    /// Recorded metadata when `record_state` is `Valid` (not kernel-proven).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<Entry>,
+    /// Reason when `state` is `NoRecord` or `Unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One nested-build claim file in `nest/` reported by [`read_only`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadOnlyClaim {
+    /// Slot index named by the claim file.
+    pub slot: usize,
+    /// Claim file name.
+    pub name: String,
+    /// Lock probe state at this instant (`Free` means a stale record kept on disk).
+    pub state: ProbeState,
+    /// Record decode state when `state` is `Busy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_state: Option<RecordState>,
+    /// Recorded metadata when `record_state` is `Valid` (not kernel-proven).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<Entry>,
+    /// Reason when `state` is `Unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One waiter file in `waiting/` reported by [`read_only`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadOnlyWaiter {
+    /// Waiter file name.
+    pub name: String,
+    /// Lock probe state at this instant (`Free` means a stale record kept on disk).
+    pub state: ProbeState,
+    /// Record decode state when `state` is `Busy`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_state: Option<RecordState>,
+    /// Recorded metadata when `record_state` is `Valid` (not kernel-proven).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<Entry>,
+    /// Reason when `state` is `Unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Presence and readability of a file whose lock is not probed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilePresence {
+    /// File does not exist.
+    Absent,
+    /// File exists and opened read-only (lock not probed).
+    Readable,
+    /// File exists or path failed validation when opened read-only.
+    Unreadable,
+    /// Directory could not be opened to check the file.
+    Unknown,
+}
+
+impl FilePresence {
+    /// Text label for terminal output.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            FilePresence::Absent => "absent",
+            FilePresence::Readable => "readable",
+            FilePresence::Unreadable => "unreadable",
+            FilePresence::Unknown => "unknown",
+        }
+    }
+}
+
+/// Read-only census of one slot pool at one instant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadOnlyPool {
+    /// Pool directory name.
+    pub pool: String,
+    /// Summary state of the pool at this instant.
+    pub state: ProbeState,
+    /// Probe state of `ledger.lock` (`NoRecord` when absent, never created).
+    pub ledger: ProbeState,
+    /// Presence and readability of `ledger.lock` when lock status is not probed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_file: Option<FilePresence>,
+    /// Recorded capacity when readable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<usize>,
+    /// Per-slot probe results for indices `0..high_water`.
+    pub slots: Vec<ReadOnlySlot>,
+    /// Claim files in `nest/` (stale records are kept on disk).
+    pub claims: Vec<ReadOnlyClaim>,
+    /// Waiter files in `waiting/` (stale records are kept on disk).
+    pub waiters: Vec<ReadOnlyWaiter>,
+    /// Pool-level reason when `state` is `NoRecord` or `Unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+fn classify_record(decoded: Decoded) -> (RecordState, Option<Entry>) {
+    match decoded {
+        Decoded::Valid(entry) => (RecordState::Valid, Some(entry)),
+        Decoded::Empty => (RecordState::NoRecord, None),
+        Decoded::Legacy(Some(_)) => (RecordState::Legacy, None),
+        Decoded::Legacy(None) | Decoded::Torn => (RecordState::Unknown, None),
+    }
+}
+
+struct FileProbe {
+    state: ProbeState,
+    record_state: Option<RecordState>,
+    record: Option<Entry>,
+    detail: Option<String>,
+}
+
+/// Probes one existing lock file read-only with a shared non-blocking `flock`.
+/// Returns `None` when the file is absent (`NotFound`). Masks job-control stops
+/// before opening so the file closes before the signal mask is restored.
+fn probe_lock_file(dir: &Dir, name: &OsStr) -> Option<FileProbe> {
+    let _mask = match block_job_control_guard() {
+        Ok(mask) => mask,
+        Err(error) => {
+            return Some(FileProbe {
+                state: ProbeState::Unknown,
+                record_state: None,
+                record: None,
+                detail: Some(error.to_string()),
+            });
+        }
+    };
+    let file = match dir.open_existing(name, false) {
+        Ok(Some(file)) => file,
+        Ok(None) => return None,
+        Err(error) => {
+            return Some(FileProbe {
+                state: ProbeState::Unknown,
+                record_state: None,
+                record: None,
+                detail: Some(error.to_string()),
+            });
+        }
+    };
+    Some(match try_probe(&file, false) {
+        Ok(true) => {
+            let _ = file.unlock();
+            FileProbe {
+                state: ProbeState::Free,
+                record_state: None,
+                record: None,
+                detail: None,
+            }
+        }
+        Ok(false) => {
+            let (record_state, record) = classify_record(read_record(&file));
+            FileProbe {
+                state: ProbeState::Busy,
+                record_state: Some(record_state),
+                record,
+                detail: None,
+            }
+        }
+        Err(error) => FileProbe {
+            state: ProbeState::Unknown,
+            record_state: None,
+            record: None,
+            detail: Some(error.to_string()),
+        },
+    })
+}
+
+/// Non-tracing shared ledger guard for the read-only census: releases the
+/// lock, closes the file, and then restores the signal mask.
+struct ReadOnlyLedger {
+    file: File,
+    _mask: JobControlMask,
+}
+
+impl Drop for ReadOnlyLedger {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn shared_ledger_readonly(
+    pool_dir: &Dir,
+    wait: Duration,
+) -> (ProbeState, Option<ReadOnlyLedger>, Option<String>) {
+    let mask = match block_job_control_guard() {
+        Ok(mask) => mask,
+        Err(error) => {
+            return (
+                ProbeState::Unknown,
+                None,
+                Some(format!("ledger.lock: {error}")),
+            );
+        }
+    };
+    let file = match pool_dir.open_existing(OsStr::new("ledger.lock"), false) {
+        Ok(Some(file)) => file,
+        Ok(None) => return (ProbeState::NoRecord, None, None),
+        Err(error) => {
+            return (
+                ProbeState::Unknown,
+                None,
+                Some(format!("ledger.lock: {error}")),
+            );
+        }
+    };
+    let deadline = Instant::now() + wait.min(ledger_wait());
+    loop {
+        match file.try_lock_shared() {
+            Ok(()) => {
+                return (
+                    ProbeState::Free,
+                    Some(ReadOnlyLedger { file, _mask: mask }),
+                    None,
+                );
+            }
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::WouldBlock) => {
+                return (
+                    ProbeState::Busy,
+                    None,
+                    Some("ledger.lock is held exclusively".to_owned()),
+                );
+            }
+            Err(TryLockError::Error(error)) => {
+                return (
+                    ProbeState::Unknown,
+                    None,
+                    Some(format!("ledger.lock: {error}")),
+                );
+            }
+        }
+    }
+}
+
+/// Probes one pool read-only at one instant. Never creates files, rewrites
+/// the ledger, or removes stale waiter or claim records.
+#[must_use]
+pub fn read_only(dir: &Path) -> ReadOnlyPool {
+    read_only_within(dir, ledger_wait())
+}
+
+/// [`read_only`], waiting no longer than `wait` for a shared lock on
+/// `ledger.lock` when it exists.
+#[must_use]
+pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
+    read_only_with_nest_hook(dir, wait, &mut || {})
+}
+
+#[doc(hidden)]
+pub fn read_only_with_nest_hook(
+    dir: &Path,
+    wait: Duration,
+    on_nest_probe: &mut dyn FnMut(),
+) -> ReadOnlyPool {
+    let pool_name = dir
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let empty = |state: ProbeState, ledger: ProbeState, detail: String| ReadOnlyPool {
+        pool: pool_name.clone(),
+        state,
+        ledger,
+        ledger_file: None,
+        capacity: None,
+        slots: Vec::new(),
+        claims: Vec::new(),
+        waiters: Vec::new(),
+        detail: Some(detail),
+    };
+
+    let pool_dir = match pool(dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return empty(
+                ProbeState::NoRecord,
+                ProbeState::NoRecord,
+                "pool directory does not exist".to_owned(),
+            );
+        }
+        Err(error) => return empty(ProbeState::Unknown, ProbeState::Unknown, error.to_string()),
+    };
+
+    let (ledger_state, ledger_guard, ledger_err) = shared_ledger_readonly(&pool_dir, wait);
+    if let Some(detail) = ledger_err {
+        return empty(ProbeState::Unknown, ledger_state, detail);
+    }
+    if ledger_guard.is_none() {
+        return match pool_dir.visit_limited(1, &mut |_, _| Ok(())) {
+            Ok((0, false)) => empty(
+                ProbeState::NoRecord,
+                ProbeState::NoRecord,
+                "no capacity or slot files exist".to_owned(),
+            ),
+            Ok(_) => empty(
+                ProbeState::Unknown,
+                ledger_state,
+                "ledger.lock does not exist".to_owned(),
+            ),
+            Err(error) => empty(
+                ProbeState::Unknown,
+                ledger_state,
+                format!("pool listing: {error}"),
+            ),
+        };
+    }
+
+    match pool_dir.read_text(OsStr::new("format")) {
+        Ok(Some(text)) => match text.trim().parse::<u32>() {
+            Ok(found) if found > FORMAT.parse::<u32>().unwrap_or(0) => {
+                return empty(
+                    ProbeState::Unknown,
+                    ledger_state,
+                    format!("pool format {found} is newer than supported format {FORMAT}"),
+                );
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return empty(
+                    ProbeState::Unknown,
+                    ledger_state,
+                    "format marker cannot be parsed".to_owned(),
+                );
+            }
+        },
+        Ok(None) => {}
+        Err(error) => {
+            return empty(
+                ProbeState::Unknown,
+                ledger_state,
+                format!("format: {error}"),
+            );
+        }
+    }
+
+    let mut unknown_detail: Option<String> = None;
+    let capacity = match pool_dir.read_text(OsStr::new("capacity")) {
+        Ok(Some(text)) => match text.trim().parse::<usize>() {
+            Ok(value) => Some(value),
+            Err(error) => {
+                unknown_detail = Some(format!("capacity: {error}"));
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            unknown_detail = Some(format!("capacity: {error}"));
+            None
+        }
+    };
+
+    let recorded_high = match pool_dir.read_text(OsStr::new("high_water")) {
+        Ok(Some(text)) => match text.trim().parse::<usize>() {
+            Ok(value) => Some(value),
+            Err(error) => {
+                unknown_detail.get_or_insert_with(|| format!("high_water: {error}"));
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            unknown_detail.get_or_insert_with(|| format!("high_water: {error}"));
+            None
+        }
+    };
+
+    const READ_ONLY_MAX_SLOTS: usize = 1024;
+    const READ_ONLY_MAX_DIR_ENTRIES: u64 = 2048;
+
+    let mut max_bound = 0usize;
+    let mut index_overflow = false;
+    let highest_real = match pool_dir.visit_limited(READ_ONLY_MAX_DIR_ENTRIES, &mut |name, _| {
+        let Some(slot) = name.to_str().and_then(canonical_slot) else {
+            return Ok(());
+        };
+        if let Some(next) = slot.checked_add(1) {
+            max_bound = max_bound.max(next);
+        } else {
+            index_overflow = true;
+        }
+        Ok(())
+    }) {
+        Ok((_, true)) => {
+            let msg = format!("pool directory exceeds {READ_ONLY_MAX_DIR_ENTRIES} entries");
+            return empty(ProbeState::Unknown, ledger_state, msg);
+        }
+        Ok((_, false)) if index_overflow => {
+            return empty(
+                ProbeState::Unknown,
+                ledger_state,
+                "slot index overflow".to_owned(),
+            );
+        }
+        Ok((_, false)) => max_bound,
+        Err(error) => {
+            unknown_detail.get_or_insert_with(|| format!("pool listing: {error}"));
+            0
+        }
+    };
+    if let Some(high) = recorded_high
+        && highest_real > high
+    {
+        unknown_detail.get_or_insert_with(|| {
+            format!("high_water {high} is below existing slot files ({highest_real})")
+        });
+    }
+    let bound = capacity
+        .unwrap_or(0)
+        .max(recorded_high.unwrap_or(0))
+        .max(highest_real);
+
+    if bound > READ_ONLY_MAX_SLOTS {
+        return empty(
+            ProbeState::Unknown,
+            ledger_state,
+            format!("slot bound {bound} exceeds limit {READ_ONLY_MAX_SLOTS}"),
+        );
+    }
+
+    let mut slots = Vec::new();
+    if slots.try_reserve_exact(bound).is_err() {
+        return empty(
+            ProbeState::Unknown,
+            ledger_state,
+            format!("cannot allocate space for {bound} slots"),
+        );
+    }
+    for slot in 0..bound {
+        let draining = capacity.is_some_and(|cap| slot >= cap);
+        let probed = probe_lock_file(&pool_dir, &slot_name(slot)).unwrap_or_else(|| FileProbe {
+            state: ProbeState::NoRecord,
+            record_state: None,
+            record: None,
+            detail: Some("slot file does not exist".to_owned()),
+        });
+        slots.push(ReadOnlySlot {
+            slot,
+            state: probed.state,
+            draining,
+            record_state: probed.record_state,
+            record: probed.record,
+            detail: probed.detail,
+        });
+    }
+
+    let mut claims = Vec::new();
+    match sub(&pool_dir, "nest") {
+        Ok(Some(nest_dir)) => match nest_dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES) {
+            Ok((entries, false)) => {
+                let mut names: Vec<_> = entries.into_iter().map(|(n, _)| n).collect();
+                names.sort();
+                for name in names {
+                    let Some((slot, _, _)) = name
+                        .to_str()
+                        .and_then(canonical_claim)
+                        .filter(|&(slot, _, _)| slot < bound)
+                    else {
+                        continue;
+                    };
+                    on_nest_probe();
+                    if let Some(probed) = probe_lock_file(&nest_dir, &name) {
+                        claims.push(ReadOnlyClaim {
+                            slot,
+                            name: name.to_string_lossy().into_owned(),
+                            state: probed.state,
+                            record_state: probed.record_state,
+                            record: probed.record,
+                            detail: probed.detail,
+                        });
+                    }
+                }
+            }
+            Ok((_, true)) => {
+                unknown_detail.get_or_insert_with(|| {
+                    format!("nest directory exceeds {READ_ONLY_MAX_DIR_ENTRIES} entries")
+                });
+            }
+            Err(error) => {
+                unknown_detail.get_or_insert_with(|| format!("nest: {error}"));
+            }
+        },
+        Ok(None) => {}
+        Err(error) => {
+            unknown_detail.get_or_insert_with(|| format!("nest: {error}"));
+        }
+    }
+
+    drop(ledger_guard);
+
+    let (waiters, _, waiting_err) = probe_waiters(&pool_dir);
+    if let Some(error) = waiting_err {
+        unknown_detail.get_or_insert(error);
+    }
+
+    let has_unknown = unknown_detail.is_some()
+        || slots.iter().any(|s| s.state == ProbeState::Unknown)
+        || claims.iter().any(|c| c.state == ProbeState::Unknown)
+        || waiters.iter().any(|w| w.state == ProbeState::Unknown);
+    let has_busy = slots.iter().any(|s| s.state == ProbeState::Busy)
+        || claims.iter().any(|c| c.state == ProbeState::Busy)
+        || waiters.iter().any(|w| w.state == ProbeState::Busy);
+    let is_empty = ledger_state == ProbeState::NoRecord
+        && capacity.is_none()
+        && slots.is_empty()
+        && claims.is_empty()
+        && waiters.is_empty();
+    let missing_slot = slots.iter().any(|s| s.state == ProbeState::NoRecord);
+
+    let (state, detail) = if has_unknown {
+        (ProbeState::Unknown, unknown_detail)
+    } else if is_empty {
+        (
+            ProbeState::NoRecord,
+            Some("no capacity or slot files exist".to_owned()),
+        )
+    } else if ledger_state != ProbeState::Free {
+        (
+            ProbeState::Unknown,
+            Some("ledger.lock does not exist".to_owned()),
+        )
+    } else if capacity.is_none() {
+        (
+            ProbeState::Unknown,
+            Some("capacity file does not exist".to_owned()),
+        )
+    } else if missing_slot {
+        (
+            ProbeState::Unknown,
+            Some("one or more slot files do not exist".to_owned()),
+        )
+    } else if has_busy {
+        (ProbeState::Busy, None)
+    } else {
+        (ProbeState::Free, None)
+    };
+
+    ReadOnlyPool {
+        pool: pool_name,
+        state,
+        ledger: ledger_state,
+        ledger_file: None,
+        capacity,
+        slots,
+        claims,
+        waiters,
+        detail,
+    }
+}
+
+fn probe_waiters(pool_dir: &Dir) -> (Vec<ReadOnlyWaiter>, bool, Option<String>) {
+    let mut waiters = Vec::new();
+    match sub(pool_dir, "waiting") {
+        Ok(Some(waiting_dir)) => match waiting_dir.names() {
+            Ok(mut names) => {
+                names.sort();
+                for name in names {
+                    if name.to_str().is_none_or(|n| n.starts_with('.')) {
+                        continue;
+                    }
+                    if let Some(probed) = probe_lock_file(&waiting_dir, &name) {
+                        waiters.push(ReadOnlyWaiter {
+                            name: name.to_string_lossy().into_owned(),
+                            state: probed.state,
+                            record_state: probed.record_state,
+                            record: probed.record,
+                            detail: probed.detail,
+                        });
+                    }
+                }
+                (waiters, true, None)
+            }
+            Err(error) => (waiters, true, Some(format!("waiting: {error}"))),
+        },
+        Ok(None) => (waiters, false, None),
+        Err(error) => (waiters, false, Some(format!("waiting: {error}"))),
+    }
+}
+
+/// Probes a waiter-only queue (`slots/space`) read-only at one instant.
+/// Never creates files, removes stale waiter records, or locks `ledger.lock`.
+/// Checks `ledger.lock` presence and readability separately from lock status.
+#[must_use]
+pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
+    let pool_name = dir
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+    let empty =
+        |state: ProbeState, ledger: ProbeState, ledger_file: FilePresence, detail: String| {
+            ReadOnlyPool {
+                pool: pool_name.clone(),
+                state,
+                ledger,
+                ledger_file: Some(ledger_file),
+                capacity: None,
+                slots: Vec::new(),
+                claims: Vec::new(),
+                waiters: Vec::new(),
+                detail: Some(detail),
+            }
+        };
+
+    let pool_dir = match pool(dir) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return empty(
+                ProbeState::NoRecord,
+                ProbeState::NoRecord,
+                FilePresence::Absent,
+                "pool directory does not exist".to_owned(),
+            );
+        }
+        Err(error) => {
+            return empty(
+                ProbeState::Unknown,
+                ProbeState::Unknown,
+                FilePresence::Unknown,
+                error.to_string(),
+            );
+        }
+    };
+
+    let (ledger, ledger_file) = match pool_dir.open_existing(OsStr::new("ledger.lock"), false) {
+        Ok(None) => (ProbeState::NoRecord, FilePresence::Absent),
+        Ok(Some(_file)) => (ProbeState::Unknown, FilePresence::Readable),
+        Err(_) => (ProbeState::Unknown, FilePresence::Unreadable),
+    };
+
+    let (waiters, waiting_exists, unknown_detail) = probe_waiters(&pool_dir);
+    let has_unknown =
+        unknown_detail.is_some() || waiters.iter().any(|w| w.state == ProbeState::Unknown);
+    let has_busy = waiters.iter().any(|w| w.state == ProbeState::Busy);
+    let (state, detail) = if has_unknown {
+        (ProbeState::Unknown, unknown_detail)
+    } else if has_busy {
+        (ProbeState::Busy, None)
+    } else if !waiting_exists {
+        (
+            ProbeState::NoRecord,
+            Some("waiting directory does not exist".to_owned()),
+        )
+    } else {
+        (ProbeState::Free, None)
+    };
+
+    ReadOnlyPool {
+        pool: pool_name,
+        state,
+        ledger,
+        ledger_file: Some(ledger_file),
+        capacity: None,
+        slots: Vec::new(),
+        claims: Vec::new(),
+        waiters,
+        detail,
+    }
 }
 
 #[cfg(test)]

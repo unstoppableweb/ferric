@@ -11,12 +11,238 @@
 //!   a deep walk or a delete. So a build waits on it for milliseconds to a
 //!   few seconds at most.
 
+use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::home::Home;
+
+/// Result of one non-blocking lock probe at one instant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeState {
+    /// A conflicting lock blocked the probe at this instant.
+    Busy,
+    /// The probe acquired and released the lock at this instant.
+    Free,
+    /// The directory or lock file does not exist.
+    NoRecord,
+    /// The directory or lock file could not be opened, checked, or probed.
+    Unknown,
+}
+
+impl ProbeState {
+    /// Text label for terminal output.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            ProbeState::Busy => "busy",
+            ProbeState::Free => "free",
+            ProbeState::NoRecord => "no record",
+            ProbeState::Unknown => "unknown",
+        }
+    }
+}
+
+/// Advisory text included in both JSON and terminal lease reports.
+pub const ADVISORY_NOTICE: &str = "This report is advisory only and describes one instant. free and no_record mean that ferric found no live holder. Damaged or missing ferric metadata can hide a holder. Never delete on this report alone. The lock check does not identify holders.";
+
+impl LeaseProbe {
+    /// Builds an advisory `unknown` report when lease probing cannot start.
+    #[must_use]
+    pub fn unknown(requested: &Path, detail: String) -> Self {
+        Self {
+            requested_path: requested.to_path_buf(),
+            resolved_path: None,
+            target_id: None,
+            lease_path: None,
+            state: ProbeState::Unknown,
+            exact_state: ProbeState::Unknown,
+            advisory_only: true,
+            advisory: ADVISORY_NOTICE.to_owned(),
+            overlapping: Vec::new(),
+            detail: Some(detail),
+        }
+    }
+}
+
+/// One registered target whose path overlaps the requested path (ancestor or descendant).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlappingLease {
+    /// The registered target path.
+    #[serde(with = "json_path")]
+    pub target: PathBuf,
+    /// The target registry id.
+    pub target_id: String,
+    /// The expected lease lock file path.
+    #[serde(with = "json_path")]
+    pub lease_path: PathBuf,
+    /// Probe state of this overlapping target's lease at this instant.
+    pub state: ProbeState,
+    /// Reason when `state` is `no_record` or `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Result of a read-only target lease probe at one instant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseProbe {
+    /// The target path requested by the caller.
+    #[serde(with = "json_path")]
+    pub requested_path: PathBuf,
+    /// The resolved target path used to compute `target_id`.
+    #[serde(
+        default,
+        with = "json_opt_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resolved_path: Option<PathBuf>,
+    /// The target registry id for `resolved_path`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    /// The expected lease lock file path.
+    #[serde(
+        default,
+        with = "json_opt_path",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lease_path: Option<PathBuf>,
+    /// Summary probe state across the requested path and overlapping registered targets.
+    pub state: ProbeState,
+    /// Probe state of the exact requested path's own lease.
+    pub exact_state: ProbeState,
+    /// Always true: this report is advisory only and does not authorize deletion.
+    pub advisory_only: bool,
+    /// Plain-language advisory notice carried in JSON and terminal output.
+    pub advisory: String,
+    /// Registered targets whose paths are ancestors or descendants of `resolved_path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlapping: Vec<OverlappingLease>,
+    /// Reason when `state` is `no_record` or `unknown`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// JSON-safe serialization for `PathBuf`: valid UTF-8 paths serialize as plain
+/// strings; non-UTF-8 Unix paths serialize as an object reporting the
+/// `unix_bytes_hex` representation alongside lossy text.
+mod json_path {
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct NonUtf8Path {
+        encoding: String,
+        lossy: String,
+        bytes_hex: String,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Utf8(String),
+        Encoded(NonUtf8Path),
+    }
+
+    pub fn serialize<S>(path: &Path, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if let Some(text) = path.to_str() {
+            return serializer.serialize_str(text);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let bytes = path.as_os_str().as_bytes();
+            let mut bytes_hex = String::with_capacity(bytes.len() * 2);
+            for byte in bytes {
+                use std::fmt::Write as _;
+                let _ = write!(&mut bytes_hex, "{byte:02x}");
+            }
+            NonUtf8Path {
+                encoding: "unix_bytes_hex".to_owned(),
+                lossy: path.to_string_lossy().into_owned(),
+                bytes_hex,
+            }
+            .serialize(serializer)
+        }
+        #[cfg(not(unix))]
+        {
+            serializer.serialize_str(&path.to_string_lossy())
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<PathBuf, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match Repr::deserialize(deserializer)? {
+            Repr::Utf8(text) => Ok(PathBuf::from(text)),
+            Repr::Encoded(encoded) => {
+                if encoded.encoding != "unix_bytes_hex" {
+                    return Err(serde::de::Error::custom(format!(
+                        "unsupported path encoding {:?}",
+                        encoded.encoding
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::ffi::OsString;
+                    use std::os::unix::ffi::OsStringExt as _;
+                    let hex = encoded.bytes_hex.as_bytes();
+                    let (pairs, remainder) = hex.as_chunks::<2>();
+                    if !remainder.is_empty() {
+                        return Err(serde::de::Error::custom("odd hex byte length"));
+                    }
+                    let mut bytes = Vec::with_capacity(pairs.len());
+                    for pair in pairs {
+                        let text = std::str::from_utf8(pair)
+                            .map_err(|_| serde::de::Error::custom("invalid hex"))?;
+                        let byte = u8::from_str_radix(text, 16)
+                            .map_err(|_| serde::de::Error::custom("invalid hex"))?;
+                        bytes.push(byte);
+                    }
+                    Ok(PathBuf::from(OsString::from_vec(bytes)))
+                }
+                #[cfg(not(unix))]
+                {
+                    Ok(PathBuf::from(encoded.lossy))
+                }
+            }
+        }
+    }
+}
+
+mod json_opt_path {
+    use std::path::PathBuf;
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(path: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match path {
+            Some(path) => super::json_path::serialize(path, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<PathBuf>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Helper(#[serde(with = "super::json_path")] PathBuf);
+        Option::<Helper>::deserialize(deserializer).map(|opt| opt.map(|h| h.0))
+    }
+}
 
 /// The lease file of the target with registry id `id`.
 #[must_use]
@@ -168,4 +394,345 @@ pub fn try_exclusive_briefly(home: &Home, id: &str) -> io::Result<Option<File>> 
         std::thread::sleep(Duration::from_millis(20));
     }
     try_exclusive(home, id)
+}
+
+/// Resolves `requested` without creating files. If the final path does not
+/// exist, resolves the nearest existing ancestor and joins the plain suffix.
+fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
+    let abs = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(requested)
+    };
+    match abs.canonicalize() {
+        Ok(canonical) => return Ok(canonical),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut ancestor = abs.as_path();
+    loop {
+        match ancestor.canonicalize() {
+            Ok(canonical) => {
+                let suffix = abs.strip_prefix(ancestor).unwrap_or_else(|_| Path::new(""));
+                let mut normal_parts = Vec::new();
+                for component in suffix.components() {
+                    match component {
+                        Component::Normal(name) => normal_parts.push(name),
+                        _ => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "path has `.` or `..` in a missing component",
+                            ));
+                        }
+                    }
+                }
+                if let Some(&first) = normal_parts.first() {
+                    let parent_dir = crate::fsat::Dir::open(&canonical)?;
+                    match parent_dir.stat(first)? {
+                        Some(stat) if stat.is_link => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "path contains an unresolved symlink",
+                            ));
+                        }
+                        Some(_) => {
+                            return Err(io::Error::other("path changed during resolution"));
+                        }
+                        None => {}
+                    }
+                }
+                let mut normalized = canonical;
+                for name in normal_parts {
+                    normalized.push(name);
+                }
+                return Ok(normalized);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "no existing path ancestor")
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Probes the lease file for `id` without creating directories or files.
+/// Uses an exclusive non-blocking lock so both shared and exclusive holders
+/// report `Busy`.
+#[must_use]
+pub fn probe_id(home: &Home, id: &str) -> (ProbeState, Option<String>) {
+    let home_root = match home.root().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (
+                ProbeState::NoRecord,
+                Some("FERRIC_HOME does not exist".to_owned()),
+            );
+        }
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    let home_dir = match crate::fsat::Dir::open(&home_root) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (
+                ProbeState::NoRecord,
+                Some("FERRIC_HOME does not exist".to_owned()),
+            );
+        }
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    let leases = match home_dir.child_owned(OsStr::new("leases")) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (
+                ProbeState::NoRecord,
+                Some("leases directory does not exist".to_owned()),
+            );
+        }
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    let name = format!("{id}.lock");
+    let _mask = match crate::slots::block_job_control_guard() {
+        Ok(mask) => mask,
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    let file = match leases.open_existing(OsStr::new(&name), false) {
+        Ok(Some(file)) => file,
+        Ok(None) => {
+            return (
+                ProbeState::NoRecord,
+                Some("lease file does not exist".to_owned()),
+            );
+        }
+        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            (ProbeState::Free, None)
+        }
+        Err(TryLockError::WouldBlock) => (ProbeState::Busy, None),
+        Err(TryLockError::Error(error)) => (ProbeState::Unknown, Some(error.to_string())),
+    }
+}
+
+/// Scans `targets/` read-only for registered targets overlapping `resolved`
+/// (ancestors or descendants), plus the set of known target IDs.
+fn scan_registered_overlaps(
+    home: &Home,
+    resolved: &Path,
+    exact_id: &str,
+) -> (
+    Vec<(PathBuf, String)>,
+    std::collections::HashSet<String>,
+    Option<String>,
+) {
+    let mut overlapping = Vec::new();
+    let mut known_ids = std::collections::HashSet::new();
+    let dir = match crate::target::registry(home) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return (overlapping, known_ids, None);
+        }
+        Err(error) => {
+            return (
+                overlapping,
+                known_ids,
+                Some(format!("targets registry: {error}")),
+            );
+        }
+    };
+    let names = match dir.names() {
+        Ok(names) => names,
+        Err(error) => {
+            return (
+                overlapping,
+                known_ids,
+                Some(format!("targets registry: {error}")),
+            );
+        }
+    };
+    let mut registry_error = None;
+    for name in names {
+        if Path::new(&name).extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let parsed = dir
+            .read_text(&name)
+            .and_then(|text| {
+                let text = text.ok_or_else(|| io::Error::other("the record is gone"))?;
+                serde_json::from_str::<crate::target::Entry>(&text).map_err(io::Error::other)
+            })
+            .map_err(|error| format!("targets registry: {}: {error}", name.to_string_lossy()));
+        match parsed {
+            Ok(other) => {
+                let expected_stem = Path::new(&name).file_stem().and_then(OsStr::to_str);
+                let computed_id = crate::target::target_id(&other.target);
+                if expected_stem != Some(other.id.as_str()) || other.id != computed_id {
+                    registry_error.get_or_insert_with(|| {
+                        format!(
+                            "targets registry: {}: target id does not match filename or path",
+                            name.to_string_lossy()
+                        )
+                    });
+                    continue;
+                }
+                let overlaps =
+                    other.target.starts_with(resolved) || resolved.starts_with(&other.target);
+                known_ids.insert(other.id.clone());
+                if other.id != exact_id && overlaps {
+                    overlapping.push((other.target, other.id));
+                }
+            }
+            Err(error) => {
+                registry_error.get_or_insert(error);
+            }
+        }
+    }
+    overlapping.sort();
+    overlapping.dedup_by(|a, b| a.1 == b.1);
+    (overlapping, known_ids, registry_error)
+}
+
+/// Checks for any active or unreadable lease in `leases/` whose target ID is
+/// neither `exact_id` nor in `known_ids`, because its output path cannot be
+/// determined.
+fn check_unmapped_active_leases(
+    home: &Home,
+    exact_id: &str,
+    known_ids: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let home_root = match home.root().canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("FERRIC_HOME: {error}")),
+    };
+    let home_dir = match crate::fsat::Dir::open(&home_root) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("FERRIC_HOME: {error}")),
+    };
+    let leases = match home_dir.child_owned(OsStr::new("leases")) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("leases directory: {error}")),
+    };
+    let names = match leases.names() {
+        Ok(names) => names,
+        Err(error) => return Some(format!("leases directory: {error}")),
+    };
+    for name in names {
+        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".lock")) else {
+            continue;
+        };
+        if stem == exact_id || known_ids.contains(stem) {
+            continue;
+        }
+        match probe_id(home, stem) {
+            (ProbeState::Free | ProbeState::NoRecord, _) => {}
+            (ProbeState::Busy, _) => {
+                return Some(format!(
+                    "active lease {stem} has no target record; its output path cannot be determined"
+                ));
+            }
+            (ProbeState::Unknown, detail) => {
+                return Some(match detail {
+                    Some(why) => format!("lease {stem}: {why}"),
+                    None => format!("lease {stem} cannot be probed"),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Probes the target lease for `requested` and overlapping registered targets
+/// without creating or changing files. Advisory only: describes one instant,
+/// does not identify holders, and does not authorize deletion.
+#[must_use]
+pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
+    let resolved = match resolve_target_path(requested) {
+        Ok(path) => path,
+        Err(error) => {
+            return LeaseProbe {
+                requested_path: requested.to_path_buf(),
+                resolved_path: None,
+                target_id: None,
+                lease_path: None,
+                state: ProbeState::Unknown,
+                exact_state: ProbeState::Unknown,
+                advisory_only: true,
+                advisory: ADVISORY_NOTICE.to_owned(),
+                overlapping: Vec::new(),
+                detail: Some(error.to_string()),
+            };
+        }
+    };
+    let id = crate::target::target_id(&resolved);
+    let lease_path = path(home, &id);
+    let (exact_state, exact_detail) = probe_id(home, &id);
+    let (overlap_targets, known_ids, mut unknown_detail) =
+        scan_registered_overlaps(home, &resolved, &id);
+    let mut overlapping = Vec::with_capacity(overlap_targets.len());
+    for (target, other_id) in overlap_targets {
+        let other_lease_path = path(home, &other_id);
+        let (other_state, other_detail) = probe_id(home, &other_id);
+        overlapping.push(OverlappingLease {
+            target,
+            target_id: other_id,
+            lease_path: other_lease_path,
+            state: other_state,
+            detail: other_detail,
+        });
+    }
+    if exact_state == ProbeState::Unknown {
+        unknown_detail = exact_detail.clone().or(unknown_detail);
+    }
+    if unknown_detail.is_none()
+        && let Some(ov) = overlapping.iter().find(|o| o.state == ProbeState::Unknown)
+    {
+        unknown_detail = ov.detail.clone().or_else(|| {
+            Some(format!(
+                "overlapping target {} lease cannot be probed",
+                ov.target.display()
+            ))
+        });
+    }
+    let has_busy =
+        exact_state == ProbeState::Busy || overlapping.iter().any(|o| o.state == ProbeState::Busy);
+    let has_free =
+        exact_state == ProbeState::Free || overlapping.iter().any(|o| o.state == ProbeState::Free);
+    if unknown_detail.is_none()
+        && let Some(unmapped) = check_unmapped_active_leases(home, &id, &known_ids)
+    {
+        unknown_detail = Some(unmapped);
+    }
+
+    let has_unknown = exact_state == ProbeState::Unknown
+        || unknown_detail.is_some()
+        || overlapping.iter().any(|o| o.state == ProbeState::Unknown);
+
+    let (state, detail) = if has_unknown {
+        (ProbeState::Unknown, unknown_detail)
+    } else if has_busy {
+        (ProbeState::Busy, None)
+    } else if has_free {
+        (ProbeState::Free, None)
+    } else {
+        (exact_state, exact_detail)
+    };
+
+    LeaseProbe {
+        requested_path: requested.to_path_buf(),
+        resolved_path: Some(resolved),
+        target_id: Some(id),
+        lease_path: Some(lease_path),
+        state,
+        exact_state,
+        advisory_only: true,
+        advisory: ADVISORY_NOTICE.to_owned(),
+        overlapping,
+        detail,
+    }
 }
