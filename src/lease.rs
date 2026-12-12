@@ -51,6 +51,25 @@ impl ProbeState {
 /// Advisory text included in both JSON and terminal lease reports.
 pub const ADVISORY_NOTICE: &str = "This report is advisory only and describes one instant. Neither free nor no_record authorizes deletion. The lock check does not identify holders.";
 
+impl LeaseProbe {
+    /// Builds an advisory `unknown` report when lease probing cannot start.
+    #[must_use]
+    pub fn unknown(requested: &Path, detail: String) -> Self {
+        Self {
+            requested_path: requested.to_path_buf(),
+            resolved_path: None,
+            target_id: None,
+            lease_path: None,
+            state: ProbeState::Unknown,
+            exact_state: ProbeState::Unknown,
+            advisory_only: true,
+            advisory: ADVISORY_NOTICE.to_owned(),
+            overlapping: Vec::new(),
+            detail: Some(detail),
+        }
+    }
+}
+
 /// One registered target whose path overlaps the requested path (ancestor or descendant).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlappingLease {

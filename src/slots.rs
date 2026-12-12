@@ -2044,25 +2044,33 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
     };
 
     const READ_ONLY_MAX_SLOTS: usize = 1024;
+    const READ_ONLY_MAX_DIR_ENTRIES: u64 = 2048;
 
-    let highest_real = match pool_dir.names() {
-        Ok(names) => {
-            let mut max_bound = 0usize;
-            for name in &names {
-                let Some(slot) = name.to_str().and_then(canonical_slot) else {
-                    continue;
-                };
-                let Some(next) = slot.checked_add(1) else {
-                    return empty(
-                        ProbeState::Unknown,
-                        ledger_state,
-                        "slot index overflow".to_owned(),
-                    );
-                };
-                max_bound = max_bound.max(next);
-            }
-            max_bound
+    let mut max_bound = 0usize;
+    let mut index_overflow = false;
+    let highest_real = match pool_dir.visit_limited(READ_ONLY_MAX_DIR_ENTRIES, &mut |name, _| {
+        let Some(slot) = name.to_str().and_then(canonical_slot) else {
+            return Ok(());
+        };
+        if let Some(next) = slot.checked_add(1) {
+            max_bound = max_bound.max(next);
+        } else {
+            index_overflow = true;
         }
+        Ok(())
+    }) {
+        Ok((_, true)) => {
+            let msg = format!("pool directory exceeds {READ_ONLY_MAX_DIR_ENTRIES} entries");
+            return empty(ProbeState::Unknown, ledger_state, msg);
+        }
+        Ok((_, false)) if index_overflow => {
+            return empty(
+                ProbeState::Unknown,
+                ledger_state,
+                "slot index overflow".to_owned(),
+            );
+        }
+        Ok((_, false)) => max_bound,
         Err(error) => {
             unknown_detail.get_or_insert_with(|| format!("pool listing: {error}"));
             0
@@ -2114,13 +2122,11 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
         });
     }
 
-    // Release the shared ledger before scanning `nest/` so build admission is not blocked.
-    drop(ledger_guard);
-
     let mut claims = Vec::new();
     match sub(&pool_dir, "nest") {
-        Ok(Some(nest_dir)) => match nest_dir.names() {
-            Ok(mut names) => {
+        Ok(Some(nest_dir)) => match nest_dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES) {
+            Ok((entries, false)) => {
+                let mut names: Vec<_> = entries.into_iter().map(|(n, _)| n).collect();
                 names.sort();
                 for name in names {
                     let Some((slot, _, _)) = name
@@ -2142,6 +2148,11 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
                     }
                 }
             }
+            Ok((_, true)) => {
+                unknown_detail.get_or_insert_with(|| {
+                    format!("nest directory exceeds {READ_ONLY_MAX_DIR_ENTRIES} entries")
+                });
+            }
             Err(error) => {
                 unknown_detail.get_or_insert_with(|| format!("nest: {error}"));
             }
@@ -2151,6 +2162,8 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
             unknown_detail.get_or_insert_with(|| format!("nest: {error}"));
         }
     }
+
+    drop(ledger_guard);
 
     let (waiters, _, waiting_err) = probe_waiters(&pool_dir);
     if let Some(error) = waiting_err {

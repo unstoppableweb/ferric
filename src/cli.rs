@@ -107,7 +107,9 @@ enum Command {
         action: Option<TargetsAction>,
     },
     /// Probe target leases without creating or changing files. Advisory only:
-    /// neither free nor no_record authorizes deletion.
+    /// free and no_record mean that ferric found no live holder. Damaged or
+    /// missing ferric metadata can hide a holder. Never delete on this report
+    /// alone.
     Leases {
         /// Print JSON.
         #[arg(long)]
@@ -275,18 +277,32 @@ pub fn run() -> ExitCode {
         return refuse_kache(args);
     }
 
-    let home = match cli.home {
-        Some(path) => match Home::checked(path) {
+    let lease_json_target = match &cli.command {
+        Command::Leases { json: true, target } => Some(target.as_path()),
+        Command::Targets {
+            json: parent_json,
+            action: Some(TargetsAction::Lease { json, target }),
+        } if *parent_json || *json => Some(target.as_path()),
+        _ => None,
+    };
+    let home = match cli.home.map(Home::checked).transpose() {
+        Ok(Some(home)) => home,
+        Ok(None) => match Home::from_env() {
             Ok(home) => home,
             Err(error) => {
-                eprintln!("ferric: --home: {error:#}");
-                return ExitCode::from(exit::USAGE);
+                if let Some(target) = lease_json_target {
+                    return report_unknown_lease_json(target, format!("FERRIC_HOME: {error:#}"));
+                }
+                return report_error(error);
             }
         },
-        None => match Home::from_env() {
-            Ok(home) => home,
-            Err(error) => return report_error(error),
-        },
+        Err(error) => {
+            if let Some(target) = lease_json_target {
+                return report_unknown_lease_json(target, format!("--home: {error:#}"));
+            }
+            eprintln!("ferric: --home: {error:#}");
+            return ExitCode::from(exit::USAGE);
+        }
     };
     let sweep_worker = matches!(cli.command, Command::PruneSweep)
         && std::env::var_os(crate::sweep::WORKER_ENV).is_some_and(|v| v == "1");
@@ -926,7 +942,9 @@ pub enum TargetsAction {
         target: std::path::PathBuf,
     },
     /// Probe target leases without creating or changing files. Advisory only:
-    /// neither free nor no_record authorizes deletion.
+    /// free and no_record mean that ferric found no live holder. Damaged or
+    /// missing ferric metadata can hide a holder. Never delete on this report
+    /// alone.
     Lease {
         /// Print JSON.
         #[arg(long)]
@@ -1122,6 +1140,17 @@ fn describe_record_or_detail(
             detail.map_or_else(String::new, |text| format!(" ({text})"))
         }
         crate::lease::ProbeState::Free => String::new(),
+    }
+}
+
+fn report_unknown_lease_json(target: &std::path::Path, detail: String) -> ExitCode {
+    let probe = crate::lease::LeaseProbe::unknown(target, detail);
+    match serde_json::to_string_pretty(&probe) {
+        Ok(json) => {
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => report_error(error.into()),
     }
 }
 

@@ -1099,6 +1099,49 @@ fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
     let probed = slots::read_only(&low_high_path);
     assert_eq!(probed.slots.len(), 2);
     assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+
+    // Wide pool directory exceeding the listing cap reports Unknown without unbounded listing.
+    let wide_path = temp_root.join("wide-pool");
+    let wide_fd = temp_fd
+        .make_child(std::ffi::OsStr::new("wide-pool"))
+        .expect("create wide pool");
+    wide_fd
+        .write_atomic(std::ffi::OsStr::new("ledger.lock"), b"", false)
+        .expect("create ledger.lock");
+    wide_fd
+        .write_atomic(std::ffi::OsStr::new("capacity"), b"1\n", false)
+        .expect("write capacity");
+    for i in 0..2049 {
+        let name = format!("e-{i}");
+        wide_fd
+            .write_atomic(std::ffi::OsStr::new(&name), b"", false)
+            .expect("create filler");
+    }
+    let probed = slots::read_only(&wide_path);
+    assert_eq!(probed.state, ferric::lease::ProbeState::Unknown);
+
+    // Stale claim in nest/ is probed only under the shared ledger, never racing admission.
+    let nest_path = temp_root.join("nest-stale");
+    slots::ensure_pool(&nest_path, 1).expect("create nest pool");
+    let nest_pool_fd = ferric::fsat::Dir::open_last(&nest_path).expect("open nest pool");
+    let nest_fd = nest_pool_fd
+        .child(std::ffi::OsStr::new("nest"))
+        .expect("open nest dir");
+    nest_fd
+        .write_atomic(std::ffi::OsStr::new("0-999999-1"), b"", false)
+        .expect("write stale claim");
+    let ledger_excl = nest_pool_fd
+        .open_file(std::ffi::OsStr::new("ledger.lock"), libc::O_RDWR)
+        .expect("open ledger.lock");
+    ledger_excl.try_lock().expect("lock ledger exclusively");
+    let blocked = slots::read_only_within(&nest_path, std::time::Duration::from_millis(20));
+    assert_eq!(blocked.state, ferric::lease::ProbeState::Unknown);
+    assert!(blocked.claims.is_empty());
+    drop(ledger_excl);
+    let probed = slots::read_only(&nest_path);
+    assert_eq!(probed.state, ferric::lease::ProbeState::Free);
+    assert_eq!(probed.claims.len(), 1);
+    assert_eq!(probed.claims[0].state, ferric::lease::ProbeState::Free);
 }
 
 #[test]
@@ -1231,4 +1274,36 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
         .expect("write damaged registry entry");
     let bad_probe = ferric::lease::probe_path(&home, &wt_path);
     assert_eq!(bad_probe.state, ferric::lease::ProbeState::Unknown);
+
+    // On a FERRIC_HOME resolution error, `leases --json` still prints an advisory unknown JSON report.
+    let out = Command::new(ferric_bin())
+        .env("FERRIC_HOME", "relative/ferric-home")
+        .args(["leases", "--json"])
+        .arg(&wt_path)
+        .output()
+        .expect("run ferric leases --json with bad FERRIC_HOME");
+    assert!(
+        out.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let err_json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse unknown lease json");
+    assert_eq!(err_json["state"], "unknown");
+    assert_eq!(err_json["advisory_only"], true);
+    assert!(err_json["advisory"].is_string());
+    assert!(err_json["detail"].is_string());
+
+    // `ferric leases --help` states the metadata and no-delete warning plainly.
+    let help = Command::new(ferric_bin())
+        .args(["leases", "--help"])
+        .output()
+        .expect("run ferric leases --help");
+    assert!(help.status.success());
+    let help_text: String = String::from_utf8_lossy(&help.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(help_text.contains("Damaged or missing ferric metadata can hide a holder."));
+    assert!(help_text.contains("Never delete on this report alone"));
 }
