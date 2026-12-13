@@ -1097,7 +1097,7 @@ pub(crate) fn stored(home: &Home, id: &str) -> io::Result<Stored> {
 }
 
 /// The registry file `<id>.json`'s bytes, never through a symlink.
-fn read_registry(home: &Home, id: &str) -> Option<Vec<u8>> {
+pub(crate) fn read_registry(home: &Home, id: &str) -> Option<Vec<u8>> {
     registry(home)
         .ok()?
         .read_text(std::ffi::OsStr::new(&format!("{id}.json")))

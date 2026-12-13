@@ -5059,6 +5059,7 @@ fn clear_record(
             )));
         }
     };
+    let before_raw = target::read_registry(home, id);
     let mut entry = before.clone();
     if entry.pending.as_ref().is_some_and(&matches) {
         match (entry.state.as_str(), entry.pending.take()) {
@@ -5089,26 +5090,38 @@ fn clear_record(
             }
             Some(Pending::Sweeping { .. }) => sweeping_clear_note(&before.target),
             Some(Pending::Claiming { .. }) => {
-                format!("recovery leaves the removal claim; to clear it, {hint}")
+                "recovery skips the removal claim and no supported tool resolves it yet; \
+                 do not delete or move its paths by hand"
+                    .to_owned()
             }
             _ => format!("to clear it, {hint}"),
         };
-        let mut last = None;
+        let mut last: Option<target::WriteFailed> = None;
         let mut saw_new = None;
         let mut landed = None;
         for attempt in 0..RECORD_TRIES {
-            if attempt > 0
-                && !matches!(
-                    target::stored(home, id),
-                    Ok(target::Stored::Entry(cur))
-                        if *cur == before && cur.pending.as_ref().is_some_and(&matches)
-                )
-            {
-                let err = saw_new.take().unwrap_or_else(|| {
-                    io::Error::other("the registry changed or could not be read before retry")
-                });
-                landed = Some(Landed::NotDurable(err));
-                break;
+            if attempt > 0 {
+                let raw = target::read_registry(home, id);
+                if raw.is_none()
+                    || raw != before_raw
+                    || !before.pending.as_ref().is_some_and(&matches)
+                {
+                    landed = Some(if let Some(err) = saw_new.take() {
+                        let same = raw
+                            .as_deref()
+                            .and_then(|b| serde_json::from_slice::<Entry>(b).ok())
+                            .is_some_and(|c| c == entry);
+                        Landed::NotDurable(if same {
+                            err
+                        } else {
+                            io::Error::other(format!("{err}; the registry now holds another entry"))
+                        })
+                    } else {
+                        let failed = last.take().expect("attempt > 0");
+                        Landed::Missed(failed.observed, failed.error)
+                    });
+                    break;
+                }
             }
             match target::write_observed(&registry, "W4", &before, &entry) {
                 Ok(()) => {
@@ -5220,6 +5233,25 @@ fn claim_copies(
     specs: &[ClaimSpec<'_>],
 ) -> Result<(Pending, Vec<ClaimedCopy>), String> {
     let ok = |d: &crate::fsat::Dir, n: &OsStr, ids, dir: bool| matches!(d.ids(n), Ok(Some((now, is_dir))) if now == ids && (!dir || is_dir));
+    fn sync_cleanup(
+        p: &crate::fsat::Dir,
+        n: &OsStr,
+        ids: (u64, u64),
+        priv_rm: Option<&OsStr>,
+    ) -> Result<(), String> {
+        let rm = remove_claim_dir_in(p, n, ids, priv_rm);
+        let sy = if crate::fault::active("claim-cleanup-sync-error") {
+            Err(io::Error::other("injected cleanup parent sync error"))
+        } else {
+            p.sync()
+        };
+        match (rm, sy) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(se)) => Err(format!("removed, but the parent sync failed: {se}")),
+            (Err(rb), Ok(())) => Err(rb.to_string()),
+            (Err(rb), Err(se)) => Err(format!("{rb}; parent sync failed: {se}")),
+        }
+    }
     let stage = |s: &ClaimSpec<'_>| -> Result<_, String> {
         let (Some(pp), Some(an)) = (s.1.parent(), s.1.file_name()) else {
             return Err("the aside has no parent or name".to_owned());
@@ -5239,11 +5271,9 @@ fn claim_copies(
         );
         let (dir, st) =
             s.0.make_new_child_stat(&name, 0o700)
-                .map_err(|e| format!("claim dir: {e}"))?;
+                .map_err(|e| format!("claim dir {}: {e}", pp.join(&name).display()))?;
         let cleanup_one = |primary: String| -> String {
-            match remove_claim_dir_in(s.0, &name, st.ids, Some(OsStr::new(&dir_rm)))
-                .and_then(|()| s.0.sync())
-            {
+            match sync_cleanup(s.0, &name, st.ids, Some(OsStr::new(&dir_rm))) {
                 Ok(()) => primary,
                 Err(rb) => format!(
                     "{primary}; cleanup {} (private {dir_rm}): {rb}",
@@ -5279,9 +5309,7 @@ fn claim_copies(
     let cleanup_staged = |mut primary: String, staged: &[(OsString, RemovalClaim, OsString)]| {
         for (s, (name, c, _)) in specs.iter().zip(staged) {
             let priv_rm = c.dir_rm.as_deref().map(OsStr::new);
-            if let Err(rb) =
-                remove_claim_dir_in(s.0, name, c.claim_ids, priv_rm).and_then(|()| s.0.sync())
-            {
+            if let Err(rb) = sync_cleanup(s.0, name, c.claim_ids, priv_rm) {
                 primary.push_str(&format!(
                     "; cleanup {} (private {}): {rb}",
                     Path::new(name).display(),
@@ -6754,8 +6782,9 @@ pub fn finish_leftovers_paced(
                 .join(", ");
             Outcome::Skipped {
                 reason: format!(
-                    "removal claim may still be active. Before reconciling it, check that no prune \
-                     is running and read the claim record again. Recorded paths: {locations}"
+                    "removal claim may still be active; recovery skips it and no supported tool \
+                     resolves it yet. Do not delete or move its paths by hand; check that no \
+                     prune is running and read the claim record again. Recorded paths: {locations}"
                 ),
             }
         } else if let Pending::Sweeping {

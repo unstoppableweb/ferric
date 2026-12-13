@@ -4822,8 +4822,7 @@ fn whole_target_delete_clear_retry_keeps_not_durable_observation() {
         prune_out(&lab)
     );
     let mut changed: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
-    let next_gen = changed["generation"].as_u64().unwrap() + 1;
-    changed["generation"] = serde_json::json!(next_gen);
+    changed["extra_marker"] = serde_json::json!("v2");
     go(&pauses, "prune.before-clear-record");
     assert!(
         reached(&pauses, "prune.w4-after-try"),
@@ -4838,13 +4837,64 @@ fn whole_target_delete_clear_retry_keeps_not_durable_observation() {
         report.contains("the record was cleared, but its directory sync failed"),
         "{report}"
     );
+    assert!(
+        report.contains("the registry now holds another entry"),
+        "{report}"
+    );
     assert!(!report.contains("\"result\": \"done\""), "{report}");
     let after: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
-    assert_eq!(after["generation"].as_u64(), Some(next_gen), "{after}");
+    assert_eq!(after["extra_marker"].as_str(), Some("v2"), "{after}");
     assert!(matches!(
         pending_of(&lab, &target),
         Some(ferric::target::Pending::Claiming { .. })
     ));
+}
+
+#[test]
+fn whole_target_clear_retry_reports_not_cleared_when_no_write_lands() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let reg = lab
+        .sb
+        .home()
+        .targets_dir()
+        .join(format!("{}.json", lab.id(&target)));
+    let pauses = lab.sb.root.join("pauses-w4-before");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!(
+        "prune.before-clear-record:{0},prune.w4-after-try:{0}",
+        pauses.display()
+    );
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            (
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,record-w4-before",
+            ),
+        ],
+    );
+    assert!(reached(&pauses, "prune.before-clear-record"));
+    let mut changed: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+    let next_gen = changed["generation"].as_u64().unwrap() + 1;
+    changed["generation"] = serde_json::json!(next_gen);
+    go(&pauses, "prune.before-clear-record");
+    assert!(reached(&pauses, "prune.w4-after-try"));
+    fs::write(&reg, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+    go(&pauses, "prune.w4-after-try");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(
+        report.contains("the record could not be cleared"),
+        "{report}"
+    );
+    assert!(!report.contains("the record was cleared"), "{report}");
+    let after: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+    assert_eq!(after["generation"].as_u64(), Some(next_gen), "{after}");
 }
 
 #[test]
@@ -4865,7 +4915,7 @@ fn whole_target_claim_prepub_cleanup_reports_error() {
             ("FERRIC_TEST_PAUSE", &spec),
             (
                 "FERRIC_TEST_FAULT",
-                "procscan-skip-uninspectable,record-claim-before",
+                "procscan-skip-uninspectable,record-claim-before,claim-cleanup-sync-error",
             ),
         ],
     );
@@ -4898,14 +4948,16 @@ fn whole_target_claim_prepub_cleanup_reports_error() {
                 .is_some_and(|n| n.to_string_lossy().starts_with(".ferric-rm-"))
         })
         .expect("private rename dir");
+    let priv_name = priv_dir.file_name().unwrap().to_string_lossy().into_owned();
     fs::write(priv_dir.join("keep"), "x").unwrap();
     fs::create_dir(&claim_dir).unwrap();
     go(&pauses, "fsat.after-private-rename");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let report = prune_out(&lab);
     assert!(report.contains("cleanup "), "{report}");
-    assert!(report.contains("private .ferric-rm-"), "{report}");
+    assert!(report.contains(&format!("private {priv_name}")), "{report}");
     assert!(report.contains("rollback failed"), "{report}");
+    assert!(report.contains("parent sync failed"), "{report}");
     assert!(priv_dir.join("keep").is_file(), "{report}");
 }
 
