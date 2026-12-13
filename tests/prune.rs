@@ -4755,6 +4755,166 @@ fn trim_recovery_keeps_claiming_when_retained_restore_fails() {
 }
 
 #[test]
+fn ordinary_trim_refuses_claimed_directory_with_marker_added_after_claim() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let claimed = std::cell::RefCell::new(PathBuf::new());
+    let (_inc, _old, report) = trim_with_faults(&lab, "", Some("prune.claim-renamed"), &|_, _| {
+        let p = claimed_path(&lab, &target);
+        fs::write(p.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+        *claimed.borrow_mut() = p;
+    });
+    assert!(claimed.borrow().is_dir(), "marked copy deleted: {report}");
+    assert!(!report.contains("\"result\": \"done\""), "{report}");
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn paced_ordinary_trim_keeps_trimming_record_when_budget_defers_copy() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    for n in 0..3 {
+        let dir = t.join(format!("debug/incremental/w-{n}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f"), vec![b'x'; 64 << 10]).unwrap();
+        age(&dir, 30);
+    }
+    let home = lab.sb.home();
+    let cfg = lab.cfg();
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let plan = lab.plan_for(&cfg, Some(&hints), &t);
+    let limits = ferric::pace::Limits {
+        batch_bytes: 1 << 30,
+        pause: Duration::from_secs(120),
+        day_bytes: two_files(),
+    };
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || DAY_MS + 1, |_| {});
+    let outcome = prune::apply_paced(&home, &cfg, Some(&hints), &plan, &idle, &mut pacer);
+    assert!(matches!(outcome, Outcome::Deferred { .. }), "{outcome:?}");
+    assert!(matches!(
+        pending_of(&lab, &t),
+        Some(ferric::target::Pending::Trimming { .. })
+    ));
+}
+
+#[test]
+fn ordinary_trim_directory_removal_uses_recorded_private_name() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let old = target.join("debug/incremental/w-old");
+    fs::create_dir_all(old.join("s")).unwrap();
+    fs::write(old.join("s/f"), b"data").unwrap();
+    age(&old, 30);
+    let p = lab.sb.root.join("pauses-trim-copy-rm");
+    fs::create_dir(&p).unwrap();
+    let spec = format!(
+        "prune.claim-recorded:{0},fsat.after-private-rename:{0}",
+        p.display()
+    );
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&p, "prune.claim-recorded"));
+    let reg = lab
+        .sb
+        .home()
+        .targets_dir()
+        .join(format!("{}.json", lab.id(&target)));
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
+    let copy_rm = raw["pending"]["claims"][0]["copy_rm"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let claim_dir = claimed_path(&lab, &target).parent().unwrap().to_path_buf();
+    go(&p, "prune.claim-recorded");
+    assert!(reached(&p, "fsat.after-private-rename"));
+    let saw_recorded = claim_dir.join(&copy_rm).is_dir();
+    go(&p, "fsat.after-private-rename");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(saw_recorded, "expected recorded private name {copy_rm}");
+    assert_eq!(pending_of(&lab, &target), None);
+}
+
+#[test]
+fn ordinary_trim_clears_claiming_when_an_earlier_item_was_skipped() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let (w0, w1) = (
+        target.join("debug/incremental/w-0"),
+        target.join("debug/incremental/w-1"),
+    );
+    for d in [&w0, &w1] {
+        fs::create_dir_all(d.join("s")).unwrap();
+        fs::write(d.join("s/f"), b"data").unwrap();
+        age(d, 30);
+    }
+    let p = lab.sb.root.join("pauses-skip-clear");
+    fs::create_dir(&p).unwrap();
+    let spec = format!("prune.trim-renaming-item:{}", p.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+        ],
+    );
+    assert!(reached(&p, "prune.trim-renaming-item"));
+    fs::rename(&w0, lab.sb.root.join("swapped-w0")).unwrap();
+    fs::create_dir(&w0).unwrap();
+    go(&p, "prune.trim-renaming-item");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(!w1.exists(), "{}", prune_out(&lab));
+    assert_eq!(pending_of(&lab, &target), None, "{}", prune_out(&lab));
+}
+
+#[test]
+fn trim_recovery_restore_excludes_already_absent_aside() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside_ok, aside_kept) = two_copy_retained_record(&lab);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    if let Some(ferric::target::Pending::Trimming { items, ids }) = &mut entry.pending {
+        let absent = target.join("debug/incremental/.gone.ferric-trim-1-1");
+        items.push((target.join("debug/incremental/gone"), absent));
+        ids.push(Some((1, 1)));
+    }
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    fs::set_permissions(aside_kept.join("inner"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!aside_ok.exists());
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Trimming { ref items, .. })
+            if items.len() == 1 && items[0].1 == aside_kept
+    ));
+}
+
+#[test]
 fn whole_target_claim_records_private_removal_names_and_restores_on_enotempty() {
     let lab = lab(1);
     lab.build(0);
@@ -11403,11 +11563,7 @@ fn an_ordinary_trim_with_a_paced_delete_never_writes_a_sweep_record() {
     let outcome = prune::apply_paced(&home, &cfg, Some(&hints), &plan, &idle, &mut pacer);
     let pending = ferric::target::entry(&home, &lab.id(&t)).unwrap().pending;
     assert!(
-        matches!(
-            &pending,
-            Some(ferric::target::Pending::Claiming { previous, .. })
-                if matches!(previous.as_ref(), ferric::target::Pending::Trimming { .. })
-        ),
+        matches!(&pending, Some(ferric::target::Pending::Trimming { .. })),
         "{outcome:?} {pending:?}"
     );
 }
