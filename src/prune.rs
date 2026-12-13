@@ -5302,6 +5302,35 @@ fn remove_claim_dir(worktree: &Path, copy: &ClaimedCopy) -> io::Result<()> {
     rm
 }
 
+const MARKER_VETO: &str = "a claimed copy holds a ferric target marker or can't be checked";
+
+fn verify_claimed_markers(
+    items: &[(&crate::fsat::Dir, &ClaimedCopy, (u64, u64))],
+) -> Result<(), &'static str> {
+    let entry_name = OsStr::new(CLAIM_ENTRY);
+    let mut work = Work::new(SWEEP_WALK.max_entries);
+    for &(parent_dir, copy, expected) in items {
+        let Ok(Some(claim_dir)) = open_claimed_dir(parent_dir, copy) else {
+            return Err(MARKER_VETO);
+        };
+        match claim_dir.ids(entry_name) {
+            Ok(Some((now, is_dir)))
+                if now == expected
+                    && (!is_dir
+                        || !marker_through(
+                            &claim_dir,
+                            entry_name,
+                            Some(expected),
+                            &mut work,
+                            &mut |_| {},
+                            false,
+                        )) => {}
+            _ => return Err(MARKER_VETO),
+        }
+    }
+    Ok(())
+}
+
 fn remove_claimed_copy(
     parent_dir: &crate::fsat::Dir,
     parent_path: &Path,
@@ -5315,25 +5344,10 @@ fn remove_claimed_copy(
         Ok(None) => return Err((false, "the claim directory changed")),
         Err(_) => return Err((true, "the claim directory can't be checked")),
     };
-    let is_dir = match claim_dir.ids(entry_name) {
-        Ok(Some((now, is_dir))) if now == expected => is_dir,
+    match claim_dir.ids(entry_name) {
+        Ok(Some((now, _))) if now == expected => {}
         Ok(_) => return Err((false, "the aside isn't the renamed entry")),
         Err(_) => return Err((true, "the aside can't be checked")),
-    };
-    if is_dir
-        && marker_through(
-            &claim_dir,
-            entry_name,
-            Some(expected),
-            &mut Work::new(SWEEP_WALK.max_entries),
-            &mut |_| {},
-            false,
-        )
-    {
-        return Err((
-            false,
-            "the aside holds a ferric target marker or can't be checked",
-        ));
     }
     let res = paced_remove(&claim_dir, entry_name, expected, pacer, Some(&copy.copy_rm));
     drop(claim_dir);
@@ -6676,6 +6690,17 @@ fn trim(
                 .collect();
             match claim_copies(home, entry, None, &cleared, &specs) {
                 Ok((claimed_rec, copies)) => {
+                    let check: Vec<_> = asides
+                        .iter()
+                        .zip(&copies)
+                        .map(|(a, copy)| (&*renamed[a.0].dir, copy, a.2))
+                        .collect();
+                    if let Err(reason) = verify_claimed_markers(&check) {
+                        drop((cargo_locks, overlap, kache, lease));
+                        return Outcome::Skipped {
+                            reason: reason.to_owned(),
+                        };
+                    }
                     active_record = claimed_rec;
                     for ((idx, _, _), copy) in asides.into_iter().zip(copies) {
                         claimed_copies[idx] = Some(copy);
@@ -7860,6 +7885,18 @@ fn finish_one(
                     .collect();
                 match claim_copies(home, &fresh, None, pending, &specs) {
                     Ok((rec, copies)) => {
+                        let check: Vec<_> = claim_indices
+                            .iter()
+                            .zip(&copies)
+                            .map(|(&i, copy)| (&found[i].0, copy, found[i].2))
+                            .collect();
+                        if let Err(reason) = verify_claimed_markers(&check) {
+                            drop((kache, lease));
+                            kept.emit(home, &entry.target);
+                            return Outcome::Skipped {
+                                reason: reason.to_owned(),
+                            };
+                        }
                         for (i, copy) in claim_indices.iter().copied().zip(copies) {
                             claimed_copies[i] = Some(copy);
                         }
