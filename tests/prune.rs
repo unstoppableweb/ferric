@@ -4962,6 +4962,51 @@ fn whole_target_claim_prepub_cleanup_reports_error() {
 }
 
 #[test]
+fn whole_target_clear_unreadable_uses_claim_wording_and_forget_refuses() {
+    let lab = lab(2);
+    lab.build(0);
+    let (t0, t1) = (lab.target(0), lab.target(1));
+    let f = "procscan-skip-uninspectable,record-w4-unreadable";
+    let mut pruner = prune_cli(&lab, "surplus", &["--apply"], &[("FERRIC_TEST_FAULT", f)]);
+    assert_eq!(pruner.wait(), Some(0));
+    let out = prune_out(&lab);
+    assert!(out.contains("no supported tool resolves it yet") && !out.contains("targets forget"));
+    let e = ferric::target::forget(&lab.sb.home(), &t0).unwrap_err();
+    assert!(e.to_string().contains("no supported tool resolves it yet"));
+    assert!(pending_of(&lab, &t0).is_some());
+    lab.build(1);
+    assert!(ferric::target::forget(&lab.sb.home(), &t1).unwrap());
+}
+
+#[test]
+fn whole_target_post_publish_claim_dir_failure_syncs_parent() {
+    let lab = lab(1);
+    lab.build(0);
+    let p = lab.sb.root.join("pauses-postpub-sync");
+    fs::create_dir(&p).unwrap();
+    let spec = format!("prune.before-claim-dir-remove:{}", p.display());
+    let f = "procscan-skip-uninspectable,claim-cleanup-sync-error";
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec), ("FERRIC_TEST_FAULT", f)],
+    );
+    assert!(reached(&p, "prune.before-claim-dir-remove"));
+    for e in fs::read_dir(&lab.worktrees[0]).unwrap().flatten() {
+        if e.file_name()
+            .to_string_lossy()
+            .starts_with(".ferric-claim-")
+        {
+            fs::write(e.path().join("keep"), "x").unwrap();
+        }
+    }
+    go(&p, "prune.before-claim-dir-remove");
+    assert_eq!(pruner.wait(), Some(0));
+    assert!(prune_out(&lab).contains("parent sync failed"));
+}
+
+#[test]
 fn whole_target_delete_refuses_clear_when_private_dir_name_exists() {
     let lab = lab(1);
     lab.build(0);

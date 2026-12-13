@@ -4991,6 +4991,9 @@ fn clear_pending(
     })
 }
 
+const CLAIM_HOLD_NOTE: &str = "recovery skips the removal claim and no supported tool resolves it \
+    yet; do not delete or move its paths by hand";
+
 enum ClearFailure {
     LeaseUnavailable,
     LeaseBusy,
@@ -5006,7 +5009,7 @@ impl ClearFailure {
         } else {
             "checks it again"
         };
-        match self {
+        let note = match self {
             Self::LeaseUnavailable => format!(
                 "the lease could not be taken, so a record may remain; recovery {recovery}. \
                  {CLEAR_DOC}"
@@ -5030,6 +5033,11 @@ impl ClearFailure {
                 "a parent directory could not be synced after deletion; the trimming record may \
                  remain, and recovery checks it again. The deletes may not be durable. {CLEAR_DOC}"
             ),
+        };
+        if matches!(pending, Pending::Claiming { .. }) {
+            note.replace(CLEAR_DOC, CLAIM_HOLD_NOTE)
+        } else {
+            note
         }
     }
 }
@@ -5089,11 +5097,7 @@ fn clear_record(
                 "a later pass finishes it (its asides are gone)".to_owned()
             }
             Some(Pending::Sweeping { .. }) => sweeping_clear_note(&before.target),
-            Some(Pending::Claiming { .. }) => {
-                "recovery skips the removal claim and no supported tool resolves it yet; \
-                 do not delete or move its paths by hand"
-                    .to_owned()
-            }
+            Some(Pending::Claiming { .. }) => CLAIM_HOLD_NOTE.to_owned(),
             _ => format!("to clear it, {hint}"),
         };
         let mut last: Option<target::WriteFailed> = None;
@@ -5157,6 +5161,10 @@ fn clear_record(
                         "the next build registers the target again".to_owned()
                     }
                     // Not read back: nothing is promised.
+                    _ if matches!(before.pending, Some(Pending::Claiming { .. })) => format!(
+                        "the registry could not be read back, so a removal claim may remain; \
+                         {CLAIM_HOLD_NOTE}"
+                    ),
                     _ => format!(
                         "the registry could not be read back, so a record may remain; a person \
                          must clear it: {hint}"
@@ -5220,9 +5228,21 @@ fn remove_claim_dir_in(
     parent.remove_verified_empty_dir(name, expected, priv_name)
 }
 
+fn sync_cleanup_parent(p: &crate::fsat::Dir) -> io::Result<()> {
+    if crate::fault::active("claim-cleanup-sync-error") {
+        Err(io::Error::other("injected cleanup parent sync error"))
+    } else {
+        p.sync()
+    }
+}
+
 fn remove_claim_dir(worktree: &Path, copy: &ClaimedCopy) -> io::Result<()> {
     let w = open_verified_parent(worktree, copy.parent_ids)?;
-    remove_claim_dir_in(&w, &copy.dir_name, copy.claim_ids, Some(&copy.dir_rm))
+    let rm = remove_claim_dir_in(&w, &copy.dir_name, copy.claim_ids, Some(&copy.dir_rm));
+    if let (Err(rb), Err(se)) = (&rm, sync_cleanup_parent(&w)) {
+        return Err(io::Error::other(format!("{rb}; parent sync failed: {se}")));
+    }
+    rm
 }
 
 fn claim_copies(
@@ -5240,12 +5260,7 @@ fn claim_copies(
         priv_rm: Option<&OsStr>,
     ) -> Result<(), String> {
         let rm = remove_claim_dir_in(p, n, ids, priv_rm);
-        let sy = if crate::fault::active("claim-cleanup-sync-error") {
-            Err(io::Error::other("injected cleanup parent sync error"))
-        } else {
-            p.sync()
-        };
-        match (rm, sy) {
+        match (rm, sync_cleanup_parent(p)) {
             (Ok(()), Ok(())) => Ok(()),
             (Ok(()), Err(se)) => Err(format!("removed, but the parent sync failed: {se}")),
             (Err(rb), Ok(())) => Err(rb.to_string()),

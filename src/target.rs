@@ -704,6 +704,14 @@ pub fn forget(home: &Home, target: &Path) -> io::Result<bool> {
             canonical.display()
         )));
     }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+        && v.pointer("/pending/kind").and_then(|k| k.as_str()) == Some("claiming")
+    {
+        return Err(io::Error::other(
+            "the registration holds a removal claim; recovery skips it and no supported tool \
+             resolves it yet; do not delete or move its paths by hand: nothing was removed",
+        ));
+    }
     // The target's lease: a build or a pruner that holds it also writes this
     // file, so nothing is removed while one runs.
     let Some(_lease) = crate::lease::try_exclusive_briefly(home, &id)? else {
