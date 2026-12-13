@@ -4827,16 +4827,10 @@ fn ordinary_trim_directory_removal_uses_recorded_private_name() {
         ],
     );
     assert!(reached(&p, "prune.claim-recorded"));
-    let reg = lab
-        .sb
-        .home()
-        .targets_dir()
-        .join(format!("{}.json", lab.id(&target)));
-    let raw: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
-    let copy_rm = raw["pending"]["claims"][0]["copy_rm"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let Some(ferric::target::Pending::Claiming { claims, .. }) = pending_of(&lab, &target) else {
+        panic!("expected claiming record");
+    };
+    let copy_rm = claims[0].copy_rm.clone().unwrap();
     let claim_dir = claimed_path(&lab, &target).parent().unwrap().to_path_buf();
     go(&p, "prune.claim-recorded");
     assert!(reached(&p, "fsat.after-private-rename"));
@@ -4933,6 +4927,42 @@ fn trim_recovery_marker_in_second_claimed_copy_reports_marker_veto_and_keeps_bot
     assert!(c1.is_dir(), "second copy deleted: {report}");
     assert!(report.contains("ferric target marker"), "{report}");
     assert!(!report.contains("isn't the recorded entry"), "{report}");
+    assert!(
+        report.contains("2 trim asides stay aside with their record"),
+        "{report}"
+    );
+    assert_eq!(trim_item_event(&lab, &c0)["action"], "finish");
+    assert_eq!(trim_item_event(&lab, &c1)["action"], "finish");
+}
+
+#[test]
+fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let dir = target.join("debug/incremental/w-0");
+    fs::create_dir_all(dir.join("s")).unwrap();
+    fs::write(dir.join("s/f"), b"data").unwrap();
+    age(&dir, 30);
+    let p = lab.sb.root.join("pauses-post-claim-budget");
+    fs::create_dir(&p).unwrap();
+    let spec = format!("prune.claim-renamed:{}", p.display());
+    let env = [
+        ("FERRIC_TEST_PAUSE", spec.as_str()),
+        ("FERRIC_TEST_WORK_LIMIT", "100"),
+        ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+    ];
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
+    assert!(reached(&p, "prune.claim-renamed"));
+    let claimed = claimed_path(&lab, &target);
+    for n in 0..120 {
+        fs::write(claimed.join(format!("s/e{n}")), b"x").unwrap();
+    }
+    go(&p, "prune.claim-renamed");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(claimed.is_dir() && report.contains("ferric target marker"));
+    assert!(pending_of(&lab, &target).is_some());
 }
 
 #[test]

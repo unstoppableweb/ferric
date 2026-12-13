@@ -5306,9 +5306,9 @@ const MARKER_VETO: &str = "a claimed copy holds a ferric target marker or can't 
 
 fn verify_claimed_markers(
     items: &[(&crate::fsat::Dir, &ClaimedCopy, (u64, u64))],
+    work: &mut Work,
 ) -> Result<(), &'static str> {
     let entry_name = OsStr::new(CLAIM_ENTRY);
-    let mut work = Work::new(SWEEP_WALK.max_entries);
     for &(parent_dir, copy, expected) in items {
         let Ok(Some(claim_dir)) = open_claimed_dir(parent_dir, copy) else {
             return Err(MARKER_VETO);
@@ -5321,7 +5321,7 @@ fn verify_claimed_markers(
                             &claim_dir,
                             entry_name,
                             Some(expected),
-                            &mut work,
+                            work,
                             &mut |_| {},
                             false,
                         )) => {}
@@ -6695,7 +6695,7 @@ fn trim(
                         .zip(&copies)
                         .map(|(a, copy)| (&*renamed[a.0].dir, copy, a.2))
                         .collect();
-                    if let Err(reason) = verify_claimed_markers(&check) {
+                    if let Err(reason) = verify_claimed_markers(&check, pass.work) {
                         drop((cargo_locks, overlap, kache, lease));
                         return Outcome::Skipped {
                             reason: reason.to_owned(),
@@ -7890,11 +7890,30 @@ fn finish_one(
                             .zip(&copies)
                             .map(|(&i, copy)| (&found[i].0, copy, found[i].2))
                             .collect();
-                        if let Err(reason) = verify_claimed_markers(&check) {
+                        if let Err(reason) = verify_claimed_markers(&check, &mut lock_work) {
+                            for (&i, copy) in claim_indices.iter().zip(&copies) {
+                                kept.add(&copy.path, size_of(found[i].3, found[i].2), reason);
+                                crate::events::emit(
+                                    home,
+                                    "prune.action",
+                                    serde_json::json!({
+                                        "target": entry.target.display().to_string(),
+                                        "action": "finish",
+                                        "path": copy.path.display().to_string(),
+                                        "bytes": 0,
+                                        "result": Outcome::Skipped { reason: reason.to_owned() },
+                                    }),
+                                );
+                            }
                             drop((kache, lease));
                             kept.emit(home, &entry.target);
                             return Outcome::Skipped {
-                                reason: reason.to_owned(),
+                                reason: [
+                                    vec![reason.to_owned()],
+                                    recovery_notes(&errors, unmatched, &kept),
+                                ]
+                                .concat()
+                                .join("; "),
                             };
                         }
                         for (i, copy) in claim_indices.iter().copied().zip(copies) {
