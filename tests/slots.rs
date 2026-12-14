@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -1247,9 +1248,7 @@ fn admission_scans_claims_after_the_census_releases_the_ledger() {
     assert!(nest_fd.stat(name).expect("stat claim").is_none());
 }
 
-#[test]
-fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
-    let temp = TempDir::new().expect("temporary directory");
+fn registered_output(temp: &TempDir) -> (ferric::home::Home, ferric::target::Entry) {
     let temp_root = temp.path().canonicalize().expect("canonical temp");
     let temp_fd = ferric::fsat::Dir::open(&temp_root).expect("open temp dir");
 
@@ -1303,6 +1302,20 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
     targets_fd
         .write_atomic(std::ffi::OsStr::new(&reg_name), &reg_json, false)
         .expect("write registry entry");
+    (home, reg)
+}
+
+#[test]
+fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
+    let temp = TempDir::new().expect("temporary directory");
+    let temp_root = temp.path().canonicalize().unwrap();
+    let (home, reg) = registered_output(&temp);
+    let home_root = home.root().to_path_buf();
+    let targets_fd = ferric::fsat::Dir::open_last(&home.targets_dir()).unwrap();
+    let wt_path = reg.worktree.clone();
+    let other_target = reg.target.clone();
+    let other_id = reg.id.clone();
+    let reg_name = format!("{other_id}.json");
 
     // Hold lease on W/target/other-output.
     let held = ferric::lease::shared(&home, &other_id, || {}).expect("hold shared lease");
@@ -1410,4 +1423,252 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
         .join(" ");
     assert!(help_text.contains("Damaged or missing ferric metadata can hide a holder."));
     assert!(help_text.contains("Never delete on this report alone"));
+}
+
+fn census_json(command: &mut Command) -> serde_json::Value {
+    let output = command.arg("--json").output().unwrap();
+    let report = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(output.status.code(), Some(89), "{report}");
+    report
+}
+
+fn assert_unknown(report: &serde_json::Value, reason: &str) {
+    assert_eq!(report["state"], "unknown", "{report}");
+    assert!(
+        report["detail"].as_str().unwrap().contains(reason),
+        "{report}"
+    );
+}
+
+#[test]
+fn census_reports_missing_registered_lease() {
+    let temp = TempDir::new().unwrap();
+    let (home, reg) = registered_output(&temp);
+    let _held = ferric::lease::shared(&home, &reg.id, || {}).unwrap();
+    let leases = ferric::fsat::Dir::open_last(&home.leases_dir()).unwrap();
+    let name = format!("{}.lock", reg.id);
+    leases.unlink(OsStr::new(&name)).unwrap();
+    let parent_id = ferric::target::target_id(&reg.worktree);
+    drop(ferric::lease::shared(&home, &parent_id, || {}).unwrap());
+
+    for args in [&["leases"][..], &["targets", "lease"]] {
+        let probe = |target: &Path| {
+            census_json(
+                Command::new(ferric_bin())
+                    .env("FERRIC_HOME", home.root())
+                    .args(args)
+                    .arg(target),
+            )
+        };
+        let exact = probe(&reg.target);
+        assert_unknown(&exact, "registered target has no lease file");
+        assert_eq!(exact["exact_state"], "unknown");
+        let parent = probe(&reg.worktree);
+        assert_unknown(&parent, "registered target has no lease file");
+        assert_eq!(parent["exact_state"], "free");
+        assert_unknown(
+            &parent["overlapping"][0],
+            "registered target has no lease file",
+        );
+    }
+    assert!(leases.stat(OsStr::new(&name)).unwrap().is_none());
+}
+
+fn check_build_pool(home: &Path, reason: &str) {
+    let pools = census_json(
+        Command::new(ferric_bin())
+            .env("FERRIC_HOME", home)
+            .args(["slots", "--read-only"]),
+    );
+    let build = pools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["pool"] == "build");
+    assert_unknown(build.unwrap(), reason);
+}
+
+#[test]
+fn census_reports_missing_high_water() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("slots/build");
+    fs::create_dir(temp.path().join("slots")).unwrap();
+    slots::ensure_pool(&path, 2).unwrap();
+    let pool = ferric::fsat::Dir::open_last(&path).unwrap();
+    let name = OsStr::new("slot-1");
+    let draining = pool.open_existing(name, false).unwrap().unwrap();
+    draining.try_lock().unwrap();
+    slots::ensure_pool(&path, 1).unwrap();
+    pool.unlink(name).unwrap();
+    pool.unlink(OsStr::new("high_water")).unwrap();
+    check_build_pool(temp.path(), "high_water");
+    assert!(pool.stat(OsStr::new("high_water")).unwrap().is_none());
+    assert!(pool.stat(name).unwrap().is_none());
+}
+
+#[test]
+fn census_reports_slot_index_above_usize() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("slots/build");
+    fs::create_dir(temp.path().join("slots")).unwrap();
+    slots::ensure_pool(&path, 1).unwrap();
+    let pool = ferric::fsat::Dir::open_last(&path).unwrap();
+    let name = format!("slot-{}0", usize::MAX);
+    pool.write_atomic(OsStr::new(&name), b"", false).unwrap();
+    check_build_pool(temp.path(), "slot index overflow");
+    assert!(pool.stat(OsStr::new(&name)).unwrap().is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn census_reports_non_utf8_lock_name() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let temp = TempDir::new().unwrap();
+    let root = ferric::fsat::Dir::open(&temp.path().canonicalize().unwrap()).unwrap();
+    let leases = root.make_child(OsStr::new("leases")).unwrap();
+    let name = OsStr::from_bytes(b"\xff.lock");
+    let held = leases
+        .open_file(name, libc::O_CREAT | libc::O_RDWR)
+        .unwrap();
+    held.try_lock().unwrap();
+    let report = census_json(
+        Command::new(ferric_bin())
+            .env("FERRIC_HOME", temp.path())
+            .arg("leases")
+            .arg(temp.path()),
+    );
+    assert_unknown(&report, "not valid UTF-8");
+    assert_eq!(leases.names().unwrap(), [name.to_os_string()]);
+}
+
+fn check_slots_parent(command: &mut Command, reason: &str) {
+    let pools = census_json(command.args(["slots", "--read-only"]));
+    assert_eq!(pools.as_array().unwrap().len(), 4);
+    for pool in pools.as_array().unwrap() {
+        assert_unknown(pool, reason);
+        assert_eq!(pool["ledger"], "unknown");
+    }
+}
+
+fn check_home(command: impl Fn() -> Command, target: &Path, reason: &str) {
+    for args in [&["leases"][..], &["targets", "lease"]] {
+        let report = census_json(command().args(args).arg(target));
+        assert_unknown(&report, reason);
+        assert_eq!(report["exact_state"], "unknown");
+    }
+    check_slots_parent(&mut command(), reason);
+}
+
+#[test]
+fn census_reports_dangling_home() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    std::os::unix::fs::symlink("missing", &home).unwrap();
+    check_home(
+        || {
+            let mut command = Command::new(ferric_bin());
+            command.env("FERRIC_HOME", &home);
+            command
+        },
+        temp.path(),
+        "unresolved symlink",
+    );
+    assert!(home.is_symlink());
+    assert!(!home.exists());
+}
+
+#[test]
+fn census_reports_dangling_slots_parent() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("slots");
+    std::os::unix::fs::symlink("missing", &path).unwrap();
+    check_slots_parent(
+        Command::new(ferric_bin()).env("FERRIC_HOME", temp.path()),
+        "unresolved symlink",
+    );
+    assert!(path.is_symlink());
+    assert!(!path.exists());
+}
+
+fn search_only(parent: &Path, directory: &Path) -> (impl Drop, impl Fn() -> Command) {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    struct Restore(PathBuf, fs::Permissions);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            fs::set_permissions(&self.0, self.1.clone()).unwrap();
+        }
+    }
+
+    let metadata = directory.metadata().unwrap();
+    let restore = Restore(directory.to_path_buf(), metadata.permissions());
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o111)).unwrap();
+    let root = metadata.uid() == 0;
+    let mut binary = ferric_bin();
+    if root {
+        binary = parent.join("ferric");
+        fs::copy(ferric_bin(), &binary).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (restore, move || {
+        let mut command = Command::new(&binary);
+        command.env("FERRIC_HOME", directory);
+        if root {
+            command.uid(65534);
+        }
+        command
+    })
+}
+
+#[test]
+fn census_reports_unreadable_home() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let linked = temp.path().join("linked");
+    fs::create_dir(&linked).unwrap();
+    slots::ensure_pool(&linked.join("build"), 1).unwrap();
+    std::os::unix::fs::symlink(&linked, home.join("slots")).unwrap();
+    let output = Command::new(ferric_bin())
+        .env("FERRIC_HOME", &home)
+        .args(["slots", "--read-only", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let pools: Vec<slots::ReadOnlyPool> = serde_json::from_slice(&output.stdout).unwrap();
+    let build = pools.iter().find(|pool| pool.pool == "build").unwrap();
+    assert_eq!(build.state, ferric::lease::ProbeState::Free);
+
+    let (_restore, command) = search_only(temp.path(), &home);
+    check_home(command, temp.path(), "Permission denied");
+}
+
+#[test]
+fn census_reports_absent_home_below_search_only_parent() {
+    let temp = TempDir::new().unwrap();
+    let parent = temp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let (_restore, command) = search_only(temp.path(), &parent);
+    let home = parent.join("missing");
+    let probe = |cmd: &mut Command| {
+        let output = cmd
+            .env("FERRIC_HOME", &home)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    for args in [&["leases"][..], &["targets", "lease"]] {
+        let report = probe(command().args(args).arg(temp.path()));
+        assert_eq!(report["state"], "no_record");
+        assert_eq!(report["exact_state"], "no_record");
+    }
+    let report = probe(command().args(["slots", "--read-only"]));
+    let pools = report.as_array().unwrap();
+    assert_eq!(pools.len(), 3);
+    assert!(pools.iter().all(|pool| pool["state"] == "no_record"));
+    assert!(!home.exists());
 }

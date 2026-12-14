@@ -440,22 +440,37 @@ fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
     }
 }
 
+pub(crate) fn open_census_parent(path: &Path) -> io::Result<crate::fsat::Dir> {
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    match path.canonicalize() {
+        Ok(root) => crate::fsat::Dir::open(&root),
+        Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+            for ancestor in path.components().as_path().ancestors() {
+                match ancestor.symlink_metadata() {
+                    Ok(meta) if meta.is_symlink() && !ancestor.try_exists()? => {
+                        return Err(io::Error::other("path contains an unresolved symlink"));
+                    }
+                    Ok(_) => break,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(missing)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Probes the lease file for `id` without creating directories or files.
 /// Uses an exclusive non-blocking lock so both shared and exclusive holders
 /// report `Busy`.
 #[must_use]
 pub fn probe_id(home: &Home, id: &str) -> (ProbeState, Option<String>) {
-    let home_root = match home.root().canonicalize() {
-        Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return (
-                ProbeState::NoRecord,
-                Some("FERRIC_HOME does not exist".to_owned()),
-            );
-        }
-        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
-    };
-    let home_dir = match crate::fsat::Dir::open(&home_root) {
+    let home_dir = match open_census_parent(home.root()) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return (
@@ -463,7 +478,7 @@ pub fn probe_id(home: &Home, id: &str) -> (ProbeState, Option<String>) {
                 Some("FERRIC_HOME does not exist".to_owned()),
             );
         }
-        Err(error) => return (ProbeState::Unknown, Some(error.to_string())),
+        Err(error) => return (ProbeState::Unknown, Some(format!("FERRIC_HOME: {error}"))),
     };
     let leases = match home_dir.child_owned(OsStr::new("leases")) {
         Ok(dir) => dir,
@@ -578,6 +593,25 @@ fn scan_registered_overlaps(
     (overlapping, known_ids, registry_error)
 }
 
+fn lease_stem(name: &OsStr) -> Result<Option<&str>, &'static str> {
+    name.as_encoded_bytes()
+        .strip_suffix(b".lock")
+        .map(std::str::from_utf8)
+        .transpose()
+        .map_err(|_| "lease file name is not valid UTF-8")
+}
+
+#[test]
+fn census_reports_non_utf8_lease_names() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    assert_eq!(
+        lease_stem(OsStr::from_bytes(b"\xff.lock")),
+        Err("lease file name is not valid UTF-8")
+    );
+    assert_eq!(lease_stem(OsStr::from_bytes(b"\xff.other")), Ok(None));
+}
+
 /// Checks for any active or unreadable lease in `leases/` whose target ID is
 /// neither `exact_id` nor in `known_ids`, because its output path cannot be
 /// determined.
@@ -586,12 +620,7 @@ fn check_unmapped_active_leases(
     exact_id: &str,
     known_ids: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    let home_root = match home.root().canonicalize() {
-        Ok(root) => root,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-        Err(error) => return Some(format!("FERRIC_HOME: {error}")),
-    };
-    let home_dir = match crate::fsat::Dir::open(&home_root) {
+    let home_dir = match open_census_parent(home.root()) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
         Err(error) => return Some(format!("FERRIC_HOME: {error}")),
@@ -606,8 +635,10 @@ fn check_unmapped_active_leases(
         Err(error) => return Some(format!("leases directory: {error}")),
     };
     for name in names {
-        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".lock")) else {
-            continue;
+        let stem = match lease_stem(&name) {
+            Ok(Some(stem)) => stem,
+            Ok(None) => continue,
+            Err(detail) => return Some(detail.to_owned()),
         };
         if stem == exact_id || known_ids.contains(stem) {
             continue;
@@ -654,13 +685,20 @@ pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
     };
     let id = crate::target::target_id(&resolved);
     let lease_path = path(home, &id);
-    let (exact_state, exact_detail) = probe_id(home, &id);
     let (overlap_targets, known_ids, mut unknown_detail) =
         scan_registered_overlaps(home, &resolved, &id);
+    let probe = |target_id: &str| match probe_id(home, target_id) {
+        (ProbeState::NoRecord, _) if known_ids.contains(target_id) => (
+            ProbeState::Unknown,
+            Some("registered target has no lease file".to_owned()),
+        ),
+        result => result,
+    };
+    let (exact_state, exact_detail) = probe(&id);
     let mut overlapping = Vec::with_capacity(overlap_targets.len());
     for (target, other_id) in overlap_targets {
         let other_lease_path = path(home, &other_id);
-        let (other_state, other_detail) = probe_id(home, &other_id);
+        let (other_state, other_detail) = probe(&other_id);
         overlapping.push(OverlappingLease {
             target,
             target_id: other_id,
