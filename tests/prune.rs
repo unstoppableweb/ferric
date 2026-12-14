@@ -4663,6 +4663,58 @@ fn trim_keeps_a_file_at_the_original_aside_name() {
     assert_eq!(pending_of(&lab, &target), None);
 }
 
+fn check_private_trim_name(recovery: bool) {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let (point, faults) = if recovery {
+        one_copy_record(&lab);
+        ("prune.recovery-record-clear", "procscan-skip-uninspectable")
+    } else {
+        fs::write(target.join("debug/deps/gone.dsym.tar"), b"copy").unwrap();
+        (
+            "prune.w4-after-try",
+            "procscan-skip-uninspectable,record-w4-before#1",
+        )
+    };
+    let pauses = lab.sb.root.join("pauses-trim-clear");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("{point}:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec), ("FERRIC_TEST_FAULT", faults)],
+    );
+    assert!(reached(&pauses, point), "{}", prune_out(&lab));
+    let record = pending_of(&lab, &target);
+    let Some(ferric::target::Pending::Claiming { claims, .. }) = &record else {
+        panic!("{record:?}");
+    };
+    let claim = &claims[0];
+    let dir = claim.claimed.parent().unwrap();
+    assert!(!dir.exists());
+    let private = dir.with_file_name(claim.dir_rm.as_ref().unwrap());
+    fs::create_dir(&private).unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert_eq!(pending_of(&lab, &target), record, "{report}");
+    assert!(private.is_dir(), "{report}");
+    assert!(report.contains("removal claim held"), "{report}");
+    assert!(report.contains(&private.display().to_string()), "{report}");
+}
+
+#[test]
+fn ordinary_trim_holds_a_private_directory_at_clear_retry() {
+    check_private_trim_name(false);
+}
+
+#[test]
+fn trimming_recovery_holds_a_private_directory_at_clear() {
+    check_private_trim_name(true);
+}
+
 fn two_copy_retained_record(lab: &Lab) -> (PathBuf, PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
 

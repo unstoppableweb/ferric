@@ -4970,6 +4970,22 @@ fn conflict_after_unlock(home: &Home, plan: &Plan, aside: &Path, why: &str) -> O
     outcome
 }
 
+fn parent_without_claim(at: &Path, copy: &ClaimedCopy) -> Result<crate::fsat::Dir, String> {
+    let held = |path: &Path| {
+        format!(
+            "removal claim held: cannot confirm absence at {}. Do not delete or move this path by hand.",
+            path.display()
+        )
+    };
+    let parent = open_verified_parent(at, copy.parent_ids).map_err(|_| held(at))?;
+    for name in [&copy.dir_name, &copy.dir_rm] {
+        if !matches!(parent.ids(name), Ok(None)) {
+            return Err(held(&at.join(name)));
+        }
+    }
+    Ok(parent)
+}
+
 /// Re-verifies the recorded worktree identity and absence of both claim and
 /// aside names, syncs the worktree, and clears `pending` through
 /// [`clear_record`]; any check, sync, or clear failure keeps the record.
@@ -4985,25 +5001,19 @@ fn clear_pending(
 ) -> Outcome {
     crate::fault::pause("prune.before-clear-pending");
     let absent_in_recorded = || {
-        open_verified_parent(worktree, copy.parent_ids).is_ok_and(|w| {
-            matches!(w.ids(&copy.dir_name), Ok(None))
-                && matches!(w.ids(&copy.dir_rm), Ok(None))
-                && matches!(w.ids(aside_name), Ok(None))
-        })
+        parent_without_claim(worktree, copy)
+            .ok()
+            .filter(|dir| matches!(dir.ids(aside_name), Ok(None)))
     };
-    let note = match open_verified_parent(worktree, copy.parent_ids) {
-        Ok(w)
-            if matches!(w.ids(&copy.dir_name), Ok(None))
-                && matches!(w.ids(&copy.dir_rm), Ok(None))
-                && matches!(w.ids(aside_name), Ok(None)) =>
-        {
-            if w.sync().is_err() {
+    let note = match absent_in_recorded() {
+        Some(parent) => {
+            if parent.sync().is_err() {
                 Some(ClearFailure::ParentSyncFailed.note(pending))
             } else {
                 crate::fault::pause("prune.before-clear-record");
                 let refused = std::cell::Cell::new(false);
                 match clear_record(home, id, |p| {
-                    let ok = p == pending && absent_in_recorded();
+                    let ok = p == pending && absent_in_recorded().is_some();
                     refused.set(p == pending && !ok);
                     ok
                 }) {
@@ -5015,7 +5025,7 @@ fn clear_pending(
                 }
             }
         }
-        _ => Some("the worktree or claim absence could not be confirmed".to_owned()),
+        None => Some("the worktree or claim absence could not be confirmed".to_owned()),
     };
     note.map_or(Outcome::Done { bytes }, |error| Outcome::Partial {
         bytes,
@@ -6855,8 +6865,20 @@ fn trim(
             if all_done {
                 crate::fault::trace("prune.trim-record-cleared");
             }
-            update_record(home, &plan.id, |p| *p == active_record, next)
-                .unwrap_or_else(|f| Some(f.note(&active_record)))
+            let held = std::cell::Cell::new(None);
+            let matches = |pending: &Pending| {
+                *pending == active_record
+                    && renamed.iter().zip(&claimed_copies).all(|(moved, claim)| {
+                        let Some(copy) = claim else { return true };
+                        let parent = moved.item.path.parent().unwrap_or(&plan.target);
+                        parent_without_claim(parent, copy)
+                            .map_err(|note| held.set(Some(note)))
+                            .is_ok()
+                    })
+            };
+            let note = update_record(home, &plan.id, matches, next)
+                .unwrap_or_else(|f| Some(f.note(&active_record)));
+            held.take().or(note)
         }
     } else {
         None
@@ -8088,17 +8110,26 @@ fn finish_one(
                     }),
                 );
             }
+            let held = std::cell::Cell::new(None);
+            let last_check = || {
+                held.take()
+                    .unwrap_or_else(|| "the target did not pass the last check".to_owned())
+            };
             let claims_gone = || {
-                removed_names.iter().all(|&i| {
-                    claimed_copies[i]
-                        .as_ref()
-                        .is_some_and(|c| matches!(found[i].0.ids(&c.dir_name), Ok(None)))
+                removed_names.iter().all(|&index| {
+                    let Some(copy) = &claimed_copies[index] else {
+                        return false;
+                    };
+                    let parent = found[index].3.parent().unwrap_or(&entry.target);
+                    parent_without_claim(parent, copy)
+                        .map_err(|note| held.set(Some(note)))
+                        .is_ok()
                 })
             };
             // The same check runs again right before the record is cleared.
             let final_ok = all_bound(&removed_names) && claims_gone();
             if !final_ok {
-                errors.push("the target did not pass the last check".to_owned());
+                errors.push(last_check());
             }
             // No failure of its own: only copies that stay aside.
             let only_kept = errors.is_empty() && unmatched == 0;
@@ -8150,7 +8181,7 @@ fn finish_one(
                 // What stopped the clear is the outcome; a clear that did not
                 // happen is never `Done`.
                 let stopped = if refused.get() {
-                    Some("the target did not pass the last check".to_owned())
+                    Some(last_check())
                 } else if changed.get() {
                     Some("its record changed".to_owned())
                 } else {
@@ -8203,7 +8234,7 @@ fn finish_one(
                                 Some(retained),
                             );
                             if refused.get() {
-                                Some("the target did not pass the last check".to_owned())
+                                Some(last_check())
                             } else if changed.get() {
                                 Some("its record changed".to_owned())
                             } else {
