@@ -4876,7 +4876,14 @@ fn ordinary_trim_marker_in_second_claimed_copy_leaves_both_copies_intact() {
     let report = prune_out(&lab);
     assert!(c0.is_dir(), "first copy deleted: {report}");
     assert!(c1.is_dir(), "second copy deleted: {report}");
+    assert!(report.contains("removal claim held"), "{report}");
     assert!(report.contains("ferric target marker"), "{report}");
+    assert!(report.contains(&c0.display().to_string()), "{report}");
+    assert!(report.contains(&c1.display().to_string()), "{report}");
+    assert!(
+        report.contains("do not delete or move its paths by hand"),
+        "{report}"
+    );
     assert!(matches!(
         pending_of(&lab, &target),
         Some(ferric::target::Pending::Claiming { .. })
@@ -4989,6 +4996,42 @@ fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
         pending_of(&lab, &target),
         Some(ferric::target::Pending::Claiming { .. })
     ));
+}
+
+#[test]
+fn trim_recovery_restore_preserves_active_state_from_concurrent_build() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside_ok, aside_kept) = two_copy_retained_record(&lab);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let mut before = ferric::target::entry(&home, &id).unwrap();
+    before.state = "active".to_owned();
+    write_entry(&home, &id, &serde_json::to_vec(&before).unwrap());
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    assert!(!aside_ok.exists(), "{report}");
+    assert!(aside_kept.is_dir(), "{report}");
+    let after = ferric::target::entry(&home, &id).unwrap();
+    assert_eq!(after.state, "active", "{report}");
+    assert!(
+        matches!(
+            after.pending,
+            Some(ferric::target::Pending::Trimming { ref items, .. })
+                if items.len() == 1 && items[0].1 == aside_kept
+        ),
+        "{report} {:?}",
+        after.pending
+    );
+    fs::set_permissions(aside_kept.join("inner"), fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[test]

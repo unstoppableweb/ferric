@@ -5122,7 +5122,6 @@ fn update_record(
     if entry.pending.as_ref().is_some_and(&matches) {
         let is_update = replacement.is_some();
         if let Some(next_pending) = replacement {
-            entry.state = "trimming".to_owned();
             entry.pending = Some(next_pending);
         } else {
             match (entry.state.as_str(), entry.pending.take()) {
@@ -6697,8 +6696,17 @@ fn trim(
                         .collect();
                     if let Err(reason) = verify_claimed_markers(&check, pass.work) {
                         drop((cargo_locks, overlap, kache, lease));
+                        let paths = copies
+                            .iter()
+                            .map(|c| c.path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         return Outcome::Skipped {
-                            reason: reason.to_owned(),
+                            reason: format!(
+                                "removal claim held: {reason}; {} claimed copies stay aside \
+                                 ({paths}); {CLAIM_HOLD_NOTE}",
+                                copies.len()
+                            ),
                         };
                     }
                     active_record = claimed_rec;
