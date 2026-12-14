@@ -31,6 +31,8 @@ A build that requests the lease during this short check waits for the probe to r
 
 Read `state` for the summary, `exact_state` for the requested path alone, and `overlapping` for each overlapping registered target. `free` and `no_record` mean that ferric found no live holder. Damaged or missing ferric metadata can hide a holder. Never delete on this report alone. `free` describes the instant of the probe. `no_record` means ferric found no lease file. `unknown` means ferric could not check a lease or could not determine a holder's output path. JSON output sets `advisory_only` to `true` and includes the `advisory` text. This report is advisory only. A build can take a lease after the probe, so neither `free` nor `no_record` authorizes deletion. A build with a separate Cargo build directory is not identified by the target registration. Omit `--json` for terminal output.
 
+The lease report returns `unknown` if a registered target in the report has no lease file or a lease file name is not valid UTF-8. The slot report returns `unknown` if a pool lacks `high_water` or a slot index is too large. Both reports return `unknown` if ferric cannot read `FERRIC_HOME` or resolve a symlink to it.
+
 ## Worktree hints
 
 ferric works without worktree lifecycle hints. It reads hints from [fleet](https://github.com/unstoppableweb/fleet-rs) (`fleet wt hints --json`) or from a file that any harness can write.

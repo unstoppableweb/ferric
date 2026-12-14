@@ -1941,6 +1941,13 @@ fn shared_ledger_readonly(
     }
 }
 
+fn census_pool(dir: &Path) -> io::Result<Dir> {
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return pool(dir);
+    };
+    crate::lease::open_census_parent(parent)?.child_owned(name)
+}
+
 /// Probes one pool read-only at one instant. Never creates files, rewrites
 /// the ledger, or removes stale waiter or claim records.
 #[must_use]
@@ -1967,7 +1974,7 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
         detail: Some(detail),
     };
 
-    let pool_dir = match pool(dir) {
+    let pool_dir = match census_pool(dir) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return empty(
@@ -2068,7 +2075,17 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
     let mut max_bound = 0usize;
     let mut index_overflow = false;
     let highest_real = match pool_dir.visit_limited(READ_ONLY_MAX_DIR_ENTRIES, &mut |name, _| {
-        let Some(slot) = name.to_str().and_then(canonical_slot) else {
+        let Some(name) = name.to_str() else {
+            return Ok(());
+        };
+        let Some(slot) = canonical_slot(name) else {
+            if name.strip_prefix("slot-").is_some_and(|digits| {
+                !digits.is_empty()
+                    && !digits.starts_with('0')
+                    && digits.bytes().all(|byte| byte.is_ascii_digit())
+            }) {
+                index_overflow = true;
+            }
             return Ok(());
         };
         if let Some(next) = slot.checked_add(1) {
@@ -2226,6 +2243,11 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
             ProbeState::Unknown,
             Some("one or more slot files do not exist".to_owned()),
         )
+    } else if recorded_high.is_none() {
+        (
+            ProbeState::Unknown,
+            Some("high_water file does not exist".to_owned()),
+        )
     } else if has_busy {
         (ProbeState::Busy, None)
     } else {
@@ -2297,7 +2319,7 @@ pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
             }
         };
 
-    let pool_dir = match pool(dir) {
+    let pool_dir = match census_pool(dir) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return empty(
