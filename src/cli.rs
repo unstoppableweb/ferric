@@ -844,7 +844,8 @@ fn refuse_kache(args: &[OsString]) -> ExitCode {
 }
 
 fn report_error(error: anyhow::Error) -> ExitCode {
-    eprintln!("ferric: {error:#}");
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr().lock(), "ferric: {error:#}");
     ExitCode::from(exit::INTERNAL)
 }
 

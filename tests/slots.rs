@@ -14,7 +14,7 @@ const POOL_DIR: &str = "FERRIC_SLOTS_TEST_POOL";
 const MARKER: &str = "FERRIC_SLOTS_TEST_MARKER";
 const EVENTS: &str = "FERRIC_SLOTS_TEST_EVENTS";
 
-fn spawn_child(mode: &str, dir: &Path, marker: Option<&Path>, events: Option<&Path>) -> Child {
+fn child_command(mode: &str, dir: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().expect("test executable"));
     command
         .arg("--exact")
@@ -24,6 +24,11 @@ fn spawn_child(mode: &str, dir: &Path, marker: Option<&Path>, events: Option<&Pa
         .env(POOL_DIR, dir)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    command
+}
+
+fn spawn_child(mode: &str, dir: &Path, marker: Option<&Path>, events: Option<&Path>) -> Child {
+    let mut command = child_command(mode, dir);
     if let Some(marker) = marker {
         command.env(MARKER, marker);
     }
@@ -66,6 +71,18 @@ fn child_process() {
     let entry = Entry::current("child-test", "test");
 
     match mode.as_str() {
+        "census" => {
+            let probed = slots::read_only(&dir);
+            assert_eq!(probed.state, ferric::lease::ProbeState::Free);
+            assert_eq!(probed.claims.len(), 1);
+            assert_eq!(probed.claims[0].state, ferric::lease::ProbeState::Free);
+        }
+        "admit" => {
+            assert!(matches!(
+                slots::admit(&dir, &entry, None, true).expect("admit"),
+                slots::Admit::Owned(_)
+            ));
+        }
         "worker" => {
             let events = PathBuf::from(std::env::var_os(EVENTS).expect("events file"));
             let (_slot, file) = slots::acquire_blocking(&dir, &entry, None, &mut |_| {})
@@ -1154,34 +1171,57 @@ fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
         over_nest.detail.as_deref(),
         Some("nest directory exceeds 2048 entries")
     );
+}
 
-    // Synchronize at the stale-claim probe in nest/: admission's exclusive ledger.lock
-    // must block while read_only probes nest/ (fails if ledger_guard drops before nest/).
+#[cfg(debug_assertions)]
+#[test]
+fn admission_scans_claims_after_the_census_releases_the_ledger() {
+    let temp = TempDir::new().expect("temporary directory");
+    let temp_root = temp.path().canonicalize().expect("canonical temp");
     let nest_path = temp_root.join("nest-stale");
     slots::ensure_pool(&nest_path, 1).expect("create nest pool");
     let nest_pool_fd = ferric::fsat::Dir::open_last(&nest_path).expect("open nest pool");
     let nest_fd = nest_pool_fd
         .child(std::ffi::OsStr::new("nest"))
         .expect("open nest dir");
-    nest_fd
-        .write_atomic(std::ffi::OsStr::new("0-999999-0"), b"", false)
-        .expect("write stale claim");
-    let mut probed_claim = false;
-    let probed =
-        slots::read_only_with_nest_hook(&nest_path, std::time::Duration::from_secs(1), &mut || {
-            probed_claim = true;
-            let ledger_excl = nest_pool_fd
-                .open_file(std::ffi::OsStr::new("ledger.lock"), libc::O_RDWR)
-                .expect("open ledger.lock");
-            assert!(
-                ledger_excl.try_lock().is_err(),
-                "exclusive ledger.lock succeeded during nest/ claim probe"
-            );
-        });
-    assert!(probed_claim, "nest/ claim probe hook did not run");
-    assert_eq!(probed.state, ferric::lease::ProbeState::Free);
-    assert_eq!(probed.claims.len(), 1);
-    assert_eq!(probed.claims[0].state, ferric::lease::ProbeState::Free);
+    let name = std::ffi::OsStr::new("0-999999-0");
+    let claim = nest_fd
+        .open_file(name, libc::O_RDWR | libc::O_CREAT)
+        .expect("create claim");
+    claim.try_lock().expect("hold claim");
+
+    let mut census = child_command("census", &nest_path)
+        .env(
+            ferric::fault::PAUSE_ENV,
+            format!("census.nest-probe:{}", temp_root.display()),
+        )
+        .spawn()
+        .expect("start census");
+    wait_for(Duration::from_secs(5), || {
+        temp_root.join("census.nest-probe.reached").exists()
+    });
+    let ledger = nest_pool_fd
+        .open_file(std::ffi::OsStr::new("ledger.lock"), libc::O_RDWR)
+        .expect("open ledger.lock");
+    let blocked = ledger.try_lock();
+    drop(ledger);
+
+    let trace = temp_root.join("admission.trace");
+    let mut admission = child_command("admit", &nest_path)
+        .env(ferric::fault::TRACE_ENV, &trace)
+        .spawn()
+        .expect("start admission");
+    wait_for(Duration::from_secs(5), || {
+        fs::read_to_string(&trace).is_ok_and(|text| text.contains(" ledger.waiting\n"))
+    });
+    drop(claim);
+    write_marker(&temp_root.join("census.nest-probe.go"), "");
+    let census_status = census.wait().expect("wait for census");
+    let admission_status = admission.wait().expect("wait for admission");
+    assert!(matches!(blocked, Err(std::fs::TryLockError::WouldBlock)));
+    assert!(census_status.success());
+    assert!(admission_status.success());
+    assert!(nest_fd.stat(name).expect("stat claim").is_none());
 }
 
 #[test]
