@@ -207,6 +207,8 @@ A pass-through build, such as `cargo install <crate>` or a build with no git che
 - For `cargo install`, ferric checks `--root` or `CARGO_INSTALL_ROOT`.
 - ferric checks `CARGO_BUILD_BUILD_DIR` if there is no `--config`. It does not read a template with `{...}` anywhere in it.
 
+For a source archive extracted outside any Git checkout, ferric warns and skips the target volume check if none of these settings identifies the target directory. To check that volume, pass `--target-dir` or set `CARGO_TARGET_DIR` to the archive's target directory.
+
 ferric does not guess Cargo defaults. Examples include the workspace `target`, the `cargo install` temporary directory, and `~/.cargo`. A config file can change them with `build.target-dir` or `install.root`. If the command gives no output path, ferric logs `space.unknown` with `"reason": "output"` and does not check the floor.
 For a missing path, ferric reads the nearest existing ancestor. It climbs only past a missing path, not a path it cannot inspect. It does not measure Cargo caches (`CARGO_HOME`) or other temporary files.
 
