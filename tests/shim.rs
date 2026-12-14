@@ -15,6 +15,33 @@ use common::{FERRIC, MAX_PROCS, Sandbox, wait_until};
 use ferric::home::Pool;
 use ferric::slots;
 
+#[cfg(debug_assertions)]
+#[test]
+fn shim_names_the_lease_while_it_waits() {
+    let sandbox = Sandbox::new(1, "exit 0");
+    fs::create_dir(sandbox.root.join("ws/.git")).unwrap();
+    let target = sandbox.root.join("ws/target");
+    let id = ferric::target::target_id(&target);
+    let lease = ferric::lease::try_exclusive(&sandbox.home(), &id)
+        .unwrap()
+        .unwrap();
+    let trace = sandbox.root.join("trace");
+    let mut build = sandbox.cargo(
+        &["build", "--target-dir", "target"],
+        &[(ferric::fault::TRACE_ENV, trace.to_str().unwrap())],
+    );
+    let waited = wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(&trace).is_ok_and(|text| text.contains("lease.waiting"))
+    });
+    drop(lease);
+    let status = build.wait();
+    let stderr = build.stderr();
+    assert!(waited, "{stderr}");
+    assert_eq!(status, Some(0), "{stderr}");
+    let message = format!("ferric: waiting for the lease on {}", target.display());
+    assert!(stderr.lines().any(|line| line == message), "{stderr}");
+}
+
 #[test]
 fn capacity_one_serializes_heavy_builds() {
     let sb = Sandbox::new(

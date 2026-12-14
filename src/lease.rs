@@ -14,7 +14,7 @@
 use std::ffi::OsStr;
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -277,7 +277,7 @@ fn wait_limit() -> Duration {
     Duration::from_secs(60)
 }
 
-/// Takes the lease shared, waiting while a pruner holds it exclusive.
+/// Takes the lease shared, waiting while another process holds it exclusive.
 /// `on_wait` runs once, when the first try finds it busy. The wait polls
 /// (a pruner holds it for milliseconds to seconds), so a signal still ends
 /// the shim the usual way while it waits. The wait has a limit (60 s):
@@ -304,10 +304,7 @@ pub fn shared(home: &Home, id: &str, mut on_wait: impl FnMut()) -> io::Result<Fi
                 if std::time::Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        format!(
-                            "a prune held the lease for over {} s",
-                            wait_limit().as_secs_f32()
-                        ),
+                        format!("the lease wait reached {} s", wait_limit().as_secs_f32()),
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -412,21 +409,10 @@ fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
     let mut ancestor = abs.as_path();
     loop {
         match ancestor.canonicalize() {
-            Ok(canonical) => {
+            Ok(mut canonical) => {
                 let suffix = abs.strip_prefix(ancestor).unwrap_or_else(|_| Path::new(""));
-                let mut normal_parts = Vec::new();
-                for component in suffix.components() {
-                    match component {
-                        Component::Normal(name) => normal_parts.push(name),
-                        _ => {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "path has `.` or `..` in a missing component",
-                            ));
-                        }
-                    }
-                }
-                if let Some(&first) = normal_parts.first() {
+                let parts = crate::layout::missing_parts(suffix)?;
+                if let Some(&first) = parts.first() {
                     let parent_dir = crate::fsat::Dir::open(&canonical)?;
                     match parent_dir.stat(first)? {
                         Some(stat) if stat.is_link => {
@@ -441,11 +427,8 @@ fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
                         None => {}
                     }
                 }
-                let mut normalized = canonical;
-                for name in normal_parts {
-                    normalized.push(name);
-                }
-                return Ok(normalized);
+                canonical.extend(parts);
+                return Ok(canonical);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 ancestor = ancestor.parent().ok_or_else(|| {

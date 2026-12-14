@@ -154,6 +154,15 @@ fn say(line: impl std::fmt::Display) {
     eprintln!("ferric: {line}");
 }
 
+fn shared_lease(home: &Home, id: &str, target: &Path) -> std::io::Result<File> {
+    crate::lease::shared(home, id, || {
+        say(format_args!(
+            "waiting for the lease on {}",
+            target.display()
+        ));
+    })
+}
+
 /// Replaces or appends `key` in `env`, keeping order.
 fn set_env(env: &mut Vec<(OsString, OsString)>, key: &str, value: impl Into<OsString>) {
     let value = value.into();
@@ -628,23 +637,14 @@ pub fn run_with(
                 drop(std::mem::take(&mut locks));
                 continue;
             }
-            // The lease, last: shared, waiting only while a pruner works on
-            // this target (renames and cheap checks). Then revalidate: a
+            // Take the shared lease last. Then revalidate: a
             // target pruned since admission began is now new and cold, so
             // release everything and admit it again from the start.
             if let (Some((layout, checked)), Some((generation, ids))) =
                 (&checked_target, before_prune)
             {
-                let lease = match crate::lease::shared(&home, &checked.id, || {
-                    say(format_args!(
-                        "waiting for a prune of {} to finish",
-                        layout.target.display()
-                    ));
-                }) {
+                let lease = match shared_lease(&home, &checked.id, &layout.target) {
                     Ok(lease) => lease,
-                    // A pruner held it past the limit (stopped, or stuck):
-                    // give the slots back, so other builds can run, and
-                    // admit this one again from the start.
                     Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                         drop(std::mem::take(&mut locks));
                         say(format_args!(
@@ -911,7 +911,7 @@ pub fn run_with(
     // The holder has let the lease go with the slots: a pruner may hold it
     // now, between its registry writes. Take it shared again for this one.
     if let Some((layout, checked, command, mode)) = after
-        && let Err(error) = crate::lease::shared(&home, &checked.id, || {}).and_then(|_lease| {
+        && let Err(error) = shared_lease(&home, &checked.id, &layout.target).and_then(|_lease| {
             target::record(&home, &layout, &checked, &command, kache_on, identity, mode)
         })
     {
