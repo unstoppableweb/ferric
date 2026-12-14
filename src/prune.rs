@@ -7749,7 +7749,6 @@ fn finish_one(
                 kept.add(item.3, None, "the trim aside can't be measured");
                 rejected.push(item);
             }
-            let mut lock_work = Work::new(locked_work_limit());
             // The target root and the directories reached through it are checked
             // before a copy is deleted and before the record is cleared.
             // Every observation is checked together: the open parent of each
@@ -7808,7 +7807,7 @@ fn finish_one(
                 // A test pause point.
                 crate::fault::pause("prune.recovery-lock-probe");
                 match &lock_root {
-                    Ok(root) => cargo_lock_probe(root, &mut lock_work),
+                    Ok(root) => cargo_lock_probe(root, &mut work),
                     // The target is not there: no lock to probe.
                     Err(error) if error.kind() == io::ErrorKind::NotFound && found.is_empty() => {
                         Ok(false)
@@ -7890,20 +7889,9 @@ fn finish_one(
                             .zip(&copies)
                             .map(|(&i, copy)| (&found[i].0, copy, found[i].2))
                             .collect();
-                        if let Err(reason) = verify_claimed_markers(&check, &mut lock_work) {
+                        if let Err(reason) = verify_claimed_markers(&check, &mut work) {
                             for (&i, copy) in claim_indices.iter().zip(&copies) {
                                 kept.add(&copy.path, size_of(found[i].3, found[i].2), reason);
-                                crate::events::emit(
-                                    home,
-                                    "prune.action",
-                                    serde_json::json!({
-                                        "target": entry.target.display().to_string(),
-                                        "action": "finish",
-                                        "path": copy.path.display().to_string(),
-                                        "bytes": 0,
-                                        "result": Outcome::Skipped { reason: reason.to_owned() },
-                                    }),
-                                );
                             }
                             drop((kache, lease));
                             kept.emit(home, &entry.target);

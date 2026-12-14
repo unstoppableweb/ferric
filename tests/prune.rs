@@ -4933,6 +4933,7 @@ fn trim_recovery_marker_in_second_claimed_copy_reports_marker_veto_and_keeps_bot
     );
     assert_eq!(trim_item_event(&lab, &c0)["action"], "finish");
     assert_eq!(trim_item_event(&lab, &c1)["action"], "finish");
+    assert_eq!(events(&lab, "prune.action"), 2);
 }
 
 #[test]
@@ -4942,27 +4943,52 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
     let target = lab.target(0);
     let dir = target.join("debug/incremental/w-0");
     fs::create_dir_all(dir.join("s")).unwrap();
-    fs::write(dir.join("s/f"), b"data").unwrap();
+    for n in 0..40 {
+        fs::write(dir.join(format!("s/e{n}")), b"x").unwrap();
+    }
     age(&dir, 30);
-    let p = lab.sb.root.join("pauses-post-claim-budget");
-    fs::create_dir(&p).unwrap();
-    let spec = format!("prune.claim-renamed:{}", p.display());
     let env = [
-        ("FERRIC_TEST_PAUSE", spec.as_str()),
+        ("FERRIC_TEST_WORK_LIMIT", "155"),
+        ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+    ];
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report = prune_out(&lab);
+    let claimed = claimed_path(&lab, &target);
+    assert!(
+        claimed.is_dir() && report.contains("ferric target marker"),
+        "{report}"
+    );
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
+}
+
+#[test]
+fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, _) = one_copy_record(&lab);
+    for n in 0..60 {
+        fs::write(aside.join(format!("nested/e{n}")), b"x").unwrap();
+    }
+    let env = [
         ("FERRIC_TEST_WORK_LIMIT", "100"),
         ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
     ];
     let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
-    assert!(reached(&p, "prune.claim-renamed"));
-    let claimed = claimed_path(&lab, &target);
-    for n in 0..120 {
-        fs::write(claimed.join(format!("s/e{n}")), b"x").unwrap();
-    }
-    go(&p, "prune.claim-renamed");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let report = prune_out(&lab);
-    assert!(claimed.is_dir() && report.contains("ferric target marker"));
-    assert!(pending_of(&lab, &target).is_some());
+    let claimed = claimed_path(&lab, &target);
+    assert!(
+        claimed.is_dir() && report.contains("ferric target marker"),
+        "{report}"
+    );
+    assert!(matches!(
+        pending_of(&lab, &target),
+        Some(ferric::target::Pending::Claiming { .. })
+    ));
 }
 
 #[test]
