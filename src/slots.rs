@@ -1945,6 +1945,11 @@ fn census_pool(dir: &Path) -> io::Result<Dir> {
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
         return pool(dir);
     };
+    if parent.ends_with("slots")
+        && let Some(home) = parent.parent()
+    {
+        crate::lease::open_census_parent(home)?;
+    }
     crate::lease::open_census_parent(parent)?.child_owned(name)
 }
 

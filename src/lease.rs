@@ -395,7 +395,7 @@ pub fn try_exclusive_briefly(home: &Home, id: &str) -> io::Result<Option<File>> 
 
 /// Resolves `requested` without creating files. If the final path does not
 /// exist, resolves the nearest existing ancestor and joins the plain suffix.
-fn resolve_census_path(requested: &Path) -> io::Result<PathBuf> {
+fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
     let abs = if requested.is_absolute() {
         requested.to_path_buf()
     } else {
@@ -441,7 +441,28 @@ fn resolve_census_path(requested: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn open_census_parent(path: &Path) -> io::Result<crate::fsat::Dir> {
-    crate::fsat::Dir::open(&resolve_census_path(path)?)
+    let path = if path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        path
+    };
+    match path.canonicalize() {
+        Ok(root) => crate::fsat::Dir::open(&root),
+        Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+            for ancestor in path.components().as_path().ancestors() {
+                match ancestor.symlink_metadata() {
+                    Ok(meta) if meta.is_symlink() && !ancestor.try_exists()? => {
+                        return Err(io::Error::other("path contains an unresolved symlink"));
+                    }
+                    Ok(_) => break,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(missing)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Probes the lease file for `id` without creating directories or files.
@@ -645,7 +666,7 @@ fn check_unmapped_active_leases(
 /// does not identify holders, and does not authorize deletion.
 #[must_use]
 pub fn probe_path(home: &Home, requested: &Path) -> LeaseProbe {
-    let resolved = match resolve_census_path(requested) {
+    let resolved = match resolve_target_path(requested) {
         Ok(path) => path,
         Err(error) => {
             return LeaseProbe {

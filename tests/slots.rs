@@ -1591,8 +1591,7 @@ fn census_reports_dangling_slots_parent() {
     assert!(!path.exists());
 }
 
-#[test]
-fn census_reports_unreadable_home() {
+fn search_only(parent: &Path, directory: &Path) -> (impl Drop, impl Fn() -> Command) {
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::process::CommandExt as _;
 
@@ -1603,29 +1602,73 @@ fn census_reports_unreadable_home() {
         }
     }
 
-    let temp = TempDir::new().unwrap();
-    let home = temp.path().join("home");
-    fs::create_dir(&home).unwrap();
-    let metadata = home.metadata().unwrap();
-    let _restore = Restore(home.clone(), metadata.permissions());
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o111)).unwrap();
+    let metadata = directory.metadata().unwrap();
+    let restore = Restore(directory.to_path_buf(), metadata.permissions());
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o111)).unwrap();
     let root = metadata.uid() == 0;
     let mut binary = ferric_bin();
     if root {
-        binary = temp.path().join("ferric");
+        binary = parent.join("ferric");
         fs::copy(ferric_bin(), &binary).unwrap();
-        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    check_home(
-        || {
-            let mut command = Command::new(&binary);
-            command.env("FERRIC_HOME", &home);
-            if root {
-                command.uid(65534);
-            }
-            command
-        },
-        temp.path(),
-        "Permission denied",
-    );
+    (restore, move || {
+        let mut command = Command::new(&binary);
+        command.env("FERRIC_HOME", directory);
+        if root {
+            command.uid(65534);
+        }
+        command
+    })
+}
+
+#[test]
+fn census_reports_unreadable_home() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().join("home");
+    fs::create_dir(&home).unwrap();
+    let linked = temp.path().join("linked");
+    fs::create_dir(&linked).unwrap();
+    slots::ensure_pool(&linked.join("build"), 1).unwrap();
+    std::os::unix::fs::symlink(&linked, home.join("slots")).unwrap();
+    let output = Command::new(ferric_bin())
+        .env("FERRIC_HOME", &home)
+        .args(["slots", "--read-only", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let pools: Vec<slots::ReadOnlyPool> = serde_json::from_slice(&output.stdout).unwrap();
+    let build = pools.iter().find(|pool| pool.pool == "build").unwrap();
+    assert_eq!(build.state, ferric::lease::ProbeState::Free);
+
+    let (_restore, command) = search_only(temp.path(), &home);
+    check_home(command, temp.path(), "Permission denied");
+}
+
+#[test]
+fn census_reports_absent_home_below_search_only_parent() {
+    let temp = TempDir::new().unwrap();
+    let parent = temp.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let (_restore, command) = search_only(temp.path(), &parent);
+    let home = parent.join("missing");
+    let probe = |cmd: &mut Command| {
+        let output = cmd
+            .env("FERRIC_HOME", &home)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    for args in [&["leases"][..], &["targets", "lease"]] {
+        let report = probe(command().args(args).arg(temp.path()));
+        assert_eq!(report["state"], "no_record");
+        assert_eq!(report["exact_state"], "no_record");
+    }
+    let report = probe(command().args(["slots", "--read-only"]));
+    let pools = report.as_array().unwrap();
+    assert_eq!(pools.len(), 3);
+    assert!(pools.iter().all(|pool| pool["state"] == "no_record"));
+    assert!(!home.exists());
 }
