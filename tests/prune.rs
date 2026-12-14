@@ -4745,13 +4745,26 @@ fn trim_recovery_keeps_claiming_when_retained_restore_fails() {
     assert!(!aside_ok.exists(), "{report}");
     assert!(aside_kept.is_dir(), "{report}");
     assert!(
-        report.contains("recovery skips the removal claim"),
+        report.contains("recovery checks the trim claim"),
         "{report}"
     );
     assert!(matches!(
         pending_of(&lab, &target),
         Some(ferric::target::Pending::Claiming { .. })
     ));
+    let kept_ids = ferric::target::ids(&aside_kept);
+    fs::rename(&aside_kept, lab.sb.root.join("kept")).unwrap();
+    let outcome = finish_leftovers_after_the_lock(&lab);
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("Unclaimed asides remain")),
+        "{outcome:?}"
+    );
+    let Some(ferric::target::Pending::Trimming { items, ids }) = pending_of(&lab, &target) else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].1, aside_kept);
+    assert_eq!(ids, [kept_ids]);
 }
 
 #[test]
@@ -4948,6 +4961,16 @@ fn trim_recovery_marker_in_second_claimed_copy_reports_marker_veto_and_keeps_bot
     assert_eq!(trim_item_event(&lab, &c0)["action"], "finish");
     assert_eq!(trim_item_event(&lab, &c1)["action"], "finish");
     assert_eq!(events(&lab, "prune.action"), 2);
+    let record = pending_of(&lab, &target);
+    fs::rename(c0.parent().unwrap(), lab.sb.root.join("gone")).unwrap();
+    fs::remove_file(c1.join("s").join(ferric::target::MARKER)).unwrap();
+    let outcome = finish_leftovers_after_the_lock(&lab);
+    assert_eq!(fs::read(c1.join("s/f")).unwrap(), b"data");
+    assert_eq!(pending_of(&lab, &target), record);
+    assert!(
+        matches!(outcome, Outcome::Skipped { reason } if reason.contains("some paths remain")
+        && reason.contains(&c1.display().to_string()) && !reason.contains(&c0.display().to_string()))
+    );
 }
 
 #[test]
@@ -4986,8 +5009,9 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
         &[("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")],
     );
     assert_eq!(retry.wait(), Some(0), "{}", retry.stderr());
-    assert!(!claimed.exists(), "{}", prune_out(&lab));
-    assert_eq!(pending_of(&lab, &target), None, "{}", prune_out(&lab));
+    assert!(claimed.is_dir(), "{}", prune_out(&lab));
+    assert!(prune_out(&lab).contains("removal claim held"));
+    assert_eq!(events(&lab, "prune.gc"), 0);
 }
 
 #[test]
@@ -5062,6 +5086,21 @@ fn trim_claim_recovery_clears_absent_claim_and_refuses_replaced_parent() {
     assert!(pending_of(&lab, &target).is_some(), "{}", prune_out(&lab));
     fs::remove_dir(&inc).unwrap();
     fs::rename(&orig, &inc).unwrap();
+    let Some(ferric::target::Pending::Claiming { claims, .. }) = &saved.pending else {
+        panic!("expected trim claim");
+    };
+    let aside = &claims[0].aside;
+    let point = "prune.recovery-record-clear";
+    let spec = format!("{point}:{}", p.display());
+    let mut race = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&p, point));
+    fs::write(aside, b"keep").unwrap();
+    go(&p, point);
+    assert_eq!(race.wait(), Some(0), "{}", race.stderr());
+    assert_eq!(pending_of(&lab, &target), saved.pending);
+    assert!(prune_out(&lab).contains("removal claim held"));
+    assert_eq!(fs::read(aside).unwrap(), b"keep");
+    fs::remove_file(aside).unwrap();
     let mut cleared = prune_cli(
         &lab,
         "live",
@@ -5117,7 +5156,8 @@ fn ordinary_trim_restores_trimming_when_an_earlier_aside_was_refused() {
 }
 
 #[test]
-fn trim_claim_recovery_refuses_marker_replaced_claim_dir_and_paced_then_finishes() {
+fn trim_claim_recovery_holds_survivors_and_accepts_only_verified_empty_directories() {
+    use std::os::unix::fs::PermissionsExt as _;
     let lab = lab(1);
     lab.build(0);
     let target = lab.target(0);
@@ -5145,7 +5185,6 @@ fn trim_claim_recovery_refuses_marker_replaced_claim_dir_and_paced_then_finishes
     go(&p, "prune.claim-renamed");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     assert!(claimed.is_dir());
-    // Recovery refuses while marker is present and reports held-claim text.
     let fault = [("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")];
     let mut rec_m = prune_cli(&lab, "live", &["--apply"], &fault);
     assert_eq!(rec_m.wait(), Some(0), "{}", rec_m.stderr());
@@ -5153,7 +5192,9 @@ fn trim_claim_recovery_refuses_marker_replaced_claim_dir_and_paced_then_finishes
     assert!(
         claimed.is_dir()
             && rm_out.contains("removal claim held")
-            && rm_out.contains("ferric target marker")
+            && rm_out.contains("recovery does not delete claimed copies")
+            && rm_out.contains("Do not delete or move these paths by hand")
+            && !rm_out.contains("ferric target marker")
             && rm_out.contains(&claimed.display().to_string()),
         "{rm_out}"
     );
@@ -5161,24 +5202,49 @@ fn trim_claim_recovery_refuses_marker_replaced_claim_dir_and_paced_then_finishes
     // Paced recovery skips ordinary trim claims and changes nothing.
     let _ = sweep_cli(&lab, &[]);
     assert!(claimed.is_dir() && pending_of(&lab, &target).is_some());
-    // Replaced claim directory (claim_ids mismatch) is refused even with the same entry inside.
+    let record = pending_of(&lab, &target);
+    let Some(ferric::target::Pending::Claiming { claims, .. }) = &record else {
+        panic!("{rm_out}");
+    };
+    let claim = &claims[0];
+    let held = |path: &Path| {
+        let outcome = finish_leftovers_after_the_lock(&lab);
+        assert_eq!(pending_of(&lab, &target), record, "{outcome:?}");
+        assert!(
+            matches!(&outcome, Outcome::Skipped { reason } if reason.contains(&path.display().to_string())),
+            "{outcome:?}"
+        );
+    };
+    held(&claimed);
     let orig_cd = claim_dir.with_extension("orig");
     fs::rename(&claim_dir, &orig_cd).unwrap();
     fs::create_dir(&claim_dir).unwrap();
-    fs::rename(orig_cd.join("copy"), &claimed).unwrap();
-    let mut rec_r = prune_cli(&lab, "live", &["--apply"], &fault);
-    assert_eq!(rec_r.wait(), Some(0), "{}", rec_r.stderr());
-    assert!(claimed.is_dir() && pending_of(&lab, &target).is_some());
-    fs::rename(&claimed, orig_cd.join("copy")).unwrap();
+    held(&claim_dir);
     fs::remove_dir(&claim_dir).unwrap();
     fs::rename(&orig_cd, &claim_dir).unwrap();
-    // Unpaced recovery finishes the verified surviving claim, counts bytes, and clears.
-    let mut rec_ok = prune_cli(&lab, "live", &["--apply"], &fault);
-    assert_eq!(rec_ok.wait(), Some(0), "{}", rec_ok.stderr());
-    let ok_json: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
-    assert!(!claimed.exists() && !claim_dir.exists(), "{ok_json}");
-    assert!(ok_json["leftovers"][0]["outcome"]["bytes"].as_u64() > Some(0));
-    assert_eq!(pending_of(&lab, &target), None, "{ok_json}");
+    let private_copy = claim_dir.join(claim.copy_rm.as_ref().unwrap());
+    fs::rename(&claimed, &private_copy).unwrap();
+    held(&private_copy);
+    fs::rename(&private_copy, &claim.aside).unwrap();
+    held(&claim.aside);
+    fs::rename(&claim.aside, lab.sb.root.join("removed")).unwrap();
+    let private_dir = claim_dir.with_file_name(claim.dir_rm.as_ref().unwrap());
+    fs::rename(&claim_dir, &private_dir).unwrap();
+    held(&private_dir);
+    fs::rename(&private_dir, &claim_dir).unwrap();
+    fs::set_permissions(&claim_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    held(&claim_dir);
+    fs::set_permissions(&claim_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(claim_dir.join("extra"), b"data").unwrap();
+    held(&claim_dir);
+    fs::remove_file(claim_dir.join("extra")).unwrap();
+    let cleared = finish_leftovers_after_the_lock(&lab);
+    assert!(
+        matches!(&cleared, Outcome::Skipped { reason } if reason.contains("Trim claim cleared")),
+        "{cleared:?}"
+    );
+    assert!(claim_dir.is_dir());
+    assert_eq!(pending_of(&lab, &target), None);
 }
 
 #[test]
@@ -5776,7 +5842,6 @@ fn a_permission_error_never_clears_a_leftover_record() {
 fn a_trim_item_deleted_partway_still_runs_kache_gc() {
     // An injected failure right after a confirmed unlink: the trim deletes
     // part of its item and fails. Something was freed, so `kache gc` runs.
-    // The same for the recovery of a trim record.
     let lab = lab(1);
     lab.build(0);
     let t = lab.target(0);
@@ -5800,17 +5865,14 @@ fn a_trim_item_deleted_partway_still_runs_kache_gc() {
         action["bytes"].as_u64().is_some_and(|bytes| bytes > 0),
         "{action}"
     );
-    // The trim record stays (an aside was left): the next pass recovers it,
-    // and fails the same way, partway.
-    let home = lab.sb.home();
-    assert!(
-        ferric::target::entry(&home, &lab.id(&t))
-            .unwrap()
-            .pending
-            .is_some()
-    );
+    let record = pending_of(&lab, &t);
+    let copy = claimed_path(&lab, &t);
+    let survivor = fs::read_dir(&copy).unwrap().next().unwrap().unwrap().path();
     let mut again = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_FAULT", faults)]);
     assert_eq!(again.wait(), Some(0), "{}", again.stderr());
+    assert_eq!(fs::read(survivor).unwrap(), b"x");
+    assert_eq!(pending_of(&lab, &t), record);
+    assert!(prune_out(&lab).contains("removal claim held"));
     assert!(
         prune_out(&lab).contains("\"result\": \"skipped\""),
         "{}",
@@ -14354,7 +14416,7 @@ fn the_clear_after_a_finished_trim_is_read_back_and_a_failure_is_reported() {
     assert!(!old.exists(), "the copy was not deleted: {report}");
     assert!(report.contains("could not be cleared"), "{report}");
     assert!(
-        report.contains("recovery skips the removal claim"),
+        report.contains("recovery checks the trim claim"),
         "{report}"
     );
     assert!(
@@ -14507,8 +14569,8 @@ fn a_trim_reports_recovery_when_a_parent_sync_fails() {
     assert_eq!(
         outcome["error"],
         "the copies were deleted, but a parent directory could not be synced after deletion; the \
-         removal claim may remain, and recovery leaves it. recovery skips the removal claim and \
-         no supported tool resolves it yet; do not delete or move its paths by hand",
+         removal claim may remain. Unpaced recovery checks the trim claim and leaves surviving \
+         copies in place; do not delete or move its paths by hand",
         "{report}"
     );
     assert!(!old.exists());
@@ -14819,7 +14881,10 @@ fn a_clear_after_a_finished_trim_that_cannot_be_read_back_promises_nothing() {
     assert!(report.contains("can't be read back"), "{report}");
     assert!(!report.contains("a later pass finishes"), "{report}");
     assert!(
-        report.contains("no supported tool resolves it yet"),
+        report.contains(
+            "Unpaced recovery checks the trim claim and leaves surviving copies in place; \
+             do not delete or move its paths by hand"
+        ),
         "{report}"
     );
     assert!(!report.contains("targets forget"), "{report}");

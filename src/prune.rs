@@ -5026,6 +5026,18 @@ fn clear_pending(
 const CLAIM_HOLD_NOTE: &str = "recovery skips the removal claim and no supported tool resolves it \
     yet; do not delete or move its paths by hand";
 
+const TRIM_CLAIM_NOTE: &str = "Unpaced recovery checks the trim claim and leaves surviving \
+    copies in place; do not delete or move its paths by hand";
+
+fn claim_note(pending: &Pending) -> &'static str {
+    match pending {
+        Pending::Claiming { previous, .. } if matches!(**previous, Pending::Trimming { .. }) => {
+            TRIM_CLAIM_NOTE
+        }
+        _ => CLAIM_HOLD_NOTE,
+    }
+}
+
 enum ClearFailure {
     LeaseUnavailable,
     LeaseBusy,
@@ -5036,7 +5048,8 @@ enum ClearFailure {
 impl ClearFailure {
     fn note(self, pending: &Pending) -> String {
         let sweeping = matches!(pending, Pending::Sweeping { .. });
-        let recovery = if sweeping || matches!(pending, Pending::Claiming { .. }) {
+        let whole = matches!(pending, Pending::Claiming { previous, .. } if matches!(**previous, Pending::Deleting { .. }));
+        let recovery = if sweeping || whole {
             "leaves it"
         } else {
             "checks it again"
@@ -5057,9 +5070,13 @@ impl ClearFailure {
                 "a parent directory could not be synced after deletion; the sweeping record may \
                  remain, and recovery leaves it. {CLEAR_DOC}"
             ),
-            Self::ParentSyncFailed if matches!(pending, Pending::Claiming { .. }) => format!(
+            Self::ParentSyncFailed if whole => format!(
                 "a parent directory could not be synced after deletion; the removal claim may \
                  remain, and recovery leaves it. {CLEAR_DOC}"
+            ),
+            Self::ParentSyncFailed if matches!(pending, Pending::Claiming { .. }) => format!(
+                "a parent directory could not be synced after deletion; the removal claim may \
+                 remain. {CLEAR_DOC}"
             ),
             Self::ParentSyncFailed => format!(
                 "a parent directory could not be synced after deletion; the trimming record may \
@@ -5067,7 +5084,7 @@ impl ClearFailure {
             ),
         };
         if matches!(pending, Pending::Claiming { .. }) {
-            note.replace(CLEAR_DOC, CLAIM_HOLD_NOTE)
+            note.replace(CLEAR_DOC, claim_note(pending))
         } else {
             note
         }
@@ -5143,7 +5160,7 @@ fn update_record(
                 "a later pass finishes it (its asides are gone)".to_owned()
             }
             Some(Pending::Sweeping { .. }) => sweeping_clear_note(&before.target),
-            Some(Pending::Claiming { .. }) => CLAIM_HOLD_NOTE.to_owned(),
+            Some(claim @ Pending::Claiming { .. }) => claim_note(claim).to_owned(),
             _ => format!("to clear it, {hint}"),
         };
         let verb = if is_update { "updated" } else { "cleared" };
@@ -5210,7 +5227,8 @@ fn update_record(
                     // Not read back: nothing is promised.
                     _ if matches!(before.pending, Some(Pending::Claiming { .. })) => format!(
                         "the registry could not be read back, so a removal claim may remain; \
-                         {CLAIM_HOLD_NOTE}"
+                         {}",
+                        of_record(&before)
                     ),
                     _ => format!(
                         "the registry could not be read back, so a record may remain; a person \
@@ -5294,7 +5312,7 @@ fn remove_claim_dir(worktree: &Path, copy: &ClaimedCopy) -> io::Result<()> {
 
 const MARKER_VETO: &str = "a claimed copy holds a ferric target marker or can't be checked";
 const WORK_LIMIT_RETRY: &str =
-    "work limit reached during post-claim verification; a later pass retries it";
+    "work limit reached during post-claim verification; a later pass checks the claim";
 
 enum ClaimVerifyErr {
     MarkerOrRead,
@@ -5335,7 +5353,7 @@ fn held_claim_message(reason: &str, copies: &[ClaimedCopy]) -> String {
         .map(|c| c.path.display().to_string())
         .collect();
     format!(
-        "removal claim held: {reason}; {} claimed copies stay aside ({}); {CLAIM_HOLD_NOTE}",
+        "removal claim held: {reason}; {} claimed copies stay aside ({}); {TRIM_CLAIM_NOTE}",
         copies.len(),
         paths.join(", ")
     )
@@ -7243,6 +7261,7 @@ fn finish_one(
     let requires_complete_measurement = matches!(pending, Pending::Trimming { .. });
     let sizes: Vec<MeasuredPath> = paths
         .iter()
+        .filter(|_| !matches!(pending, Pending::Claiming { .. }))
         .filter(|p| exists_no_follow(p))
         .map(|p| {
             // (Debug builds, the contract tests: no copy can be measured.)
@@ -8163,7 +8182,7 @@ fn finish_one(
                         .map(|&i| found[i].3)
                         .chain(absent_asides.iter().copied())
                         .collect();
-                    if let Some(retained) = retained_trimming(items, ids, &skip_asides, false) {
+                    if let Some(retained) = retained_trimming(items, ids, &skip_asides) {
                         let note = if let Some(failed) = sync_parents() {
                             Some(format!("a directory could not be synced: {failed}"))
                         } else {
@@ -8225,142 +8244,113 @@ fn finish_one(
                     reason: "a removal claim stays for a person to reconcile".to_owned(),
                 };
             };
-            let skip = |reason: String| Outcome::Skipped { reason };
-            // Paced recovery never finishes ordinary trim records.
-            if pacer.limited() {
-                return skip("paced recovery skips ordinary trim removal claims".into());
-            }
-            let mut work = Work::new(locked_work_limit());
-            // Fail closed if Cargo holds a `.cargo-lock` or the target cannot be opened.
-            match crate::fsat::Dir::open(&entry.target).map_or_else(
-                |e| {
-                    (e.kind() == io::ErrorKind::NotFound)
-                        .then_some(false)
-                        .ok_or(e)
-                },
-                |r| cargo_lock_probe(&r, &mut work),
-            ) {
-                Ok(false) => {}
-                Ok(true) => return skip("a cargo holds a .cargo-lock".into()),
-                Err(e) => return skip(format!("a .cargo-lock can't be checked: {e}")),
-            }
-            // Absence requires claim dir, aside, and private dir name all missing in verified parent.
-            let absent_in = |p: &crate::fsat::Dir, c: &target::RemovalClaim, dn: &OsStr| {
-                matches!(p.ids(dn), Ok(None))
-                    && c.aside
-                        .file_name()
-                        .is_some_and(|an| matches!(p.ids(an), Ok(None)))
-                    && c.dir_rm
-                        .as_deref()
-                        .is_none_or(|r| matches!(p.ids(OsStr::new(r)), Ok(None)))
-            };
-            // Verify parent identity by descriptor before checking absence or opening the claim dir.
-            fn open_claim(c: &target::RemovalClaim) -> Option<(&Path, &OsStr, crate::fsat::Dir)> {
-                let (pp, dn) = c
-                    .aside
-                    .parent()
-                    .zip(c.claimed.parent().and_then(Path::file_name))?;
-                Some((pp, dn, open_verified_parent(pp, c.parent_ids).ok()?))
-            }
-            let (mut present, mut gone, mut unverified) = (Vec::new(), Vec::new(), 0usize);
-            for c in claims {
-                let Some((pp, dn, parent)) = open_claim(c) else {
-                    unverified += 1;
-                    continue;
-                };
-                if absent_in(&parent, c, dn) {
-                    gone.push(parent);
-                    continue;
+            let check = || {
+                if claims.is_empty() {
+                    return Some("The trim claim has no recorded paths.".to_owned());
                 }
-                let cc = c
-                    .copy_rm
-                    .as_deref()
-                    .zip(c.dir_rm.as_deref())
-                    .map(|(cr, dr)| ClaimedCopy {
-                        dir_name: dn.into(),
-                        parent_ids: c.parent_ids,
-                        claim_ids: c.claim_ids,
-                        copy_rm: cr.into(),
-                        dir_rm: dr.into(),
-                        path: c.claimed.clone(),
-                        dir_copy: None,
-                    });
-                if let Some(cc) =
-                    cc.filter(|cc| matches!(open_claimed_dir(&parent, cc), Ok(Some(_))))
-                {
-                    present.push((parent, pp, cc, c));
+                let held: Vec<_> = claims.iter().filter_map(trim_claim_hold).collect();
+                if held.is_empty() {
+                    return None;
+                }
+                let reason = if held.len() < claims.len() {
+                    "some paths remain"
                 } else {
-                    unverified += 1;
-                }
-            }
-            // Refuse deletion if any live process references a surviving claimed copy.
-            let roots = scan_roots(present.iter().map(|(_, _, _, c)| c.claimed.as_path()));
-            match in_use(&roots, false) {
-                Ok(None) => {}
-                Ok(Some(why)) => return skip(why),
-                Err(e) => return skip(format!("processes can't be scanned: {e}")),
-            }
-            // Re-verify markers across all surviving claims under locks within one shared work budget.
-            let check: Vec<_> = present.iter().map(|(p, _, cc, c)| (p, cc, c.ids)).collect();
-            if let Err(err) = verify_claimed_markers(&check, &mut work) {
-                let copies: Vec<_> = present.into_iter().map(|(_, _, cc, _)| cc).collect();
-                drop((kache, lease));
-                return skip(match err {
-                    ClaimVerifyErr::BudgetExhausted => WORK_LIMIT_RETRY.into(),
-                    ClaimVerifyErr::MarkerOrRead => held_claim_message(MARKER_VETO, &copies),
-                });
-            }
-            drop((kache, lease));
-            let (mut freed, mut errors) = (0u64, Vec::new());
-            for (parent, pp, cc, c) in &present {
-                match remove_claimed_copy(parent, pp, cc, c.ids, pacer) {
-                    Ok(Ok(crate::fsat::Removal::Removed)) => {
-                        freed += size_of(&c.claimed, c.ids).unwrap_or(0)
-                    }
-                    Ok(Ok(crate::fsat::Removal::AlreadyAbsent)) => {
-                        errors.push("claim absent".into())
-                    }
-                    Ok(Err(e)) => errors.push(format!("delete {}: {e}", c.claimed.display())),
-                    Err((_, why)) => errors.push(why.into()),
-                }
-            }
-            // Sync every touched parent and re-verify absence under the exclusive clear/restore lease.
-            let synced = present.iter().all(|(p, _, _, _)| p.sync().is_ok())
-                && gone.iter().all(|p| p.sync().is_ok());
-            let all_gone = || {
-                claims
-                    .iter()
-                    .all(|c| open_claim(c).is_some_and(|(_, dn, p)| absent_in(&p, c, dn)))
-            };
-            if unverified == 0 && errors.is_empty() && synced && all_gone() {
-                let claimed: std::collections::HashSet<&Path> =
-                    claims.iter().map(|c| c.aside.as_path()).collect();
-                let next = retained_trimming(prev_items, prev_ids, &claimed, true);
-                let note = update_record(home, &entry.id, |p| *p == *pending && all_gone(), next)
-                    .unwrap_or_else(|f| Some(f.note(pending)));
-                return match note {
-                    None => Outcome::Done { bytes: freed },
-                    Some(error) if freed > 0 => Outcome::Partial {
-                        bytes: freed,
-                        error,
-                    },
-                    Some(error) => Outcome::Failed { error },
+                    "recovery does not delete claimed copies"
                 };
+                Some(format!(
+                    "removal claim held: {reason}. {}. Do not delete or move these paths by hand.",
+                    held.join(", ")
+                ))
+            };
+            if let Some(reason) = check() {
+                return Outcome::Skipped { reason };
             }
-            errors.extend((!synced).then(|| "a parent directory could not be synced".into()));
-            errors.extend(
-                (unverified > 0).then(|| format!("{unverified} claims could not be verified")),
-            );
-            let error = errors.join("; ");
-            if freed > 0 {
-                Outcome::Partial {
-                    bytes: freed,
-                    error,
-                }
+            let claimed = claims.iter().map(|claim| claim.aside.as_path()).collect();
+            let next = retained_trimming(prev_items, prev_ids, &claimed);
+            let message = if next.is_some() {
+                "Unclaimed asides remain for a later trim. No data deleted."
             } else {
-                skip(error)
+                "Trim claim cleared. No data deleted."
+            };
+            drop((kache, lease));
+            crate::fault::pause("prune.recovery-record-clear");
+            let refused = std::cell::Cell::new(Some("The trim claim changed.".to_owned()));
+            let matches = |record: &Pending| {
+                if record != pending {
+                    return false;
+                }
+                let reason = check();
+                let clear = reason.is_none();
+                refused.set(reason);
+                clear
+            };
+            match update_record(home, &entry.id, matches, next) {
+                Ok(None) => Outcome::Skipped {
+                    reason: refused.take().unwrap_or_else(|| message.to_owned()),
+                },
+                Ok(Some(error)) => Outcome::Failed { error },
+                Err(failure) => Outcome::Failed {
+                    error: failure.note(pending),
+                },
             }
         }
+    }
+}
+
+fn trim_claim_hold(claim: &RemovalClaim) -> Option<String> {
+    let inspect = || -> io::Result<Vec<String>> {
+        let invalid = || io::Error::other("Cannot verify the recorded directory");
+        let root = claim.aside.parent().ok_or_else(invalid)?;
+        let path = claim.claimed.parent().ok_or_else(invalid)?;
+        let name = path.file_name().ok_or_else(invalid)?;
+        if path.parent() != Some(root) || claim.claimed != path.join(CLAIM_ENTRY) {
+            return Err(invalid());
+        }
+        let parent = open_verified_parent(root, claim.parent_ids).map_err(|_| invalid())?;
+        let mut paths = Vec::new();
+        let aside = claim.aside.file_name().ok_or_else(invalid)?;
+        let private = claim.dir_rm.as_deref().ok_or_else(invalid)?;
+        let copy = claim.copy_rm.as_deref().ok_or_else(invalid)?;
+        for entry in [aside, OsStr::new(private)] {
+            if parent.ids(entry)?.is_some() {
+                paths.push(root.join(entry).display().to_string());
+            }
+        }
+        if let Some(found) = parent.ids(name)? {
+            if found != (claim.claim_ids, true) {
+                return Err(invalid());
+            }
+            let (dir, stat) = parent.child_owned_stat(name)?;
+            if stat.ids != claim.claim_ids {
+                return Err(invalid());
+            }
+            for entry in [CLAIM_ENTRY, copy] {
+                if dir.ids(OsStr::new(entry))?.is_some() {
+                    paths.push(path.join(entry).display().to_string());
+                }
+            }
+            if paths.is_empty() {
+                if dir.entries_limited(0)?.1 {
+                    return Err(invalid());
+                }
+                dir.sync()?;
+                if dir.self_stat()? != stat || parent.ids(name)? != Some(found) {
+                    return Err(invalid());
+                }
+            }
+        }
+        if paths.is_empty() {
+            parent.sync()?;
+        }
+        Ok(paths)
+    };
+    match inspect() {
+        Ok(paths) if paths.is_empty() => None,
+        Ok(paths) => Some(paths.join(", ")),
+        Err(error) => Some(format!(
+            "Cannot verify absence: {} ({error})",
+            claim.claimed.display()
+        )),
     }
 }
 
@@ -8368,14 +8358,11 @@ fn retained_trimming(
     items: &[(PathBuf, PathBuf)],
     ids: &[Option<(u64, u64)>],
     exclude: &std::collections::HashSet<&Path>,
-    check_exists: bool,
 ) -> Option<Pending> {
     let (items, ids): (Vec<_>, Vec<_>) = items
         .iter()
         .enumerate()
-        .filter(|(_, p)| {
-            !exclude.contains(p.1.as_path()) && (!check_exists || exists_no_follow(&p.1))
-        })
+        .filter(|(_, item)| !exclude.contains(item.1.as_path()))
         .map(|(i, p)| (p.clone(), ids.get(i).copied().flatten()))
         .unzip();
     (!items.is_empty()).then_some(Pending::Trimming { items, ids })
