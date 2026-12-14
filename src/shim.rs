@@ -155,11 +155,13 @@ fn say(line: impl std::fmt::Display) {
 }
 
 fn shared_lease(home: &Home, id: &str, target: &Path) -> std::io::Result<File> {
+    use std::io::Write as _;
     crate::lease::shared(home, id, || {
-        say(format_args!(
-            "waiting for the lease on {}",
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "ferric: waiting for the lease on {}",
             target.display()
-        ));
+        );
     })
 }
 
