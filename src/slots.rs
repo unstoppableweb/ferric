@@ -1952,15 +1952,6 @@ pub fn read_only(dir: &Path) -> ReadOnlyPool {
 /// `ledger.lock` when it exists.
 #[must_use]
 pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
-    read_only_with_nest_hook(dir, wait, &mut || {})
-}
-
-#[doc(hidden)]
-pub fn read_only_with_nest_hook(
-    dir: &Path,
-    wait: Duration,
-    on_nest_probe: &mut dyn FnMut(),
-) -> ReadOnlyPool {
     let pool_name = dir
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
@@ -2164,7 +2155,7 @@ pub fn read_only_with_nest_hook(
                     else {
                         continue;
                     };
-                    on_nest_probe();
+                    crate::fault::pause("census.nest-probe");
                     if let Some(probed) = probe_lock_file(&nest_dir, &name) {
                         claims.push(ReadOnlyClaim {
                             slot,
