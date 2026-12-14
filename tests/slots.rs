@@ -398,11 +398,7 @@ fn slots_read_only_does_not_create_rewrite_or_remove_state() {
         .args(["slots", "--read-only", "--json"])
         .output()
         .expect("run ferric slots --read-only");
-    assert!(
-        out.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(89));
     assert!(
         build_fd
             .stat(std::ffi::OsStr::new("ledger.lock"))
@@ -440,6 +436,14 @@ fn slots_read_only_does_not_create_rewrite_or_remove_state() {
     let (held_slot, held_file) = slots::try_acquire(&build2, &entry)
         .expect("acquire slot")
         .expect("slot free");
+    let busy = Command::new(ferric_bin())
+        .arg("--home")
+        .arg(&home2)
+        .args(["slots", "--read-only"])
+        .output()
+        .expect("probe busy slot");
+    assert_eq!(busy.status.code(), Some(89));
+    assert!(String::from_utf8_lossy(&busy.stdout).contains("build: state=busy"));
     let other_slot = 1 - held_slot;
     let other_name = format!("slot-{other_slot}");
     // Replace other_slot with a symlink so fsat refuses it even under root.
@@ -468,11 +472,7 @@ fn slots_read_only_does_not_create_rewrite_or_remove_state() {
         .args(["slots", "--read-only", "--json"])
         .output()
         .expect("run ferric slots --read-only on busy+unreadable pool");
-    assert!(
-        out.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(89));
     assert_eq!(
         build2_fd
             .read_text(std::ffi::OsStr::new("ledger.owner"))
@@ -547,26 +547,32 @@ fn target_lease_read_only_distinguishes_states_without_creating_files() {
     fs::create_dir_all(&target_dir).expect("create target dir");
 
     // Before FERRIC_HOME or leases/ exists: no_record, creates nothing, reports requested path.
-    let out = Command::new(ferric_bin())
-        .args(["--home"])
-        .arg(&home_root)
-        .args(["targets", "lease", "--json"])
-        .arg(&target_dir)
-        .output()
-        .expect("run ferric targets lease on missing home");
-    assert!(
-        out.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let check = |state: ferric::lease::ProbeState, code| {
+        for args in [&["leases"][..], &["targets", "lease", "--json"]] {
+            let out = Command::new(ferric_bin())
+                .arg("--home")
+                .arg(&home_root)
+                .args(args)
+                .arg(&target_dir)
+                .output()
+                .expect("probe target lease");
+            assert_eq!(out.status.code(), Some(code), "{args:?}: {out:?}");
+            if args.contains(&"--json") {
+                let probe: ferric::lease::LeaseProbe = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(probe.requested_path, target_dir);
+                assert_eq!(probe.state, state);
+            } else {
+                let text = String::from_utf8(out.stdout).unwrap();
+                let expected = format!("state: {}", state.label());
+                assert!(text.lines().any(|line| line == expected));
+            }
+        }
+    };
+    check(ferric::lease::ProbeState::NoRecord, 0);
     assert!(
         !home_root.exists(),
         "read-only lease probe created FERRIC_HOME"
     );
-    let probe: ferric::lease::LeaseProbe =
-        serde_json::from_slice(&out.stdout).expect("parse lease probe");
-    assert_eq!(probe.requested_path, target_dir);
-    assert_eq!(probe.state, ferric::lease::ProbeState::NoRecord);
 
     // Create FERRIC_HOME and take a shared lease: exclusive probe must report Busy.
     fs::create_dir_all(&home_root).expect("create home");
@@ -575,27 +581,11 @@ fn target_lease_read_only_distinguishes_states_without_creating_files() {
     let id = ferric::target::target_id(&canonical_target);
 
     let shared = ferric::lease::shared(&home, &id, || {}).expect("take shared lease");
-    let out = Command::new(ferric_bin())
-        .args(["--home"])
-        .arg(&home_root)
-        .args(["targets", "lease", "--json"])
-        .arg(&target_dir)
-        .output()
-        .expect("run ferric targets lease while shared held");
-    assert!(
-        out.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let probe: ferric::lease::LeaseProbe =
-        serde_json::from_slice(&out.stdout).expect("parse lease probe");
-    assert_eq!(probe.requested_path, target_dir);
-    assert_eq!(probe.state, ferric::lease::ProbeState::Busy);
+    check(ferric::lease::ProbeState::Busy, 89);
     drop(shared);
 
     // Released: probe reports Free.
-    let probe = ferric::lease::probe_path(&home, &target_dir);
-    assert_eq!(probe.state, ferric::lease::ProbeState::Free);
+    check(ferric::lease::ProbeState::Free, 0);
 
     // Exclusive holder: exclusive probe must report Busy.
     let exclusive = ferric::lease::try_exclusive(&home, &id)
@@ -612,8 +602,7 @@ fn target_lease_read_only_distinguishes_states_without_creating_files() {
         .unlink(std::ffi::OsStr::new(&lease_name))
         .expect("remove lease file");
     symlink_fixture(&leases_fd, &lease_name);
-    let probe = ferric::lease::probe_path(&home, &target_dir);
-    assert_eq!(probe.state, ferric::lease::ProbeState::Unknown);
+    check(ferric::lease::ProbeState::Unknown, 89);
     leases_fd
         .unlink(std::ffi::OsStr::new(&lease_name))
         .expect("remove symlink");
@@ -834,11 +823,7 @@ fn slots_read_only_space_queue_preserves_waiter() {
         .args(["slots", "--read-only", "--json"])
         .output()
         .expect("run ferric slots --read-only with space ledger only");
-    assert!(
-        out.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(89));
     let pools: Vec<slots::ReadOnlyPool> =
         serde_json::from_slice(&out.stdout).expect("parse read-only pools");
     let space = pools
@@ -994,11 +979,7 @@ fn target_lease_read_only_aliases_and_non_utf8_paths() {
         .arg(&non_utf8_path)
         .output()
         .expect("run ferric targets lease --json on non-UTF-8 path");
-    assert!(
-        out.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(89));
     let raw_json: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("parse lease json value");
     assert_eq!(raw_json["state"], "busy");
@@ -1175,6 +1156,48 @@ fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
 
 #[cfg(debug_assertions)]
 #[test]
+fn paused_census_releases_previous_pool_locks() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let pools = home.join("slots");
+    fs::create_dir(&pools).unwrap();
+    let cold = pools.join("cold");
+    let build = pools.join("build");
+    slots::ensure_pool(&cold, 1).unwrap();
+    slots::ensure_pool(&build, 1).unwrap();
+    let previous = ferric::fsat::Dir::open_last(&cold).unwrap();
+    let build_dir = ferric::fsat::Dir::open_last(&build).unwrap();
+    let nest = build_dir.child("nest".as_ref()).unwrap();
+    let name = format!("0-{}-0", std::process::id());
+    nest.write_atomic(name.as_ref(), b"", false).unwrap();
+    let mut census = Command::new(ferric_bin())
+        .arg("--home")
+        .arg(&home)
+        .args(["slots", "--read-only"])
+        .env(
+            ferric::fault::PAUSE_ENV,
+            format!("census.nest-probe:{}", home.display()),
+        )
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        home.join("census.nest-probe.reached").exists()
+    });
+    let locks = ["ledger.lock", "slot-0"].map(|name| {
+        previous
+            .open_file(name.as_ref(), libc::O_RDWR)
+            .unwrap()
+            .try_lock()
+    });
+    assert!(census.try_wait().unwrap().is_none());
+    write_marker(&home.join("census.nest-probe.go"), "");
+    assert!(census.wait().unwrap().success());
+    assert!(locks.iter().all(Result::is_ok), "{locks:?}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
 fn admission_scans_claims_after_the_census_releases_the_ledger() {
     let temp = TempDir::new().expect("temporary directory");
     let temp_root = temp.path().canonicalize().expect("canonical temp");
@@ -1292,11 +1315,7 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
         .arg(&wt_path)
         .output()
         .expect("run ferric leases --json on ancestor");
-    assert!(
-        out.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(89));
     let raw_json: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("parse lease json value");
     let full_warning = "free and no_record mean that ferric found no live holder. Damaged or missing ferric metadata can hide a holder. Never delete on this report alone.";
@@ -1367,11 +1386,7 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
         .arg(&wt_path)
         .output()
         .expect("run ferric leases --json with bad FERRIC_HOME");
-    assert!(
-        out.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(out.status.code(), Some(89));
     let err_json: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("parse unknown lease json");
     assert_eq!(err_json["state"], "unknown");

@@ -27,6 +27,8 @@ ferric refuses the build with exit 87 in these cases:
 
 Run `ferric leases --json <target>` (or `ferric targets lease --json <target>`) to check leases for a path. ferric checks the lease for the requested path and every registered target whose path is an ancestor or descendant of the request. ferric briefly tries an exclusive lock on each existing lease file. Either a shared or an exclusive holder makes the result `busy`. The command creates no files.
 
+A build that requests the lease during this short check waits for the probe to release it. The shim reports the target path while it waits.
+
 Read `state` for the summary, `exact_state` for the requested path alone, and `overlapping` for each overlapping registered target. `free` and `no_record` mean that ferric found no live holder. Damaged or missing ferric metadata can hide a holder. Never delete on this report alone. `free` describes the instant of the probe. `no_record` means ferric found no lease file. `unknown` means ferric could not check a lease or could not determine a holder's output path. JSON output sets `advisory_only` to `true` and includes the `advisory` text. This report is advisory only. A build can take a lease after the probe, so neither `free` nor `no_record` authorizes deletion. A build with a separate Cargo build directory is not identified by the target registration. Omit `--json` for terminal output.
 
 ## Worktree hints

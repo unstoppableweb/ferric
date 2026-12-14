@@ -1042,6 +1042,18 @@ fn targets(home: &Home, cfg: &Config, json: bool) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn probe_exit(states: impl IntoIterator<Item = crate::lease::ProbeState>) -> ExitCode {
+    use crate::lease::ProbeState;
+    if states
+        .into_iter()
+        .any(|state| matches!(state, ProbeState::Busy | ProbeState::Unknown))
+    {
+        ExitCode::from(exit::PROBE_BUSY_OR_UNKNOWN)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
     let mut pools = Vec::with_capacity(Pool::ALL.len() + 1);
     for pool in Pool::ALL {
@@ -1054,9 +1066,10 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
     {
         pools.push(space);
     }
+    let code = probe_exit(pools.iter().flat_map(|pool| [pool.state, pool.ledger]));
     if json {
         println!("{}", serde_json::to_string_pretty(&pools)?);
-        return Ok(ExitCode::SUCCESS);
+        return Ok(code);
     }
     println!(
         "note: ferric samples each lock as it reads it. The combined report is not an atomic snapshot. File locks do not prove holder identities."
@@ -1128,7 +1141,7 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
             );
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(code)
 }
 
 fn describe_record_or_detail(
@@ -1167,7 +1180,7 @@ fn report_unknown_lease_json(target: &std::path::Path, detail: String) -> ExitCo
         .map_err(anyhow::Error::from)
         .and_then(|json| Ok(writeln!(std::io::stdout().lock(), "{json}")?));
     match write_res {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => probe_exit([probe.state]),
         Err(error) => report_error(error),
     }
 }
@@ -1211,7 +1224,7 @@ fn target_lease_read_only(
         }
         println!("note: {}", probe.advisory);
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(probe_exit([probe.state]))
 }
 
 /// `ferric __test-spawn-suspended` (debug builds, macOS only).

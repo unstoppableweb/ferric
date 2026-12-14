@@ -271,6 +271,7 @@ Processes that a third party starts on the build's behalf are outside the tree. 
 | 86 | The guard refused a loop or nesting limit. |
 | 87 | ferric refused the target. |
 | 88 | The build is below the free-space floor. |
+| 89 | `slots --read-only` reports `busy` or `unknown` for any pool or ledger, or `leases` or `targets lease` reports `busy` or `unknown`. Otherwise these reports return 0 for `free` or `no_record`. |
 | 126 | Exec failed. |
 | 127 | No Cargo. |
 

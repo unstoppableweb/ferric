@@ -707,23 +707,48 @@ fn canonicalize_with_missing(raw: &Path) -> std::io::Result<PathBuf> {
     }
     let mut ancestor = raw;
     loop {
-        if let Ok(canonical) = ancestor.canonicalize() {
+        if let Ok(mut canonical) = ancestor.canonicalize() {
             let suffix = raw.strip_prefix(ancestor).unwrap_or_else(|_| Path::new(""));
-            if suffix
-                .components()
-                .any(|c| !matches!(c, std::path::Component::Normal(_)))
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "has `..` or `.` in a part that doesn't exist yet",
-                ));
-            }
-            return Ok(canonical.join(suffix));
+            canonical.extend(missing_parts(suffix)?);
+            return Ok(canonical);
         }
         ancestor = ancestor.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "no existing target ancestor")
         })?;
     }
+}
+
+pub(crate) fn missing_parts(suffix: &Path) -> std::io::Result<Vec<&OsStr>> {
+    suffix
+        .components()
+        .map(|component| match component {
+            std::path::Component::Normal(name) => Ok(name),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "path has `.` or `..` in a missing component",
+            )),
+        })
+        .collect()
+}
+
+#[test]
+fn missing_paths_use_the_same_bytes_for_builds_and_probes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let raw = root.join("missing//build");
+    let expected = root.join("missing/build");
+    let resolved = canonicalize_with_missing(&raw).unwrap();
+    assert_eq!(resolved.as_os_str(), expected.as_os_str());
+    let Resolved::Target(layout) = finish(root.join("target"), root.clone(), Some(raw.clone()))
+    else {
+        panic!("resolve separate build directory");
+    };
+    let build_dir = layout.build_dir.unwrap();
+    let home = crate::home::Home::at(root.join("home"));
+    let probe = crate::lease::probe_path(&home, &raw);
+    assert_eq!(build_dir.as_os_str(), expected.as_os_str());
+    assert_eq!(probe.target_id, Some(crate::target::target_id(&build_dir)));
 }
 
 /// Cargo's `-C <dir>` in any of its forms (`-C dir`, `-C=dir`, `-Cdir`),

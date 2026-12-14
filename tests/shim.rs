@@ -15,6 +15,70 @@ use common::{FERRIC, MAX_PROCS, Sandbox, wait_until};
 use ferric::home::Pool;
 use ferric::slots;
 
+#[cfg(debug_assertions)]
+#[test]
+fn shim_names_the_lease_while_it_waits() {
+    let sandbox = Sandbox::new(1, "exit 0");
+    fs::create_dir(sandbox.root.join("ws/.git")).unwrap();
+    let target = sandbox.root.join("ws/target");
+    let id = ferric::target::target_id(&target);
+    let lease = ferric::lease::try_exclusive(&sandbox.home(), &id)
+        .unwrap()
+        .unwrap();
+    let trace = sandbox.root.join("trace");
+    let mut build = sandbox.cargo(
+        &["build", "--target-dir", "target"],
+        &[(ferric::fault::TRACE_ENV, trace.to_str().unwrap())],
+    );
+    let waited = wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(&trace).is_ok_and(|text| text.contains("lease.waiting"))
+    });
+    drop(lease);
+    let status = build.wait();
+    let stderr = build.stderr();
+    assert!(waited, "{stderr}");
+    assert_eq!(status, Some(0), "{stderr}");
+    let message = format!("ferric: waiting for the lease on {}", target.display());
+    assert!(stderr.lines().any(|line| line == message), "{stderr}");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn post_build_lease_wait_preserves_the_record_and_status_with_closed_stderr() {
+    let sandbox = Sandbox::new(1, r#"if [ "$1" = build ]; then mkdir output; fi"#);
+    fs::create_dir(sandbox.root.join("ws/.git")).unwrap();
+    let target = sandbox.root.join("ws/output");
+    let id = ferric::target::target_id(&target);
+    let point = "target.record-before-post-build";
+    let pause = format!("{point}:{}", sandbox.root.display());
+    let trace = sandbox.root.join("trace");
+    let mut build = sandbox.cargo(
+        &["build", "--target-dir", "output"],
+        &[
+            (ferric::fault::PAUSE_ENV, &pause),
+            (ferric::fault::TRACE_ENV, trace.to_str().unwrap()),
+        ],
+    );
+    assert!(wait_until(Duration::from_secs(10), || {
+        sandbox.root.join(format!("{point}.reached")).exists()
+    }));
+    drop(build.child.take_stderr().unwrap());
+    let lease = ferric::lease::try_exclusive(&sandbox.home(), &id)
+        .unwrap()
+        .unwrap();
+    fs::write(sandbox.root.join(format!("{point}.go")), "").unwrap();
+    let waited = wait_until(Duration::from_secs(10), || {
+        fs::read_to_string(&trace).is_ok_and(|text| text.contains("lease.waiting"))
+    });
+    drop(lease);
+    assert_eq!(build.wait(), Some(0));
+    assert!(waited);
+    assert_eq!(
+        ferric::target::entry(&sandbox.home(), &id).unwrap().target,
+        target
+    );
+}
+
 #[test]
 fn capacity_one_serializes_heavy_builds() {
     let sb = Sandbox::new(
