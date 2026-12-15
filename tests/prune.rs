@@ -4972,16 +4972,25 @@ fn trim_cleanup_reports_the_removed_copy_when_another_pruner_clears_the_claim() 
 
 #[test]
 fn trim_cleanup_reports_a_pending_record_for_an_unclaimed_aside() {
+    check_unclaimed_aside(false);
+    check_unclaimed_aside(true);
+}
+
+fn check_unclaimed_aside(marked: bool) {
     let lab = lab(1);
     lab.build(0);
     let (target, aside, _) = one_copy_record(&lab);
     let home = lab.sb.home();
     let id = lab.id(&target);
     let mut entry = ferric::target::entry(&home, &id).unwrap();
-    let absent = target.join("debug/incremental/.gone.ferric-trim-1-1");
+    let other = target.join("debug/incremental/.gone.ferric-trim-1-1");
+    if marked {
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join(ferric::target::MARKER), b"marker").unwrap();
+    }
     if let Some(ferric::target::Pending::Trimming { items, ids }) = &mut entry.pending {
-        items.push((target.join("debug/incremental/gone"), absent.clone()));
-        ids.push(Some((1, 1)));
+        items.push((target.join("debug/incremental/gone"), other.clone()));
+        ids.push(Some(ferric::target::ids(&other).unwrap_or((1, 1))));
     }
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
     let point = "prune.before-trim-cleanup-lease";
@@ -4997,14 +5006,16 @@ fn trim_cleanup_reports_a_pending_record_for_an_unclaimed_aside() {
     unchanged();
     assert!(
         matches!(retained.pending, Some(ferric::target::Pending::Trimming { items, .. })
-        if items.len() == 1 && items[0].1 == absent)
+        if items.len() == 1 && items[0].1 == other)
     );
     assert!(dir.is_dir(), "directory for replacement record");
     assert!(fs::read_dir(dir).unwrap().next().is_none());
     let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
     let outcome = &report["leftovers"][0]["outcome"];
     assert_eq!(outcome["result"], "partial", "pending record: {outcome}");
-    assert!(outcome["error"].as_str().unwrap().contains("pending"));
+    let error = outcome["error"].as_str().unwrap();
+    assert_eq!(error.contains("failed verification"), marked, "{error}");
+    assert!(error.contains("record is pending"), "pending note: {error}");
     assert!(outcome["bytes"].as_u64().unwrap() > 0);
     assert_eq!(outcome["bytes"], trim_item_event(&lab, &aside)["bytes"]);
 }

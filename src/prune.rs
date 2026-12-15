@@ -8214,6 +8214,12 @@ fn finish_one(
                     .chain(gone_in.iter().map(|(dir, _, _)| dir))
                     .find_map(|dir| dir.sync().err())
             };
+            let sync_failure = (errors.is_empty() && deferred == 0)
+                .then(sync_parents)
+                .flatten();
+            if matches!(resolution, Some(ClaimResolution::Replaced)) {
+                errors.push("a different record is pending for this target".to_owned());
+            }
             if errors.is_empty() && deferred > 0 {
                 Outcome::Deferred {
                     bytes: freed,
@@ -8223,8 +8229,9 @@ fn finish_one(
                         pacer.stop_reason()
                     ),
                 }
-            } else if let Some(failed) = errors.is_empty().then(sync_parents).flatten() {
-                let note = format!("a directory could not be synced: {failed}");
+            } else if let Some(failed) = sync_failure {
+                errors.push(format!("a directory could not be synced: {failed}"));
+                let note = errors.join("; ");
                 if removed_any {
                     Outcome::Partial {
                         bytes: freed,
@@ -8233,16 +8240,8 @@ fn finish_one(
                 } else {
                     Outcome::Failed { error: note }
                 }
-            } else if errors.is_empty()
-                && let Some(state) = &resolution
-            {
-                match state {
-                    ClaimResolution::Cleared => Outcome::Done { bytes: freed },
-                    ClaimResolution::Replaced => Outcome::Partial {
-                        bytes: freed,
-                        error: "a different record is pending for this target".to_owned(),
-                    },
-                }
+            } else if errors.is_empty() && resolution.is_some() {
+                Outcome::Done { bytes: freed }
             } else if errors.is_empty() {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-record-clear");
