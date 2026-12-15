@@ -73,6 +73,18 @@ fn events(sb: &Sandbox, kind: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn stage(sb: &Sandbox, name: &str) -> String {
+    let runs = sb.log_lines().len();
+    let count = |kind: &str| events(sb, kind).len();
+    let [unconfirmed, doubt] = ["watchdog.unconfirmed", "watchdog.doubt"].map(count);
+    let [backlog, aborted] = ["watchdog.backlog", "watchdog.kill_aborted"].map(count);
+    let [killed, retries] = ["watchdog.kill", "watchdog.retry"].map(count);
+    format!(
+        "stage={name} runs={runs} unconfirmed={unconfirmed} doubt={doubt} backlog={backlog} \
+         aborted={aborted} killed={killed} retries={retries}"
+    )
+}
+
 fn run(sb: &Sandbox, extra: &[(&str, &str)]) -> common::Supervised {
     let mut all = envs(sb);
     all.extend(
@@ -393,19 +405,26 @@ fn assert_backlog_waited(sb: &Sandbox) {
 
 #[test]
 fn a_cancel_after_a_kill_stops_the_rerun() {
-    // The watchdog killed the stuck process; while it captures the logs,
-    // the user cancels (SIGTERM to the shim). The build must not run again.
     let sb = sandbox("[watchdog]\nstall_s = 1\n");
     let _monitor = trusted_clear(&sb);
-    let mut build = run(&sb, &[]);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("rerun.before-decide:{}", pauses.display());
+    let mut build = run(&sb, &[("FERRIC_TEST_PAUSE", &spec)]);
     assert!(
-        wait_until(Duration::from_secs(30), || !events(&sb, "watchdog.kill")
-            .is_empty()),
-        "no kill"
+        wait_until(Duration::from_secs(30), || pauses
+            .join("rerun.before-decide.reached")
+            .exists()),
+        "the first attempt never ended: {}",
+        stage(&sb, "rerun.before-decide")
     );
+    let kills = events(&sb, "watchdog.kill").len();
+    assert_eq!(kills, 1, "{}", stage(&sb, "watchdog.kill"));
     build.signal(libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(300));
+    fs::write(pauses.join("rerun.before-decide.go"), "").unwrap();
     let code = build.wait();
-    assert_ne!(code, Some(0), "{}", build.stderr());
+    assert_ne!(code, Some(0), "{} {}", stage(&sb, "cancel"), build.stderr());
     assert_eq!(
         sb.log_lines(),
         vec!["run"],
@@ -584,7 +603,8 @@ fn a_cancel_while_the_killed_attempt_retires_stops_the_rerun() {
         wait_until(Duration::from_secs(30), || pauses
             .join("retire.before-reap.reached")
             .exists()),
-        "the first attempt never retired"
+        "the first attempt never retired: {}",
+        stage(&sb, "retire.before-reap")
     );
     assert_eq!(events(&sb, "watchdog.kill").len(), 1);
     build.signal(libc::SIGTERM);
@@ -631,7 +651,8 @@ sleep 20"#,
     let _cleanup = common::KillPids::new(vec![survivor]);
     assert!(
         wait_until(Duration::from_secs(30), || sb.log_lines().len() == 2),
-        "no rerun"
+        "no rerun: {}",
+        stage(&sb, "second-run")
     );
     assert!(ferric::procinfo::alive(survivor));
     std::thread::sleep(Duration::from_millis(500));
@@ -688,7 +709,8 @@ exit 0"#,
         wait_until(Duration::from_secs(30), || pauses
             .join("rerun.before-decide.reached")
             .exists()),
-        "the first attempt never ended"
+        "the first attempt never ended: {}",
+        stage(&sb, "rerun.before-decide")
     );
     assert!(ferric::procinfo::alive(survivor));
     build.signal(libc::SIGTERM);
@@ -797,7 +819,8 @@ sleep 20"#,
         wait_until(Duration::from_secs(30), || pauses
             .join("rerun.before-adopt.reached")
             .exists()),
-        "no rerun"
+        "no rerun: {}",
+        stage(&sb, "rerun.before-adopt")
     );
     assert!(ferric::procinfo::alive(survivor));
     build.signal(libc::SIGTERM);
@@ -858,7 +881,8 @@ exit 0"#,
         wait_until(Duration::from_secs(30), || pauses
             .join("rerun.before-launch.reached")
             .exists()),
-        "no rerun was decided"
+        "no rerun was decided: {}",
+        stage(&sb, "rerun.before-launch")
     );
     build.signal(libc::SIGTERM);
     std::thread::sleep(Duration::from_millis(300));
@@ -1091,7 +1115,8 @@ exit 0"#,
         wait_until(Duration::from_secs(30), || pauses
             .join("rerun.before-decide.reached")
             .exists()),
-        "the first attempt never ended"
+        "the first attempt never ended: {}",
+        stage(&sb, "rerun.before-decide")
     );
     fs::write(&go2, "").unwrap();
     assert!(wait_until(Duration::from_secs(5), || new_child.exists()));
@@ -1444,7 +1469,8 @@ sleep 20"#,
         wait_until(Duration::from_secs(40), || pauses
             .join("rerun.before-adopt.reached")
             .exists()),
-        "no rerun"
+        "no rerun: {}",
+        stage(&sb, "rerun.before-adopt")
     );
     assert!(ferric::procinfo::alive(daemon));
     build.signal(libc::SIGTERM);

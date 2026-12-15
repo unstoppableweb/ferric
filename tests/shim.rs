@@ -438,7 +438,12 @@ fn a_start_that_became_old_while_the_sweep_lock_was_busy_never_sweeps() {
         .write(true)
         .open(home.root().join("prune-sweep.stamp.lock"))
         .unwrap();
-    reservation.try_lock().unwrap();
+    let probe = || match reservation.try_lock() {
+        Ok(()) => true,
+        Err(fs::TryLockError::WouldBlock) => false,
+        Err(fs::TryLockError::Error(error)) => panic!("stamp lock: {error}"),
+    };
+    assert!(wait_until(Duration::from_millis(200), probe), "stamp busy");
     fs::write(&stamp, "8").unwrap();
     drop(reservation);
     drop(held);
