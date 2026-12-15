@@ -5425,22 +5425,27 @@ impl<'pass> ClaimCleanup<'pass> {
     ) -> io::Result<Option<ClaimResolution>> {
         use std::io::Read as _;
         let previous = self.matched.take();
+        let unreadable = |_: io::Error| io::Error::other("the record can't be read");
         let registry = match target::registry(home) {
             Ok(dir) => dir,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(Some(ClaimResolution::Cleared));
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(unreadable(error)),
         };
         let name = format!("{id}.json");
-        let Some(mut file) = registry.open_existing(OsStr::new(&name), false)? else {
+        let Some(mut file) = registry
+            .open_existing(OsStr::new(&name), false)
+            .map_err(unreadable)?
+        else {
             return Ok(Some(ClaimResolution::Cleared));
         };
         let stat = if previous.is_some() && crate::fault::active("cleanup-stat-error") {
             Err(io::Error::other("registration stat error"))
         } else {
             crate::fsat::file_stat(&file)
-        }?;
+        }
+        .map_err(unreadable)?;
         if let Some((_, saved, checked)) = &previous
             && *saved == stat
             && std::ptr::eq(*checked, pending)
@@ -5450,8 +5455,7 @@ impl<'pass> ClaimCleanup<'pass> {
         }
         crate::fault::trace("prune.cleanup-decode");
         let mut text = String::new();
-        file.read_to_string(&mut text)
-            .map_err(|_| io::Error::other("the record can't be read"))?;
+        file.read_to_string(&mut text).map_err(unreadable)?;
         let entry: Entry = serde_json::from_str(&text)
             .map_err(|_| io::Error::other("the record can't be decoded"))?;
         match entry.pending.as_ref() {
@@ -7003,9 +7007,9 @@ fn trim(
             .collect::<Vec<_>>();
         if replaced {
             notes.push(REPLACED_RECORD.to_owned());
-            if !synced {
-                notes.push("a parent directory could not be synced after deletion".to_owned());
-            }
+        }
+        if !synced {
+            notes.push("a parent directory could not be synced after deletion".to_owned());
         }
         Some(notes.join("; "))
     } else if all_done

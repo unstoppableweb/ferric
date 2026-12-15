@@ -5338,6 +5338,102 @@ fn trim_cleanup_decodes_for_a_distinct_equal_record() {
 }
 
 #[test]
+fn trim_cleanup_reports_parent_sync_errors_with_and_without_a_busy_lease() {
+    for busy in [false, true] {
+        let lab = lab(1);
+        let target = cleanup_copies(&lab, false, 1);
+        let point = "prune.before-trim-cleanup-lease";
+        let pauses = lab.sb.root.join("pauses");
+        fs::create_dir(&pauses).unwrap();
+        let spec = format!("{point}:{}", pauses.display());
+        let trace = lab.sb.root.join("trace");
+        let faults = "procscan-skip-uninspectable,trim-delete-sync-error";
+        let env = [
+            ("FERRIC_TEST_PAUSE", spec.as_str()),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+            ("FERRIC_TEST_FAULT", faults),
+        ];
+        let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
+        assert!(reached(&pauses, point), "{}", prune_out(&lab));
+        let unchanged = unchanged_registration(&lab, &target);
+        let lease = busy.then(|| {
+            ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target))
+                .unwrap()
+                .unwrap()
+        });
+        go(&pauses, point);
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        drop(lease);
+        unchanged();
+        let log = fs::read_to_string(trace).unwrap();
+        assert!(log.contains("prune.cleanup-attempt"));
+        assert!(!log.contains("prune.trim-record-cleared"));
+        let json: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+        let outcome = &json["results"][0]["outcome"];
+        assert_eq!(outcome["result"], "partial");
+        let error = outcome["error"].as_str().unwrap();
+        assert_eq!(error.contains("the lease is busy"), busy);
+        let note = "a parent directory could not be synced after deletion";
+        assert_eq!(error.matches(note).count(), 1, "sync note: busy={busy}");
+    }
+}
+
+fn check_cleanup_open_error(directory: bool) {
+    use std::os::unix::fs::MetadataExt as _;
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, false, 1);
+    let item = target.join("debug/deps/gone-0.dsym.tar");
+    let bytes = fs::metadata(&item).unwrap().blocks() * 512;
+    let point = "prune.before-trim-cleanup-lease";
+    let (mut pruner, pauses, claim) = pause_trim_cleanup(&lab, point);
+    let ids = ferric::target::ids(&claim).unwrap();
+    let home = lab.sb.home();
+    let (parent, name) = if directory {
+        (home.root().to_owned(), "targets".to_owned())
+    } else {
+        (home.targets_dir(), format!("{}.json", lab.id(&target)))
+    };
+    let dir = ferric::fsat::Dir::open_last(&parent).unwrap();
+    dir.rename_new(name.as_ref(), "saved".as_ref()).unwrap();
+    if directory {
+        dir.write_atomic(name.as_ref(), b"file", false).unwrap();
+    } else {
+        dir.make_child(name.as_ref()).unwrap();
+    }
+    let saved = dir.ids(name.as_ref()).unwrap().unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_eq!(dir.ids(name.as_ref()).unwrap(), Some(saved));
+    assert_eq!(ferric::target::ids(&claim), Some(ids));
+    let json: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &json["results"][0]["outcome"];
+    assert_eq!(outcome["result"], "partial");
+    assert_eq!(outcome["bytes"], bytes);
+    let event = trim_item_event(&lab, &item);
+    assert_eq!(event["action"], "trim");
+    assert_eq!(event["bytes"], bytes);
+    assert_cleanup_read_error(outcome, &event);
+}
+
+fn assert_cleanup_read_error(outcome: &serde_json::Value, event: &serde_json::Value) {
+    let note = "copy removed; claim directory cleanup failed: the record can't be read";
+    assert_eq!(event["result"]["result"], "partial");
+    assert_eq!(event["result"]["bytes"], event["bytes"]);
+    assert_eq!(event["result"]["error"], note, "cleanup read event");
+    assert!(outcome["error"].as_str().unwrap().contains(note));
+}
+
+#[test]
+fn trim_cleanup_reports_a_registry_open_error() {
+    check_cleanup_open_error(true);
+}
+
+#[test]
+fn trim_cleanup_reports_a_registration_open_error() {
+    check_cleanup_open_error(false);
+}
+
+#[test]
 fn trim_cleanup_checks_the_registration_again_between_copies() {
     for case in ["changed", "missing", "malformed", "read", "stat", "mtime"] {
         let lab = lab(1);
@@ -5368,6 +5464,7 @@ fn trim_cleanup_checks_the_registration_again_between_copies() {
         assert!(!claims[0].claimed.parent().unwrap().exists());
         let dir = claims[1].claimed.parent().unwrap().to_owned();
         let ids = claims[1].claim_ids;
+        let aside = claims[1].aside.clone();
         assert!(fs::read_dir(&dir).unwrap().next().is_none());
         claims.swap(0, 1);
         let registry = ferric::fsat::Dir::open_last(&home.targets_dir()).unwrap();
@@ -5421,8 +5518,11 @@ fn trim_cleanup_checks_the_registration_again_between_copies() {
         match case {
             "changed" => assert!(report.contains("record is pending"), "{report}"),
             "missing" => assert_eq!(result, "done"),
-            "stat" => assert!(report.contains("registration stat error"), "{report}"),
-            "read" => assert!(report.contains("can't be read"), "{report}"),
+            "stat" | "read" => {
+                let event = trim_item_event(&lab, &aside);
+                assert_eq!(event["action"], "finish");
+                assert_cleanup_read_error(&json["leftovers"][0]["outcome"], &event);
+            }
             _ => assert!(report.contains("can't be decoded"), "{report}"),
         }
     }
