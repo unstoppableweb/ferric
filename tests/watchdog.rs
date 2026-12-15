@@ -403,6 +403,18 @@ fn assert_backlog_waited(sb: &Sandbox) {
     );
 }
 
+fn cancel_forwarded(trace: &str, offset: usize) -> Result<(), &'static str> {
+    let fresh = trace.get(offset..).unwrap_or_default();
+    let mut lines = fresh.split_inclusive('\n');
+    if !lines.any(|line| line.ends_with(" forward.locked\n")) {
+        return Err("no fresh forward.locked");
+    }
+    if !lines.any(|line| line.ends_with(" forwarder.sweep\n")) {
+        return Err("saw forward.locked but no later forwarder.sweep");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_cancel_after_a_kill_stops_the_rerun() {
     let sb = sandbox("[watchdog]\nstall_s = 1\n");
@@ -410,7 +422,14 @@ fn a_cancel_after_a_kill_stops_the_rerun() {
     let pauses = sb.root.join("pauses");
     fs::create_dir_all(&pauses).unwrap();
     let spec = format!("rerun.before-decide:{}", pauses.display());
-    let mut build = run(&sb, &[("FERRIC_TEST_PAUSE", &spec)]);
+    let trace = sb.root.join("trace");
+    let mut build = run(
+        &sb,
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+        ],
+    );
     assert!(
         wait_until(Duration::from_secs(30), || pauses
             .join("rerun.before-decide.reached")
@@ -420,11 +439,25 @@ fn a_cancel_after_a_kill_stops_the_rerun() {
     );
     let kills = events(&sb, "watchdog.kill").len();
     assert_eq!(kills, 1, "{}", stage(&sb, "watchdog.kill"));
+    let mut observed = fs::read_to_string(&trace).unwrap();
+    let offset = observed.len();
     build.signal(libc::SIGTERM);
-    std::thread::sleep(Duration::from_millis(300));
+    if !wait_until(Duration::from_secs(5), || {
+        observed = fs::read_to_string(&trace).unwrap();
+        cancel_forwarded(&observed, offset).is_ok()
+    }) {
+        let missing = cancel_forwarded(&observed, offset).unwrap_err();
+        let tail: Vec<_> = observed.lines().rev().take(8).collect();
+        panic!("cancel timed out: {missing}; trace tail (newest first): {tail:?}");
+    }
     fs::write(pauses.join("rerun.before-decide.go"), "").unwrap();
     let code = build.wait();
     assert_ne!(code, Some(0), "{} {}", stage(&sb, "cancel"), build.stderr());
+    assert!(
+        events(&sb, "watchdog.retry").is_empty(),
+        "{}",
+        stage(&sb, "watchdog.retry")
+    );
     assert_eq!(
         sb.log_lines(),
         vec!["run"],
