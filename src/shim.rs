@@ -154,6 +154,12 @@ fn say(line: impl std::fmt::Display) {
     eprintln!("ferric: {line}");
 }
 
+fn report_ledger_wait(notices: &mut HashSet<String>, error: &std::io::Error) {
+    if notices.insert(error.to_string()) {
+        say(format_args!("{error}; still waiting"));
+    }
+}
+
 fn shared_lease(home: &Home, id: &str, target: &Path) -> std::io::Result<File> {
     use std::io::Write as _;
     crate::lease::shared(home, id, || {
@@ -431,6 +437,7 @@ pub fn run_with(
         // afresh, without reporting it again.
         let mut relayout = false;
         let mut absent_registrations = HashSet::new();
+        let mut ledger_notices = HashSet::new();
         loop {
             let announce = !std::mem::take(&mut relayout);
             let checked_target = match check_target(&home, &args, &real, &probe_env, announce) {
@@ -563,6 +570,7 @@ pub fn run_with(
                 floor.as_mut(),
                 &command,
                 &mut seed_state,
+                &mut ledger_notices,
             ) {
                 Ok(held) => locks = held,
                 // A wait for space resolves the layout again, holding
@@ -1388,6 +1396,7 @@ fn nest_or_admit(
     mut floor: Option<&mut Floor>,
     command: &str,
     seed: &mut SeedState,
+    ledger_notices: &mut HashSet<String>,
 ) -> Result<Locks, Refusal> {
     let ancestry = slots::Ancestry::current().map_err(|e| {
         Refusal::Internal(anyhow::Error::from(e).context("list this build's ancestors"))
@@ -1399,7 +1408,6 @@ fn nest_or_admit(
     // A ledger held past its bound (a stopped or stalled section) is waited
     // out like a busy slot, never an exit: every build on the machine would
     // otherwise fail at once.
-    let mut ledger_busy = false;
     let mut retry = UnknownRetry::default();
     let decided = loop {
         match slots::admit(&build, &entry, Some((&ancestry, cap)), false) {
@@ -1409,10 +1417,7 @@ fn nest_or_admit(
             // record and verifying its holder afresh.
             Ok(slots::Admit::None { unknown: Some(_) }) if retry.left() => retry.wait(),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                if !ledger_busy {
-                    say(format_args!("{error}; still waiting"));
-                    ledger_busy = true;
-                }
+                report_ledger_wait(ledger_notices, &error);
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             decided => {
@@ -1467,7 +1472,16 @@ fn nest_or_admit(
         }
     };
     admit_classes(
-        home, cfg, target, floor, command, &ancestry, cap, unknown, seed,
+        home,
+        cfg,
+        target,
+        floor,
+        command,
+        &ancestry,
+        cap,
+        unknown,
+        seed,
+        ledger_notices,
     )
 }
 
@@ -1613,6 +1627,7 @@ fn admit_classes(
     cap: usize,
     unknown: Option<String>,
     seed: &mut SeedState,
+    ledger_notices: &mut HashSet<String>,
 ) -> Result<Locks, Refusal> {
     loop {
         let class = choose(home, cfg, target, seed);
@@ -1644,6 +1659,7 @@ fn admit_classes(
             cap,
             unknown.as_deref(),
             seed,
+            ledger_notices,
         ) {
             Ok(held) => held,
             Err(Refusal::SeedTimeout) => {
@@ -1817,6 +1833,7 @@ fn acquire(
     cap: usize,
     unknown: Option<&str>,
     seed: &mut SeedState,
+    ledger_notices: &mut HashSet<String>,
 ) -> Result<Locks, Refusal> {
     let mut held = Locks::default();
     for &pool in class.pools() {
@@ -1848,7 +1865,6 @@ fn acquire(
         let budgeted = pool == Pool::Seed
             && matches!(class, Class::Seeded | Class::Prewarm)
             && !seed.force_prewarm;
-        let mut ledger_busy = false;
         let mut unknown_retry = UnknownRetry::default();
         let mut acquisition = None;
         let file = loop {
@@ -1873,10 +1889,7 @@ fn acquire(
                 // The ledger held past its bound: still waiting, as for a
                 // busy slot (an exit would fail every waiting build at once).
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    if !ledger_busy {
-                        say(format_args!("{error}; still waiting"));
-                        ledger_busy = true;
-                    }
+                    report_ledger_wait(ledger_notices, &error);
                     let slept = std::time::Instant::now();
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     if budgeted {
