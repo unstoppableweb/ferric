@@ -4901,10 +4901,18 @@ fn paced_ordinary_trim_keeps_trimming_record_when_budget_defers_copy() {
 }
 
 fn pause_trim_cleanup(lab: &Lab, point: &str) -> (Supervised, PathBuf, PathBuf) {
+    pause_cleanup_with(lab, point, "procscan-skip-uninspectable")
+}
+
+fn pause_cleanup_with(lab: &Lab, point: &str, faults: &str) -> (Supervised, PathBuf, PathBuf) {
     let pauses = lab.sb.root.join("pauses-trim-cleanup");
     fs::create_dir(&pauses).unwrap();
     let spec = format!("{point}:{}", pauses.display());
-    let pruner = prune_cli(lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    let env = [
+        ("FERRIC_TEST_PAUSE", spec.as_str()),
+        ("FERRIC_TEST_FAULT", faults),
+    ];
+    let pruner = prune_cli(lab, "live", &["--apply"], &env);
     assert!(reached(&pauses, point), "{}", prune_out(lab));
     let copy = claimed_path(lab, &lab.target(0));
     let dir = copy.parent().unwrap().to_path_buf();
@@ -4968,6 +4976,55 @@ fn trim_cleanup_leaves_the_empty_directory_when_recovery_clears_the_claim() {
 #[test]
 fn trim_cleanup_reports_the_removed_copy_when_another_pruner_clears_the_claim() {
     check_trim_cleanup_after_clear(true);
+}
+
+#[test]
+fn trim_cleanup_reports_the_record_of_another_trim() {
+    check_other_trim("procscan-skip-uninspectable", false);
+    check_other_trim("procscan-skip-uninspectable,trim-delete-sync-error", true);
+}
+
+fn check_other_trim(faults: &str, sync_error: bool) {
+    use std::os::unix::fs::MetadataExt as _;
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, false, 1);
+    let item = target.join("debug/deps/gone-0.dsym.tar");
+    let bytes = fs::metadata(&item).unwrap().blocks() * 512;
+    let point = "prune.before-trim-cleanup-lease";
+    let (mut first, pauses, dir) = pause_cleanup_with(&lab, point, faults);
+    let ids = ferric::target::ids(&dir).unwrap();
+    let next = target.join("debug/incremental/w-next");
+    fs::create_dir_all(next.join("s")).unwrap();
+    fs::write(next.join("s/data"), b"other").unwrap();
+    age(&next, 30);
+    let renamed = "prune.claim-renamed";
+    let spec = format!("{renamed}:{}", pauses.display());
+    let env = [("FERRIC_TEST_PAUSE", spec.as_str())];
+    let mut second = prune_cli_to(&lab, "second.json", "live", &["--apply"], &env);
+    assert!(reached(&pauses, renamed));
+    let copy = claimed_path(&lab, &target);
+    fs::write(copy.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+    go(&pauses, renamed);
+    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
+    let entry = || ferric::target::entry(&lab.sb.home(), &lab.id(&target)).unwrap();
+    let retained = entry();
+    assert_eq!(claimed_path(&lab, &target), copy);
+    let unchanged = unchanged_registration(&lab, &target);
+    go(&pauses, point);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    unchanged();
+    assert_eq!(entry(), retained);
+    assert_eq!(ferric::target::ids(&dir), Some(ids));
+    assert_eq!(fs::read(copy.join("s/data")).unwrap(), b"other");
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report["results"][0]["outcome"];
+    assert_eq!(outcome["result"], "partial", "other trim: {outcome}");
+    let error = outcome["error"].as_str().unwrap();
+    assert!(error.contains("record is pending"), "{error}");
+    let sync_note = error.contains("could not be synced");
+    assert_eq!(sync_note, sync_error, "sync note");
+    assert_eq!(outcome["bytes"], bytes);
+    assert_eq!(trim_item_event(&lab, &item)["bytes"], bytes);
 }
 
 #[test]
@@ -5396,12 +5453,35 @@ fn ordinary_trim_directory_removal_uses_recorded_private_name() {
     assert_eq!(pending_of(&lab, &target), None);
 }
 
+fn assert_skipped_trim(lab: &Lab, path: &Path, reason: &str) {
+    let actions: Vec<_> = event_lines(lab, "prune.action")
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|event| event["path"] == path.to_str().unwrap())
+        .collect();
+    assert_eq!(actions.len(), 1, "trim actions: {reason}");
+    let event = &actions[0];
+    assert_eq!(event["action"], "trim");
+    assert_eq!(event["bytes"], 0);
+    assert_eq!(event["result"]["result"], "skipped");
+    assert!(event["result"]["reason"].as_str().unwrap().contains(reason));
+}
+
 #[test]
 fn ordinary_trim_marker_in_second_claimed_copy_leaves_both_copies_intact() {
+    check_trim_marker_actions(false);
+}
+
+#[test]
+fn ordinary_trim_reports_a_refused_item_with_held_copies() {
+    check_trim_marker_actions(true);
+}
+
+fn check_trim_marker_actions(refuse: bool) {
     let lab = lab(1);
     lab.build(0);
     let target = lab.target(0);
-    for n in 0..2 {
+    for n in 0..2 + usize::from(refuse) {
         let dir = target.join(format!("debug/incremental/w-{n}"));
         fs::create_dir_all(dir.join("s")).unwrap();
         fs::write(dir.join("s/f"), b"data").unwrap();
@@ -5409,7 +5489,12 @@ fn ordinary_trim_marker_in_second_claimed_copy_leaves_both_copies_intact() {
     }
     let p = lab.sb.root.join("pauses-second-marker");
     fs::create_dir(&p).unwrap();
-    let spec = format!("prune.claim-renamed:{}", p.display());
+    let actions = "prune.before-held-actions";
+    let mut spec = format!("prune.claim-renamed:{0},{actions}:{0}", p.display());
+    let promoted = "prune.trim-promoted";
+    if refuse {
+        spec.push_str(&format!(",{promoted}:{}", p.display()));
+    }
     let mut pruner = prune_cli(
         &lab,
         "live",
@@ -5419,6 +5504,16 @@ fn ordinary_trim_marker_in_second_claimed_copy_leaves_both_copies_intact() {
             ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
         ],
     );
+    let refused = refuse.then(|| {
+        assert!(reached(&p, promoted));
+        let Some(ferric::target::Pending::Trimming { items, .. }) = pending_of(&lab, &target)
+        else {
+            panic!("expected trimming record");
+        };
+        fs::rename(&items[0].1, lab.sb.root.join("other-aside")).unwrap();
+        go(&p, promoted);
+        items[0].0.clone()
+    });
     assert!(reached(&p, "prune.claim-renamed"));
     let Some(ferric::target::Pending::Claiming { claims, .. }) = pending_of(&lab, &target) else {
         panic!("expected claiming record");
@@ -5427,7 +5522,13 @@ fn ordinary_trim_marker_in_second_claimed_copy_leaves_both_copies_intact() {
     let (c0, c1) = (claims[0].claimed.clone(), claims[1].claimed.clone());
     fs::write(c1.join("s").join(ferric::target::MARKER), b"{}").unwrap();
     go(&p, "prune.claim-renamed");
+    assert!(reached(&p, actions));
+    let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target)).unwrap();
+    let available = lease.is_some();
+    drop(lease);
+    go(&p, actions);
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(available, "target lease before held actions");
     let report = prune_out(&lab);
     assert!(c0.is_dir(), "first copy deleted: {report}");
     assert!(c1.is_dir(), "second copy deleted: {report}");
@@ -5435,6 +5536,11 @@ fn ordinary_trim_marker_in_second_claimed_copy_leaves_both_copies_intact() {
     assert!(report.contains("ferric target marker"), "{report}");
     assert!(report.contains(&c0.display().to_string()), "{report}");
     assert!(report.contains(&c1.display().to_string()), "{report}");
+    if let Some(path) = refused {
+        assert_skipped_trim(&lab, &path, "the aside isn't the renamed entry");
+    }
+    assert_skipped_trim(&lab, &c0, "ferric target marker");
+    assert_skipped_trim(&lab, &c1, "ferric target marker");
     assert!(
         report.contains("do not delete or move its paths by hand"),
         "{report}"
@@ -5553,6 +5659,7 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
     let claimed = claimed_path(&lab, &target);
     assert_work_limit_hold(&report, &claimed);
     assert_eq!(held_tree(&claimed), before, "ordinary held files");
+    assert_skipped_trim(&lab, &claimed, "work limit reached");
     assert!(
         claimed.is_dir()
             && report.contains("work limit reached during post-claim verification")
