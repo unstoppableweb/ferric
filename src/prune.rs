@@ -6852,27 +6852,24 @@ fn trim(
                         drop((cargo_locks, overlap, kache, lease));
                         crate::fault::pause("prune.before-held-actions");
                         let reason = err.reason();
-                        let skipped = |path: &Path, reason: &str| {
-                            emit_action(
-                                home,
-                                plan,
-                                "trim",
-                                path,
-                                0,
-                                &Outcome::Skipped {
-                                    reason: reason.to_owned(),
-                                },
-                            );
+                        let skipped = |path: &Path, reason: String| {
+                            emit_action(home, plan, "trim", path, 0, &Outcome::Skipped { reason });
                         };
-                        for copy in &copies {
-                            skipped(&copy.path, reason);
+                        for ((idx, _, _), copy) in asides.iter().zip(&copies) {
+                            skipped(
+                                &renamed[*idx].item.path,
+                                format!("{reason}; claimed copy: {}", copy.path.display()),
+                            );
                         }
                         for (item, why) in &refused {
-                            skipped(&item.path, why);
+                            skipped(&item.path, why.clone());
                         }
-                        return Outcome::Skipped {
-                            reason: held_claim_message(reason, &copies),
-                        };
+                        let mut reason = held_claim_message(reason, &copies);
+                        for (item, error, bytes) in &failures {
+                            emit_trim_failure(home, plan, item, error, *bytes);
+                            reason.push_str(&format!("; {}: {error}", item.path.display()));
+                        }
+                        return Outcome::Skipped { reason };
                     }
                     active_record = claimed_rec;
                     for ((idx, _, _), copy) in asides.into_iter().zip(copies) {
@@ -7069,16 +7066,7 @@ fn trim(
         );
     }
     for (item, error, bytes) in &failures {
-        emit_action(
-            home,
-            plan,
-            "trim",
-            &item.path,
-            *bytes,
-            &Outcome::Failed {
-                error: error.clone(),
-            },
-        );
+        emit_trim_failure(home, plan, item, error, *bytes);
     }
     for (item, why) in &refused {
         emit_action(
@@ -7133,6 +7121,19 @@ fn trim(
         },
         (outcome, _) => outcome,
     }
+}
+
+fn emit_trim_failure(home: &Home, plan: &Plan, item: &Item, error: &str, bytes: u64) {
+    emit_action(
+        home,
+        plan,
+        "trim",
+        &item.path,
+        bytes,
+        &Outcome::Failed {
+            error: error.to_owned(),
+        },
+    );
 }
 
 /// The outcome of the delete step of a trim: the items that were deleted

@@ -5467,7 +5467,7 @@ fn ordinary_trim_directory_removal_uses_recorded_private_name() {
     assert_eq!(pending_of(&lab, &target), None);
 }
 
-fn assert_skipped_trim(lab: &Lab, path: &Path, reason: &str) {
+fn assert_skipped_trim(lab: &Lab, path: &Path, reason: &str, claim: Option<&Path>) {
     let actions: Vec<_> = event_lines(lab, "prune.action")
         .iter()
         .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -5478,27 +5478,40 @@ fn assert_skipped_trim(lab: &Lab, path: &Path, reason: &str) {
     assert_eq!(event["action"], "trim");
     assert_eq!(event["bytes"], 0);
     assert_eq!(event["result"]["result"], "skipped");
-    assert!(event["result"]["reason"].as_str().unwrap().contains(reason));
+    let message = event["result"]["reason"].as_str().unwrap();
+    assert!(message.contains(reason), "{message}");
+    if let Some(claim) = claim {
+        assert!(
+            message.contains(claim.to_str().unwrap()),
+            "claim: {message}"
+        );
+    }
 }
 
 #[test]
 fn ordinary_trim_marker_in_second_claimed_copy_leaves_both_copies_intact() {
-    check_trim_marker_actions(false);
+    check_trim_marker_actions(false, false);
 }
 
 #[test]
 fn ordinary_trim_reports_a_refused_item_with_held_copies() {
-    check_trim_marker_actions(true);
+    check_trim_marker_actions(true, false);
 }
 
-fn check_trim_marker_actions(refuse: bool) {
+#[test]
+fn ordinary_trim_reports_a_failed_item_with_held_copies() {
+    check_trim_marker_actions(false, true);
+}
+
+fn check_trim_marker_actions(refuse: bool, fail: bool) {
     let lab = lab(1);
     lab.build(0);
     let target = lab.target(0);
     let cargo = target.join("debug/.cargo-lock");
     fs::write(&cargo, []).unwrap();
     let kache = lab.sb.home().kache_store().join("target-use.lock");
-    for n in 0..2 + usize::from(refuse) {
+    let count = 2 + usize::from(refuse) + usize::from(fail);
+    for n in 0..count {
         let dir = target.join(format!("debug/incremental/w-{n}"));
         fs::create_dir_all(dir.join("s")).unwrap();
         fs::write(dir.join("s/f"), b"data").unwrap();
@@ -5509,6 +5522,10 @@ fn check_trim_marker_actions(refuse: bool) {
     let actions = "prune.before-held-actions";
     let mut spec = format!("prune.claim-renamed:{0},{actions}:{0}", p.display());
     let promoted = "prune.trim-promoted";
+    let deep = "prune.deep-check";
+    if fail {
+        spec.push_str(&format!(",{deep}:{}", p.display()));
+    }
     if refuse {
         spec.push_str(&format!(",{promoted}:{}", p.display()));
     }
@@ -5521,6 +5538,15 @@ fn check_trim_marker_actions(refuse: bool) {
             ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
         ],
     );
+    let failed = fail.then(|| {
+        assert!(reached(&p, deep));
+        let path = target.join("debug/incremental/w-0");
+        fs::rename(&path, lab.sb.root.join("planned-item")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("data"), b"other").unwrap();
+        go(&p, deep);
+        path
+    });
     let refused = refuse.then(|| {
         assert!(reached(&p, promoted));
         let Some(ferric::target::Pending::Trimming { items, .. }) = pending_of(&lab, &target)
@@ -5532,8 +5558,12 @@ fn check_trim_marker_actions(refuse: bool) {
         items[0].0.clone()
     });
     assert!(reached(&p, "prune.claim-renamed"));
-    let Some(ferric::target::Pending::Claiming { claims, .. }) = pending_of(&lab, &target) else {
+    let Some(ferric::target::Pending::Claiming { claims, previous }) = pending_of(&lab, &target)
+    else {
         panic!("expected claiming record");
+    };
+    let ferric::target::Pending::Trimming { items, .. } = *previous else {
+        panic!("expected trimming record");
     };
     assert_eq!(claims.len(), 2);
     let (c0, c1) = (claims[0].claimed.clone(), claims[1].claimed.clone());
@@ -5560,10 +5590,34 @@ fn check_trim_marker_actions(refuse: bool) {
     assert!(report.contains(&c0.display().to_string()), "{report}");
     assert!(report.contains(&c1.display().to_string()), "{report}");
     if let Some(path) = refused {
-        assert_skipped_trim(&lab, &path, "the aside isn't the renamed entry");
+        assert_skipped_trim(&lab, &path, "the aside isn't the renamed entry", None);
     }
-    assert_skipped_trim(&lab, &c0, "ferric target marker");
-    assert_skipped_trim(&lab, &c1, "ferric target marker");
+    assert_eq!(events(&lab, "prune.action"), count, "trim action count");
+    if let Some(path) = failed {
+        assert_eq!(fs::read(path.join("data")).unwrap(), b"other");
+        let event = trim_item_event(&lab, &path);
+        assert_eq!(event["action"], "trim");
+        assert_eq!(event["bytes"], 0);
+        assert_eq!(event["result"]["result"], "failed");
+        let why = "it isn't the planned entry";
+        assert_eq!(event["result"]["error"], why);
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let outcome = &json["results"][0]["outcome"];
+        assert_eq!(outcome["result"], "skipped");
+        let reason = outcome["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(path.to_str().unwrap()),
+            "failed path: {reason}"
+        );
+        assert!(reason.contains(why), "failed cause: {reason}");
+    }
+    for claim in &claims {
+        let (path, _) = items
+            .iter()
+            .find(|(_, aside)| *aside == claim.aside)
+            .unwrap();
+        assert_skipped_trim(&lab, path, "ferric target marker", Some(&claim.claimed));
+    }
     assert!(
         report.contains("do not delete or move its paths by hand"),
         "{report}"
@@ -5682,7 +5736,8 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
     let claimed = claimed_path(&lab, &target);
     assert_work_limit_hold(&report, &claimed);
     assert_eq!(held_tree(&claimed), before, "ordinary held files");
-    assert_skipped_trim(&lab, &claimed, "work limit reached");
+    assert_skipped_trim(&lab, &dir, "work limit reached", Some(&claimed));
+    assert_eq!(events(&lab, "prune.action"), 1);
     assert!(
         claimed.is_dir()
             && report.contains("work limit reached during post-claim verification")
