@@ -5128,6 +5128,7 @@ fn cleanup_copies(lab: &Lab, recovery: bool, count: usize) -> PathBuf {
 enum CleanupCheck {
     Busy,
     BusyAfterMatch,
+    BusyAfterRetry,
     Stable,
     EqualRecord,
 }
@@ -5136,19 +5137,26 @@ fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
     let lab = lab(1);
     let target = cleanup_copies(&lab, recovery, 3);
     let late = matches!(check, CleanupCheck::BusyAfterMatch);
-    let busy = late || matches!(check, CleanupCheck::Busy);
+    let retry = matches!(check, CleanupCheck::BusyAfterRetry);
+    let busy = late || retry || matches!(check, CleanupCheck::Busy);
+    let next = "prune.before-next-cleanup-lease";
+    let slept = "lease.retry-sleep";
     let point = if late {
-        "prune.before-next-cleanup-lease"
+        next
     } else {
         "prune.before-trim-cleanup-lease"
     };
     let pauses = lab.sb.root.join("pauses");
     fs::create_dir(&pauses).unwrap();
-    let spec = format!("{point}:{}", pauses.display());
+    let dir = pauses.display();
+    let mut spec = format!("{point}:{dir}");
+    if retry {
+        spec.push_str(&format!(",{slept}:{dir},{next}:{dir}"));
+    }
     let trace = lab.sb.root.join("trace");
     let mut env = vec![("FERRIC_TEST_TRACE", trace.to_str().unwrap())];
     match check {
-        CleanupCheck::Busy | CleanupCheck::BusyAfterMatch => {
+        CleanupCheck::Busy | CleanupCheck::BusyAfterMatch | CleanupCheck::BusyAfterRetry => {
             env.push(("FERRIC_TEST_PAUSE", &spec));
             env.push((
                 "FERRIC_TEST_FAULT",
@@ -5162,13 +5170,23 @@ fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
         CleanupCheck::Stable => {}
     }
     let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
-    let lease = busy.then(|| {
+    let hold = |point| {
         assert!(reached(&pauses, point), "{}", prune_out(&lab));
         let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target))
             .unwrap()
             .unwrap();
         go(&pauses, point);
         lease
+    };
+    let lease = busy.then(|| {
+        let first = hold(point);
+        if !retry {
+            return first;
+        }
+        assert!(reached(&pauses, slept));
+        drop(first);
+        go(&pauses, slept);
+        hold(next)
     });
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     drop(lease);
@@ -5177,8 +5195,7 @@ fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
     assert_eq!(count("prune.cleanup-attempt"), 3, "{log}");
     if busy {
         assert!(prune_out(&lab).contains("the lease is busy"));
-        assert_eq!(count("prune.cleanup-decode"), usize::from(late));
-        assert_eq!(count("prune.cleanup-retry"), 1, "cleanup retry windows");
+        assert_eq!(count("prune.cleanup-decode"), usize::from(late || retry));
         let (_, later) = log.split_once("prune.cleanup-retry").unwrap();
         let following = later.matches("prune.cleanup-attempt\n").count();
         assert_eq!(following, 2 - usize::from(late));
@@ -5190,8 +5207,13 @@ fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
                 calls.matches("lease.retry-sleep").count()
             })
             .collect();
-        let expected = if late { [0, 9, 0] } else { [9, 0, 0] };
+        let expected = match check {
+            CleanupCheck::BusyAfterRetry => [1, 0, 0],
+            CleanupCheck::BusyAfterMatch => [0, 9, 0],
+            _ => [9, 0, 0],
+        };
         assert_eq!(sleeps, expected, "cleanup sleeps: late={late}");
+        assert_eq!(count("prune.cleanup-retry"), 1, "cleanup retry windows");
     } else {
         assert_eq!(pending_of(&lab, &target), None);
         let expected = 1 + usize::from(matches!(check, CleanupCheck::EqualRecord));
@@ -5217,6 +5239,16 @@ fn trim_cleanup_retries_when_the_second_lease_is_busy() {
 #[test]
 fn trim_cleanup_retries_when_the_second_recovery_lease_is_busy() {
     check_cleanup_pass(true, CleanupCheck::BusyAfterMatch);
+}
+
+#[test]
+fn trim_cleanup_skips_the_wait_after_a_successful_retry() {
+    check_cleanup_pass(false, CleanupCheck::BusyAfterRetry);
+}
+
+#[test]
+fn trim_cleanup_skips_the_wait_after_a_successful_recovery_retry() {
+    check_cleanup_pass(true, CleanupCheck::BusyAfterRetry);
 }
 
 #[test]
