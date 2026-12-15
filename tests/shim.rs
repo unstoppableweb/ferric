@@ -1798,6 +1798,72 @@ fn a_stopped_ledger_holder_is_named_and_waited_out() {
     assert_eq!(sb.log_lines(), vec!["ran", "ran"]);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn the_same_ledger_holder_is_named_once_across_nesting_and_acquisition() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    let slot = sb.hold_build_slot();
+    let pool = sb.pool(Pool::Build);
+    let trace = sb.root.join("waiter.trace");
+    fs::write(&trace, "").unwrap();
+    let points = ["nest.before-decide", "acquire.queued"];
+    let pauses = points
+        .map(|point| format!("{point}:{}", sb.root.display()))
+        .join(",");
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("FERRIC_TEST_LEDGER_WAIT_MS", "300"),
+            (ferric::fault::PAUSE_ENV, &pauses),
+            (ferric::fault::TRACE_ENV, trace.to_str().unwrap()),
+        ],
+    );
+    let attempts = || {
+        fs::read_to_string(&trace)
+            .unwrap()
+            .matches(" ledger.waiting\n")
+            .count()
+    };
+    for point in points {
+        assert!(
+            wait_until(Duration::from_secs(10), || sb
+                .root
+                .join(format!("{point}.reached"))
+                .exists()),
+            "the build did not reach {point}"
+        );
+        let ledger = slots::Ledger::exclusive(&pool).unwrap();
+        let before = attempts();
+        fs::write(sb.root.join(format!("{point}.go")), "").unwrap();
+        assert!(
+            wait_until(Duration::from_secs(10), || attempts() >= before + 2),
+            "the build did not retry the ledger after {point}"
+        );
+        drop(ledger);
+    }
+    drop(slot);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(sb.log_lines(), vec!["ran"]);
+    let stderr = run.stderr();
+    let holder = format!("by process {} (start ", std::process::id());
+    assert!(
+        stderr.contains(&holder),
+        "the holder was not named: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("still waiting").count(),
+        1,
+        "expected one ledger notice across nesting and acquisition:\n{stderr}"
+    );
+    let (before_slot, _) = stderr
+        .split_once("waiting for a build slot")
+        .expect("the build did not report the slot wait");
+    assert!(
+        before_slot.contains(&holder),
+        "expected the ledger notice before the slot wait:\n{stderr}"
+    );
+}
+
 #[test]
 fn a_held_ledger_while_queued_for_a_slot_is_waited_out() {
     // The build is queued for the only slot, inside its acquisition loop
