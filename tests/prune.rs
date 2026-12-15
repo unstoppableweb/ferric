@@ -4916,7 +4916,11 @@ fn pause_cleanup_with(lab: &Lab, point: &str, faults: &str) -> (Supervised, Path
     assert!(reached(&pauses, point), "{}", prune_out(lab));
     let copy = claimed_path(lab, &lab.target(0));
     let dir = copy.parent().unwrap().to_path_buf();
-    assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    if point == "prune.before-trim-record-update" {
+        assert!(!dir.try_exists().unwrap());
+    } else {
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    }
     (pruner, pauses, dir)
 }
 
@@ -4980,19 +4984,29 @@ fn trim_cleanup_reports_the_removed_copy_when_another_pruner_clears_the_claim() 
 
 #[test]
 fn trim_cleanup_reports_the_record_of_another_trim() {
-    check_other_trim("procscan-skip-uninspectable", false);
-    check_other_trim("procscan-skip-uninspectable,trim-delete-sync-error", true);
+    let point = "prune.before-trim-cleanup-lease";
+    check_other_trim(point, false);
+    check_other_trim(point, true);
 }
 
-fn check_other_trim(faults: &str, sync_error: bool) {
+#[test]
+fn trim_cleanup_reports_a_pending_record_at_the_final_check() {
+    check_other_trim("prune.before-trim-record-update", false);
+}
+
+fn check_other_trim(point: &str, sync_error: bool) {
     use std::os::unix::fs::MetadataExt as _;
     let lab = lab(1);
     let target = cleanup_copies(&lab, false, 1);
     let item = target.join("debug/deps/gone-0.dsym.tar");
     let bytes = fs::metadata(&item).unwrap().blocks() * 512;
-    let point = "prune.before-trim-cleanup-lease";
+    let faults = if sync_error {
+        "procscan-skip-uninspectable,trim-delete-sync-error"
+    } else {
+        "procscan-skip-uninspectable"
+    };
     let (mut first, pauses, dir) = pause_cleanup_with(&lab, point, faults);
-    let ids = ferric::target::ids(&dir).unwrap();
+    let ids = ferric::target::ids(&dir);
     let next = target.join("debug/incremental/w-next");
     fs::create_dir_all(next.join("s")).unwrap();
     fs::write(next.join("s/data"), b"other").unwrap();
@@ -5014,7 +5028,7 @@ fn check_other_trim(faults: &str, sync_error: bool) {
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
     unchanged();
     assert_eq!(entry(), retained);
-    assert_eq!(ferric::target::ids(&dir), Some(ids));
+    assert_eq!(ferric::target::ids(&dir), ids);
     assert_eq!(fs::read(copy.join("s/data")).unwrap(), b"other");
     let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
     let outcome = &report["results"][0]["outcome"];
@@ -5481,6 +5495,9 @@ fn check_trim_marker_actions(refuse: bool) {
     let lab = lab(1);
     lab.build(0);
     let target = lab.target(0);
+    let cargo = target.join("debug/.cargo-lock");
+    fs::write(&cargo, []).unwrap();
+    let kache = lab.sb.home().kache_store().join("target-use.lock");
     for n in 0..2 + usize::from(refuse) {
         let dir = target.join(format!("debug/incremental/w-{n}"));
         fs::create_dir_all(dir.join("s")).unwrap();
@@ -5523,12 +5540,18 @@ fn check_trim_marker_actions(refuse: bool) {
     fs::write(c1.join("s").join(ferric::target::MARKER), b"{}").unwrap();
     go(&p, "prune.claim-renamed");
     assert!(reached(&p, actions));
+    let early = event_lines(&lab, "prune.action").len();
+    let kache_free = fs::File::open(kache).unwrap().try_lock().is_ok();
+    let cargo_free = fs::File::open(cargo).unwrap().try_lock().is_ok();
     let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target)).unwrap();
     let available = lease.is_some();
     drop(lease);
     go(&p, actions);
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     assert!(available, "target lease before held actions");
+    assert!(kache_free, "Kache lock before held actions");
+    assert!(cargo_free, "cargo lock before held actions");
+    assert_eq!(early, 0, "early trim actions");
     let report = prune_out(&lab);
     assert!(c0.is_dir(), "first copy deleted: {report}");
     assert!(c1.is_dir(), "second copy deleted: {report}");

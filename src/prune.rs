@@ -7019,17 +7019,23 @@ fn trim(
         } else {
             if all_done {
                 crate::fault::trace("prune.trim-record-cleared");
+                crate::fault::pause("prune.before-trim-record-update");
             }
             let held = std::cell::Cell::new(None);
             let matches = |pending: &Pending| {
-                *pending == active_record
-                    && renamed.iter().zip(&claimed_copies).all(|(moved, claim)| {
-                        let Some(copy) = claim else { return true };
-                        let parent = moved.item.path.parent().unwrap_or(&plan.target);
-                        parent_without_claim(parent, copy)
-                            .map_err(|note| held.set(Some(note)))
-                            .is_ok()
-                    })
+                if *pending != active_record {
+                    if ordinary_trim {
+                        held.set(Some(REPLACED_RECORD.to_owned()));
+                    }
+                    return false;
+                }
+                renamed.iter().zip(&claimed_copies).all(|(moved, claim)| {
+                    let Some(copy) = claim else { return true };
+                    let parent = moved.item.path.parent().unwrap_or(&plan.target);
+                    parent_without_claim(parent, copy)
+                        .map_err(|note| held.set(Some(note)))
+                        .is_ok()
+                })
             };
             let note = update_record(home, &plan.id, matches, next)
                 .unwrap_or_else(|f| Some(f.note(&active_record)));
