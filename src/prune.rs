@@ -5376,6 +5376,7 @@ fn remove_claimed_copy(
     copy: &ClaimedCopy,
     expected: (u64, u64),
     pacer: &mut Pacer<'_>,
+    on_resolved: impl FnOnce(),
 ) -> Result<io::Result<crate::fsat::Removal>, (bool, &'static str)> {
     let entry_name = OsStr::new(CLAIM_ENTRY);
     let claim_dir = match open_claimed_dir(parent_dir, copy) {
@@ -5400,7 +5401,7 @@ fn remove_claimed_copy(
                     remove_claim_dir(parent_path, copy)?;
                 }
                 target::Stored::Unreadable(reason) => return Err(io::Error::other(reason)),
-                target::Stored::Absent | target::Stored::Entry(_) => {}
+                target::Stored::Absent | target::Stored::Entry(_) => on_resolved(),
             }
         }
         Ok(r)
@@ -6793,6 +6794,7 @@ fn trim(
                     c,
                     expected,
                     pacer,
+                    || {},
                 ) {
                     Ok(res) => Some(res),
                     Err((_, why)) => {
@@ -8022,6 +8024,7 @@ fn finish_one(
             // The asides that this pass removed: their names are checked at
             // the clear too.
             let mut removed_names: Vec<usize> = Vec::new();
+            let mut claim_resolved = false;
             for (index, (((dir, name, recorded, path), claim_copy), size)) in
                 found.iter().zip(&claimed_copies).zip(sizes).enumerate()
             {
@@ -8043,6 +8046,7 @@ fn finish_one(
                         claim_copy,
                         *recorded,
                         pacer,
+                        || claim_resolved = true,
                     ) {
                         Ok(res) => (false, Some(res)),
                         Err((is_err, _)) => (is_err, None),
@@ -8139,7 +8143,7 @@ fn finish_one(
                 })
             };
             // The same check runs again right before the record is cleared.
-            let final_ok = all_bound(&removed_names) && claims_gone();
+            let final_ok = all_bound(&removed_names) && (claim_resolved || claims_gone());
             if !final_ok {
                 errors.push(last_check());
             }
@@ -8174,6 +8178,8 @@ fn finish_one(
                 } else {
                     Outcome::Failed { error: note }
                 }
+            } else if errors.is_empty() && claim_resolved {
+                Outcome::Done { bytes: freed }
             } else if errors.is_empty() {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-record-clear");
@@ -8216,6 +8222,7 @@ fn finish_one(
                 }
             } else {
                 if final_ok
+                    && !claim_resolved
                     && deferred == 0
                     && !claim_indices.is_empty()
                     && removed_names.len() == claim_indices.len()

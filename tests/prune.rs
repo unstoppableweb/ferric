@@ -4879,29 +4879,48 @@ fn pause_trim_cleanup(lab: &Lab, point: &str) -> (Supervised, PathBuf, PathBuf) 
     (pruner, pauses, dir)
 }
 
-#[test]
-fn trim_cleanup_leaves_the_empty_directory_when_recovery_clears_the_claim() {
+fn check_trim_cleanup_after_clear(recovery: bool) {
     let lab = lab(1);
     lab.build(0);
     let target = lab.target(0);
-    fs::write(target.join("debug/deps/gone.dsym.tar"), b"copy").unwrap();
+    let outcomes = if recovery {
+        one_copy_record(&lab);
+        "leftovers"
+    } else {
+        fs::write(target.join("debug/deps/gone.dsym.tar"), b"copy").unwrap();
+        "results"
+    };
     let point = "prune.before-trim-cleanup-lease";
     let (mut first, pauses, dir) = pause_trim_cleanup(&lab, point);
     let ids = ferric::target::ids(&dir).unwrap();
     let mut second = prune_cli_to(&lab, "second.json", "live", &["--apply"], &[]);
     let status = second.wait();
-    let cleared = pending_of(&lab, &target).is_none();
+    let entry = || ferric::target::entry(&lab.sb.home(), &lab.id(&target)).unwrap();
+    let cleared = entry();
     go(&pauses, point);
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
     assert_eq!(status, Some(0), "{}", second.stderr());
-    assert!(cleared);
-    assert_eq!(pending_of(&lab, &target), None);
+    assert!(cleared.pending.is_none());
+    assert_eq!(entry(), cleared);
     assert_eq!(
         ferric::target::ids(&dir),
         Some(ids),
         "directory after clear"
     );
     assert!(fs::read_dir(dir).unwrap().next().is_none());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report[outcomes][0]["outcome"];
+    assert_eq!(outcome["result"], "done", "copy removal result: {outcome}");
+}
+
+#[test]
+fn trim_cleanup_leaves_the_empty_directory_when_recovery_clears_the_claim() {
+    check_trim_cleanup_after_clear(false);
+}
+
+#[test]
+fn trim_cleanup_reports_the_removed_copy_when_another_pruner_clears_the_claim() {
+    check_trim_cleanup_after_clear(true);
 }
 
 #[test]
