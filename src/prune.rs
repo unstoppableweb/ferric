@@ -8899,6 +8899,9 @@ pub fn run(
 }
 
 #[cfg(test)]
+mod trim_claim;
+
+#[cfg(test)]
 mod tests {
     use super::{ClearFailure, Outcome, Pass, Pending, Work, trim_outcome};
     use std::path::Path;
