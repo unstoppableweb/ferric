@@ -4867,6 +4867,105 @@ fn paced_ordinary_trim_keeps_trimming_record_when_budget_defers_copy() {
     ));
 }
 
+fn pause_trim_cleanup(lab: &Lab, point: &str) -> (Supervised, PathBuf, PathBuf) {
+    let pauses = lab.sb.root.join("pauses-trim-cleanup");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("{point}:{}", pauses.display());
+    let pruner = prune_cli(lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, point), "{}", prune_out(lab));
+    let copy = claimed_path(lab, &lab.target(0));
+    let dir = copy.parent().unwrap().to_path_buf();
+    assert!(fs::read_dir(&dir).unwrap().next().is_none());
+    (pruner, pauses, dir)
+}
+
+fn check_trim_cleanup_after_clear(recovery: bool) {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let outcomes = if recovery {
+        one_copy_record(&lab);
+        "leftovers"
+    } else {
+        fs::write(target.join("debug/deps/gone.dsym.tar"), b"copy").unwrap();
+        "results"
+    };
+    let point = "prune.before-trim-cleanup-lease";
+    let (mut first, pauses, dir) = pause_trim_cleanup(&lab, point);
+    let ids = ferric::target::ids(&dir).unwrap();
+    let mut second = prune_cli_to(&lab, "second.json", "live", &["--apply"], &[]);
+    let status = second.wait();
+    let entry = || ferric::target::entry(&lab.sb.home(), &lab.id(&target)).unwrap();
+    let cleared = entry();
+    go(&pauses, point);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    assert_eq!(status, Some(0), "{}", second.stderr());
+    assert!(cleared.pending.is_none());
+    assert_eq!(entry(), cleared);
+    assert_eq!(
+        ferric::target::ids(&dir),
+        Some(ids),
+        "directory after clear"
+    );
+    assert!(fs::read_dir(dir).unwrap().next().is_none());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report[outcomes][0]["outcome"];
+    assert_eq!(outcome["result"], "done", "copy removal result: {outcome}");
+}
+
+#[test]
+fn trim_cleanup_leaves_the_empty_directory_when_recovery_clears_the_claim() {
+    check_trim_cleanup_after_clear(false);
+}
+
+#[test]
+fn trim_cleanup_reports_the_removed_copy_when_another_pruner_clears_the_claim() {
+    check_trim_cleanup_after_clear(true);
+}
+
+#[test]
+fn trim_cleanup_holds_the_target_lease_during_directory_removal() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, _, _) = one_copy_record(&lab);
+    let point = "prune.before-claim-dir-remove";
+    let (mut pruner, pauses, dir) = pause_trim_cleanup(&lab, point);
+    let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target)).unwrap();
+    let busy = lease.is_none();
+    drop(lease);
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert!(busy, "lease during directory removal");
+    assert!(!dir.exists());
+    assert_eq!(pending_of(&lab, &target), None);
+}
+
+#[test]
+fn trim_cleanup_keeps_the_claim_when_the_target_lease_is_busy() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, _, _) = one_copy_record(&lab);
+    let point = "prune.before-trim-cleanup-lease";
+    let (mut pruner, pauses, dir) = pause_trim_cleanup(&lab, point);
+    let record = pending_of(&lab, &target);
+    let ids = ferric::target::ids(&dir).unwrap();
+    let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target))
+        .unwrap()
+        .unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    drop(lease);
+    assert_eq!(
+        ferric::target::ids(&dir),
+        Some(ids),
+        "directory on busy lease"
+    );
+    assert_eq!(pending_of(&lab, &target), record);
+    let report = prune_out(&lab);
+    assert!(report.contains("the lease is busy"), "{report}");
+    assert!(report.contains("\"result\": \"partial\""), "{report}");
+}
+
 #[test]
 fn ordinary_trim_directory_removal_uses_recorded_private_name() {
     let lab = lab(1);
