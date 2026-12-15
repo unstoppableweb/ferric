@@ -5127,6 +5127,7 @@ fn cleanup_copies(lab: &Lab, recovery: bool, count: usize) -> PathBuf {
 
 enum CleanupCheck {
     Busy,
+    BusyAfterMatch,
     Stable,
     EqualRecord,
 }
@@ -5134,14 +5135,26 @@ enum CleanupCheck {
 fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
     let lab = lab(1);
     let target = cleanup_copies(&lab, recovery, 3);
-    let point = "prune.before-trim-cleanup-lease";
+    let late = matches!(check, CleanupCheck::BusyAfterMatch);
+    let busy = late || matches!(check, CleanupCheck::Busy);
+    let point = if late {
+        "prune.before-next-cleanup-lease"
+    } else {
+        "prune.before-trim-cleanup-lease"
+    };
     let pauses = lab.sb.root.join("pauses");
     fs::create_dir(&pauses).unwrap();
     let spec = format!("{point}:{}", pauses.display());
     let trace = lab.sb.root.join("trace");
     let mut env = vec![("FERRIC_TEST_TRACE", trace.to_str().unwrap())];
     match check {
-        CleanupCheck::Busy => env.push(("FERRIC_TEST_PAUSE", &spec)),
+        CleanupCheck::Busy | CleanupCheck::BusyAfterMatch => {
+            env.push(("FERRIC_TEST_PAUSE", &spec));
+            env.push((
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,trace-cleanup-sleeps",
+            ));
+        }
         CleanupCheck::EqualRecord => env.push((
             "FERRIC_TEST_FAULT",
             "procscan-skip-uninspectable,trim-equal-record",
@@ -5149,7 +5162,7 @@ fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
         CleanupCheck::Stable => {}
     }
     let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
-    let lease = matches!(check, CleanupCheck::Busy).then(|| {
+    let lease = busy.then(|| {
         assert!(reached(&pauses, point), "{}", prune_out(&lab));
         let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target))
             .unwrap()
@@ -5162,12 +5175,23 @@ fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
     let log = fs::read_to_string(trace).unwrap();
     let count = |marker: &str| log.lines().filter(|line| line.ends_with(marker)).count();
     assert_eq!(count("prune.cleanup-attempt"), 3, "{log}");
-    if matches!(check, CleanupCheck::Busy) {
+    if busy {
         assert!(prune_out(&lab).contains("the lease is busy"));
-        assert_eq!(count("prune.cleanup-decode"), 0);
+        assert_eq!(count("prune.cleanup-decode"), usize::from(late));
         assert_eq!(count("prune.cleanup-retry"), 1, "cleanup retry windows");
         let (_, later) = log.split_once("prune.cleanup-retry").unwrap();
-        assert_eq!(later.matches("prune.cleanup-attempt").count(), 2);
+        let following = later.matches("prune.cleanup-attempt\n").count();
+        assert_eq!(following, 2 - usize::from(late));
+        let sleeps: Vec<_> = log
+            .split("prune.cleanup-attempt\n")
+            .skip(1)
+            .map(|attempt| {
+                let (calls, _) = attempt.split_once("prune.cleanup-attempt-end").unwrap();
+                calls.matches("lease.retry-sleep").count()
+            })
+            .collect();
+        let expected = if late { [0, 9, 0] } else { [9, 0, 0] };
+        assert_eq!(sleeps, expected, "cleanup sleeps: late={late}");
     } else {
         assert_eq!(pending_of(&lab, &target), None);
         let expected = 1 + usize::from(matches!(check, CleanupCheck::EqualRecord));
@@ -5183,6 +5207,16 @@ fn trim_cleanup_shares_one_retry_window() {
 #[test]
 fn trim_cleanup_shares_one_recovery_retry_window() {
     check_cleanup_pass(true, CleanupCheck::Busy);
+}
+
+#[test]
+fn trim_cleanup_retries_when_the_second_lease_is_busy() {
+    check_cleanup_pass(false, CleanupCheck::BusyAfterMatch);
+}
+
+#[test]
+fn trim_cleanup_retries_when_the_second_recovery_lease_is_busy() {
+    check_cleanup_pass(true, CleanupCheck::BusyAfterMatch);
 }
 
 #[test]
@@ -5202,7 +5236,7 @@ fn trim_cleanup_decodes_for_a_distinct_equal_record() {
 
 #[test]
 fn trim_cleanup_checks_the_registration_again_between_copies() {
-    for case in ["changed", "missing", "unreadable"] {
+    for case in ["changed", "missing", "malformed", "read", "stat", "mtime"] {
         let lab = lab(1);
         let target = cleanup_copies(&lab, true, 2);
         let home = lab.sb.home();
@@ -5211,7 +5245,18 @@ fn trim_cleanup_checks_the_registration_again_between_copies() {
         let pauses = lab.sb.root.join("pauses");
         fs::create_dir(&pauses).unwrap();
         let spec = format!("{point}:{}", pauses.display());
-        let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+        let trace = lab.sb.root.join("trace");
+        let mut env = vec![
+            ("FERRIC_TEST_PAUSE", spec.as_str()),
+            ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
+        ];
+        if case == "stat" {
+            env.push((
+                "FERRIC_TEST_FAULT",
+                "procscan-skip-uninspectable,cleanup-stat-error",
+            ));
+        }
+        let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
         assert!(reached(&pauses, point), "{}", prune_out(&lab));
         let mut entry = ferric::target::entry(&home, &id).unwrap();
         let Some(ferric::target::Pending::Claiming { claims, .. }) = &mut entry.pending else {
@@ -5229,17 +5274,52 @@ fn trim_cleanup_checks_the_registration_again_between_copies() {
             "missing" => registry
                 .rename_new(name.as_ref(), "saved".as_ref())
                 .unwrap(),
-            _ => write_entry(&home, &id, b"{"),
+            "malformed" => write_entry(&home, &id, b"{"),
+            "read" => write_entry(&home, &id, b"\xff"),
+            "mtime" => {
+                let file = registry
+                    .open_existing(name.as_ref(), true)
+                    .unwrap()
+                    .unwrap();
+                let mut before = ferric::fsat::file_stat(&file).unwrap();
+                file.set_modified(before.mtime + Duration::from_secs(5))
+                    .unwrap();
+                let after = ferric::fsat::file_stat(&file).unwrap();
+                assert_ne!(before.mtime, after.mtime);
+                before.mtime = after.mtime;
+                assert_eq!(after, before);
+            }
+            "stat" => {}
+            _ => unreachable!(),
         }
         let saved = registry.ids(name.as_ref()).unwrap();
+        let unchanged =
+            matches!(case, "stat" | "read").then(|| unchanged_registration(&lab, &target));
         go(&pauses, point);
         assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        let report = prune_out(&lab);
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let result = &json["leftovers"][0]["outcome"]["result"];
+        if case == "mtime" {
+            let log = fs::read_to_string(trace).unwrap();
+            let decodes = log.matches("prune.cleanup-decode").count();
+            assert_eq!(decodes, 2, "mtime decodes");
+            assert!(!dir.exists());
+            assert_eq!(result, "done");
+            assert_eq!(pending_of(&lab, &target), None);
+            continue;
+        }
         assert_eq!(ferric::target::ids(&dir), Some(ids), "directory: {case}");
         assert_eq!(registry.ids(name.as_ref()).unwrap(), saved);
-        let report = prune_out(&lab);
+        if let Some(check) = unchanged {
+            check();
+            assert_eq!(result, "partial");
+        }
         match case {
             "changed" => assert!(report.contains("record is pending"), "{report}"),
-            "missing" => assert!(report.contains("\"result\": \"done\""), "{report}"),
+            "missing" => assert_eq!(result, "done"),
+            "stat" => assert!(report.contains("registration stat error"), "{report}"),
+            "read" => assert!(report.contains("can't be read"), "{report}"),
             _ => assert!(report.contains("can't be decoded"), "{report}"),
         }
     }
@@ -5403,6 +5483,13 @@ fn trim_recovery_marker_in_second_claimed_copy_reports_marker_veto_and_keeps_bot
     );
 }
 
+fn held_tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    snapshot(root)
+        .into_iter()
+        .map(|(path, bytes)| (path.strip_prefix(root).unwrap().to_owned(), bytes))
+        .collect()
+}
+
 fn assert_work_limit_hold(report: &str, claimed: &Path) {
     assert!(report.contains("removal claim held"), "work limit hold:");
     assert!(report.contains("held until inspection"), "{report}");
@@ -5422,6 +5509,8 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
         fs::write(dir.join(format!("s/e{n}")), b"x").unwrap();
     }
     age(&dir, 30);
+    let before = held_tree(&dir);
+    assert_eq!(before.len(), 41);
     let env = [
         ("FERRIC_TEST_WORK_LIMIT", "155"),
         ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
@@ -5431,6 +5520,7 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
     let report = prune_out(&lab);
     let claimed = claimed_path(&lab, &target);
     assert_work_limit_hold(&report, &claimed);
+    assert_eq!(held_tree(&claimed), before, "ordinary held files");
     assert!(
         claimed.is_dir()
             && report.contains("work limit reached during post-claim verification")
@@ -5448,7 +5538,7 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
         &[("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")],
     );
     assert_eq!(retry.wait(), Some(0), "{}", retry.stderr());
-    assert!(claimed.is_dir(), "{}", prune_out(&lab));
+    assert_eq!(held_tree(&claimed), before, "ordinary retry files");
     assert!(prune_out(&lab).contains("removal claim held"));
     assert_eq!(events(&lab, "prune.gc"), 0);
 }
@@ -5461,6 +5551,8 @@ fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
     for n in 0..60 {
         fs::write(aside.join(format!("nested/e{n}")), b"x").unwrap();
     }
+    let before = held_tree(&aside);
+    assert_eq!(before.len(), 62);
     let env = [
         ("FERRIC_TEST_WORK_LIMIT", "100"),
         ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
@@ -5470,6 +5562,7 @@ fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
     let report = prune_out(&lab);
     let claimed = claimed_path(&lab, &target);
     assert_work_limit_hold(&report, &claimed);
+    assert_eq!(held_tree(&claimed), before, "recovery held files");
     let event = trim_item_event(&lab, &claimed);
     assert_eq!(event["action"], "finish");
     assert_eq!(event["bytes"], 0);
@@ -5485,6 +5578,11 @@ fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
         pending_of(&lab, &target),
         Some(ferric::target::Pending::Claiming { .. })
     ));
+    let mut retry = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(retry.wait(), Some(0), "{}", retry.stderr());
+    assert!(prune_out(&lab).contains("removal claim held"));
+    assert_eq!(held_tree(&claimed), before, "recovery retry files");
+    assert_eq!(events(&lab, "prune.gc"), 0);
 }
 
 #[test]
