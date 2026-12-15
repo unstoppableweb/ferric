@@ -5370,6 +5370,7 @@ fn held_claim_message(reason: &str, copies: &[ClaimedCopy]) -> String {
 }
 
 fn remove_claimed_copy(
+    (home, id, pending): (&Home, &str, &Pending),
     parent_dir: &crate::fsat::Dir,
     parent_path: &Path,
     copy: &ClaimedCopy,
@@ -5391,7 +5392,16 @@ fn remove_claimed_copy(
     drop(claim_dir);
     Ok(res.and_then(|r| {
         if matches!(r, crate::fsat::Removal::Removed) {
-            remove_claim_dir(parent_path, copy)?;
+            crate::fault::pause("prune.before-trim-cleanup-lease");
+            let _lease = crate::lease::try_exclusive_briefly(home, id)?
+                .ok_or_else(|| io::Error::other("the lease is busy during trim cleanup"))?;
+            match target::stored(home, id)? {
+                target::Stored::Entry(entry) if entry.pending.as_ref() == Some(pending) => {
+                    remove_claim_dir(parent_path, copy)?;
+                }
+                target::Stored::Unreadable(reason) => return Err(io::Error::other(reason)),
+                target::Stored::Absent | target::Stored::Entry(_) => {}
+            }
         }
         Ok(r)
     }))
@@ -6777,6 +6787,7 @@ fn trim(
         let removed = if let Some(c) = claimed {
             match m.item.ids {
                 Some(expected) => match remove_claimed_copy(
+                    (home, &plan.id, &active_record),
                     &m.dir,
                     m.item.path.parent().unwrap_or(&plan.target),
                     c,
@@ -8026,6 +8037,7 @@ fn finish_one(
                 // bytes are freed, and the copy stays aside with its record.
                 let (looked_err, removed) = if let Some(claim_copy) = claim_copy {
                     match remove_claimed_copy(
+                        (home, &entry.id, &active_record),
                         dir,
                         path.parent().unwrap_or(&entry.target),
                         claim_copy,
