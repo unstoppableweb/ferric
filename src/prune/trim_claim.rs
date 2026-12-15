@@ -182,13 +182,20 @@ fn inspect_claim(root: &Dir, bound: &BoundClaim<'_>, work: &mut Work) -> Result<
         if opened_stat != stat {
             return Err(Hold::Identity);
         }
-        let (entries, extra) = dir.entries_limited(1)?;
-        work.charge(entries.len() as u64)
-            .map_err(|_| Hold::WorkLimit)?;
-        if extra || private.is_some() && !entries.is_empty() {
+        let mut entry = None;
+        let listed = dir.visit_limited(1, &mut |child, _| {
+            work.charge(1)?;
+            entry = Some(child.to_owned());
+            Ok(())
+        });
+        if work.exhausted {
+            return Err(Hold::WorkLimit);
+        }
+        let (_, extra) = listed?;
+        if extra || private.is_some() && entry.is_some() {
             return Err(Hold::UnexpectedEntry);
         }
-        if let Some((child, _)) = entries.first() {
+        if let Some(child) = entry.as_deref() {
             if child != CLAIM_ENTRY && child != bound.copy_rm {
                 return Err(Hold::UnexpectedEntry);
             }

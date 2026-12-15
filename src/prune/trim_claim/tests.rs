@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt as _, symlink};
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
 use super::{Entry, Hold, Location, Pending, Work, bind_claims, classify_trim_claim};
@@ -73,11 +73,12 @@ fn fixture() -> (tempfile::TempDir, Entry, RemovalClaim) {
     (temp, entry, claim)
 }
 
-type Snapshot = BTreeMap<PathBuf, ((u64, u64), Vec<u8>)>;
+type Snapshot = BTreeMap<PathBuf, ((u64, u64), u32, Vec<u8>)>;
 
 fn snapshot(path: &Path) -> Snapshot {
     let mut result = Snapshot::new();
-    let kind = fs::symlink_metadata(path).unwrap().file_type();
+    let metadata = fs::symlink_metadata(path).unwrap();
+    let kind = metadata.file_type();
     let data = if kind.is_dir() {
         for child in fs::read_dir(path).unwrap() {
             result.extend(snapshot(&child.unwrap().path()));
@@ -92,7 +93,11 @@ fn snapshot(path: &Path) -> Snapshot {
     } else {
         fs::read(path).unwrap()
     };
-    result.insert(path.into(), (ids(path).unwrap(), data));
+    let mode = metadata.permissions().mode();
+    result.insert(
+        path.into(),
+        (crate::target::metadata_ids(&metadata), mode, data),
+    );
     result
 }
 
@@ -169,6 +174,28 @@ fn claim_names_must_match_the_recorded_layout() {
 }
 
 #[test]
+fn a_matched_trim_item_rejects_a_traversal_component() {
+    let (_temp, mut entry, claim) = fixture();
+    let parent = entry.target.join("debug/../debug/incremental");
+    let Some(Pending::Claiming { previous, claims }) = &mut entry.pending else {
+        unreachable!()
+    };
+    let Pending::Trimming { items, .. } = previous.as_mut() else {
+        unreachable!()
+    };
+    let aside = parent.join(claim.aside.file_name().unwrap());
+    items[0] = (parent.join("cache"), aside.clone());
+    claims[0].aside = aside;
+    let dir = claim.claimed.parent().unwrap().file_name().unwrap();
+    claims[0].claimed = parent.join(dir).join("copy");
+    assert_eq!(
+        observe(&entry, 100),
+        Err(Hold::BadPath),
+        "expected a hold for a matched traversal"
+    );
+}
+
+#[test]
 fn duplicate_claims_overlap() {
     let (_temp, mut entry, claim) = fixture();
     claims(&mut entry).push(claim);
@@ -207,6 +234,45 @@ fn a_link_is_not_the_recorded_copy() {
     );
 }
 
+fn link_to_same_directory(path: &Path) {
+    let saved = path.with_file_name("saved");
+    fs::rename(path, &saved).unwrap();
+    symlink(saved, path).unwrap();
+}
+
+#[test]
+fn a_link_at_the_target_holds_the_batch() {
+    let (_temp, entry, _) = fixture();
+    link_to_same_directory(&entry.target);
+    assert_eq!(
+        observe(&entry, 100),
+        Err(Hold::ReadError),
+        "expected a hold for a target link"
+    );
+}
+
+#[test]
+fn a_link_at_an_intermediate_parent_holds_the_batch() {
+    let (_temp, entry, _) = fixture();
+    link_to_same_directory(&entry.target.join("debug"));
+    assert_eq!(
+        observe(&entry, 100),
+        Err(Hold::ReadError),
+        "expected a hold for an intermediate link"
+    );
+}
+
+#[test]
+fn a_link_at_the_claim_directory_holds_the_batch() {
+    let (_temp, entry, claim) = fixture();
+    link_to_same_directory(claim.claimed.parent().unwrap());
+    assert_eq!(
+        observe(&entry, 100),
+        Err(Hold::Identity),
+        "expected a hold for a claim directory link"
+    );
+}
+
 #[test]
 fn a_missing_parent_leaves_the_location_unknown() {
     let (_temp, entry, claim) = fixture();
@@ -228,6 +294,31 @@ fn the_directory_listing_uses_the_shared_budget() {
         "expected a bounded listing"
     );
     assert_eq!(observe(&entry, 3), Ok(vec![Location::Copy]));
+}
+
+#[test]
+fn snapshots_record_mode_only_changes() {
+    let (_temp, entry, claim) = fixture();
+    let dir = claim.claimed.parent().unwrap();
+    let before = snapshot(&entry.worktree);
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        before != snapshot(&entry.worktree),
+        "expected mode-only changes in the snapshot"
+    );
+}
+
+#[test]
+fn the_listing_stops_at_the_first_entry_over_the_work_limit() {
+    let (_temp, entry, claim) = fixture();
+    fs::write(claim.claimed.with_file_name("extra"), b"extra").unwrap();
+    let before = snapshot(&entry.worktree);
+    let mut work = Work::new(2);
+    let result = classify_trim_claim(&entry, entry.pending.as_ref().unwrap(), &mut work);
+    assert_eq!(snapshot(&entry.worktree), before);
+    assert_eq!(result, Err(Hold::WorkLimit));
+    assert!(work.exhausted);
+    assert_eq!(work.used, 3, "expected one entry past the work limit");
 }
 
 #[test]
