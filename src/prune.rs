@@ -5384,6 +5384,8 @@ struct ClaimProgress {
     removed: bool,
 }
 
+const REPLACED_RECORD: &str = "a different record is pending for this target";
+
 enum ClaimResolution {
     Cleared,
     Replaced,
@@ -6848,8 +6850,28 @@ fn trim(
                         .collect();
                     if let Err(err) = verify_claimed_markers(&check, pass.work) {
                         drop((cargo_locks, overlap, kache, lease));
+                        crate::fault::pause("prune.before-held-actions");
+                        let reason = err.reason();
+                        let skipped = |path: &Path, reason: &str| {
+                            emit_action(
+                                home,
+                                plan,
+                                "trim",
+                                path,
+                                0,
+                                &Outcome::Skipped {
+                                    reason: reason.to_owned(),
+                                },
+                            );
+                        };
+                        for copy in &copies {
+                            skipped(&copy.path, reason);
+                        }
+                        for (item, why) in &refused {
+                            skipped(&item.path, why);
+                        }
                         return Outcome::Skipped {
-                            reason: held_claim_message(err.reason(), &copies),
+                            reason: held_claim_message(reason, &copies),
                         };
                     }
                     active_record = claimed_rec;
@@ -6870,6 +6892,7 @@ fn trim(
     let mut done: Vec<&Item> = Vec::new();
     let mut cleanup_errors = Vec::new();
     let mut cleanup = ClaimCleanup::default();
+    let mut replaced = false;
     // Items whose delete started but failed: part of each may be gone.
     let mut maybe_freed = 0u64;
     // Items the day's cap stopped (or never started): they stay aside under
@@ -6895,7 +6918,7 @@ fn trim(
                     c,
                     expected,
                     &mut progress,
-                    |_| {},
+                    |state| replaced |= matches!(state, ClaimResolution::Replaced),
                 ) {
                     Ok(res) => Some(res),
                     Err((_, why)) => {
@@ -6976,14 +6999,18 @@ fn trim(
             .unzip();
         Pending::Trimming { items, ids }
     });
-    let clear_note = if !cleanup_errors.is_empty() {
-        Some(
-            cleanup_errors
-                .iter()
-                .map(|(item, error, _)| format!("{}: {error}", item.path.display()))
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
+    let clear_note = if replaced || !cleanup_errors.is_empty() {
+        let mut notes = cleanup_errors
+            .iter()
+            .map(|(item, error, _)| format!("{}: {error}", item.path.display()))
+            .collect::<Vec<_>>();
+        if replaced {
+            notes.push(REPLACED_RECORD.to_owned());
+            if !synced {
+                notes.push("a parent directory could not be synced after deletion".to_owned());
+            }
+        }
+        Some(notes.join("; "))
     } else if all_done
         || matches!(&next, Some(Pending::Trimming { items, .. }) if !items.is_empty())
     {
@@ -6992,17 +7019,23 @@ fn trim(
         } else {
             if all_done {
                 crate::fault::trace("prune.trim-record-cleared");
+                crate::fault::pause("prune.before-trim-record-update");
             }
             let held = std::cell::Cell::new(None);
             let matches = |pending: &Pending| {
-                *pending == active_record
-                    && renamed.iter().zip(&claimed_copies).all(|(moved, claim)| {
-                        let Some(copy) = claim else { return true };
-                        let parent = moved.item.path.parent().unwrap_or(&plan.target);
-                        parent_without_claim(parent, copy)
-                            .map_err(|note| held.set(Some(note)))
-                            .is_ok()
-                    })
+                if *pending != active_record {
+                    if ordinary_trim {
+                        held.set(Some(REPLACED_RECORD.to_owned()));
+                    }
+                    return false;
+                }
+                renamed.iter().zip(&claimed_copies).all(|(moved, claim)| {
+                    let Some(copy) = claim else { return true };
+                    let parent = moved.item.path.parent().unwrap_or(&plan.target);
+                    parent_without_claim(parent, copy)
+                        .map_err(|note| held.set(Some(note)))
+                        .is_ok()
+                })
             };
             let note = update_record(home, &plan.id, matches, next)
                 .unwrap_or_else(|f| Some(f.note(&active_record)));
@@ -8295,7 +8328,7 @@ fn finish_one(
                 .then(sync_parents)
                 .flatten();
             if matches!(resolution, Some(ClaimResolution::Replaced)) {
-                errors.push("a different record is pending for this target".to_owned());
+                errors.push(REPLACED_RECORD.to_owned());
             }
             if errors.is_empty() && deferred > 0 {
                 Outcome::Deferred {
