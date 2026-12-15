@@ -389,6 +389,11 @@ pub fn try_exclusive_briefly(home: &Home, id: &str) -> io::Result<Option<File>> 
             return Ok(Some(lease));
         }
         std::thread::sleep(Duration::from_millis(20));
+        #[cfg(debug_assertions)]
+        if crate::fault::active("trace-cleanup-sleeps") {
+            crate::fault::trace("lease.retry-sleep");
+            crate::fault::pause("lease.retry-sleep");
+        }
     }
     try_exclusive(home, id)
 }

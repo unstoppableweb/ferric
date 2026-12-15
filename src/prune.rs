@@ -5434,7 +5434,11 @@ impl<'pass> ClaimCleanup<'pass> {
         let Some(mut file) = registry.open_existing(OsStr::new(&name), false)? else {
             return Ok(Some(ClaimResolution::Cleared));
         };
-        let stat = crate::fsat::file_stat(&file)?;
+        let stat = if previous.is_some() && crate::fault::active("cleanup-stat-error") {
+            Err(io::Error::other("registration stat error"))
+        } else {
+            crate::fsat::file_stat(&file)
+        }?;
         if let Some((_, saved, checked)) = &previous
             && *saved == stat
             && std::ptr::eq(*checked, pending)
@@ -5491,7 +5495,12 @@ fn remove_claimed_copy<'pass>(
     Ok(res.and_then(|r| {
         if matches!(r, crate::fsat::Removal::Removed) {
             progress.removed = true;
-            let _lease = cleanup.lease(home, id)?;
+            let lease = cleanup.lease(home, id);
+            #[cfg(debug_assertions)]
+            if crate::fault::active("trace-cleanup-sleeps") {
+                crate::fault::trace("prune.cleanup-attempt-end");
+            }
+            let _lease = lease?;
             match cleanup.check(home, id, pending)? {
                 Some(state) => on_resolved(state),
                 None => remove_claim_dir(parent_path, copy)?,
