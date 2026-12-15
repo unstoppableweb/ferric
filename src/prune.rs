@@ -5321,12 +5321,21 @@ fn remove_claim_dir(worktree: &Path, copy: &ClaimedCopy) -> io::Result<()> {
 }
 
 const MARKER_VETO: &str = "a claimed copy holds a ferric target marker or can't be checked";
-const WORK_LIMIT_RETRY: &str =
-    "work limit reached during post-claim verification; a later pass checks the claim";
+const WORK_LIMIT_HOLD: &str = "work limit reached during post-claim verification; \
+    claim held until inspection resolves it";
 
 enum ClaimVerifyErr {
     MarkerOrRead,
     BudgetExhausted,
+}
+
+impl ClaimVerifyErr {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::MarkerOrRead => MARKER_VETO,
+            Self::BudgetExhausted => WORK_LIMIT_HOLD,
+        }
+    }
 }
 
 fn verify_claimed_markers(
@@ -5369,14 +5378,25 @@ fn held_claim_message(reason: &str, copies: &[ClaimedCopy]) -> String {
     )
 }
 
+#[derive(Default)]
+struct ClaimProgress {
+    bytes: u64,
+    removed: bool,
+}
+
+enum ClaimResolution {
+    Cleared,
+    Replaced,
+}
+
 fn remove_claimed_copy(
     (home, id, pending): (&Home, &str, &Pending),
     parent_dir: &crate::fsat::Dir,
     parent_path: &Path,
     copy: &ClaimedCopy,
     expected: (u64, u64),
-    pacer: &mut Pacer<'_>,
-    on_resolved: impl FnOnce(),
+    progress: &mut ClaimProgress,
+    on_resolved: impl FnOnce(ClaimResolution),
 ) -> Result<io::Result<crate::fsat::Removal>, (bool, &'static str)> {
     let entry_name = OsStr::new(CLAIM_ENTRY);
     let claim_dir = match open_claimed_dir(parent_dir, copy) {
@@ -5389,10 +5409,18 @@ fn remove_claimed_copy(
         Ok(_) => return Err((false, "the aside isn't the renamed entry")),
         Err(_) => return Err((true, "the aside can't be checked")),
     }
-    let res = paced_remove(&claim_dir, entry_name, expected, pacer, Some(&copy.copy_rm));
+    let res = claim_dir.remove_expected_outcome_guarded(
+        entry_name,
+        expected,
+        None,
+        None,
+        Some(&copy.copy_rm),
+        Some(&mut |bytes| progress.bytes += bytes),
+    );
     drop(claim_dir);
     Ok(res.and_then(|r| {
         if matches!(r, crate::fsat::Removal::Removed) {
+            progress.removed = true;
             crate::fault::pause("prune.before-trim-cleanup-lease");
             let _lease = crate::lease::try_exclusive_briefly(home, id)?
                 .ok_or_else(|| io::Error::other("the lease is busy during trim cleanup"))?;
@@ -5401,7 +5429,12 @@ fn remove_claimed_copy(
                     remove_claim_dir(parent_path, copy)?;
                 }
                 target::Stored::Unreadable(reason) => return Err(io::Error::other(reason)),
-                target::Stored::Absent | target::Stored::Entry(_) => on_resolved(),
+                target::Stored::Entry(entry) if entry.pending.is_some() => {
+                    on_resolved(ClaimResolution::Replaced);
+                }
+                target::Stored::Absent | target::Stored::Entry(_) => {
+                    on_resolved(ClaimResolution::Cleared);
+                }
             }
         }
         Ok(r)
@@ -6746,13 +6779,9 @@ fn trim(
                         .collect();
                     if let Err(err) = verify_claimed_markers(&check, pass.work) {
                         drop((cargo_locks, overlap, kache, lease));
-                        let reason = match err {
-                            ClaimVerifyErr::BudgetExhausted => WORK_LIMIT_RETRY.to_owned(),
-                            ClaimVerifyErr::MarkerOrRead => {
-                                held_claim_message(MARKER_VETO, &copies)
-                            }
+                        return Outcome::Skipped {
+                            reason: held_claim_message(err.reason(), &copies),
                         };
-                        return Outcome::Skipped { reason };
                     }
                     active_record = claimed_rec;
                     for ((idx, _, _), copy) in asides.into_iter().zip(copies) {
@@ -6770,6 +6799,7 @@ fn trim(
     // entry, through its directory's descriptor), clear `trimming` or `claiming`.
     drop((cargo_locks, overlap, kache, lease));
     let mut done: Vec<&Item> = Vec::new();
+    let mut cleanup_errors = Vec::new();
     // Items whose delete started but failed: part of each may be gone.
     let mut maybe_freed = 0u64;
     // Items the day's cap stopped (or never started): they stay aside under
@@ -6785,6 +6815,7 @@ fn trim(
             continue;
         }
         let before = pacer.counted();
+        let mut progress = ClaimProgress::default();
         let removed = if let Some(c) = claimed {
             match m.item.ids {
                 Some(expected) => match remove_claimed_copy(
@@ -6793,8 +6824,8 @@ fn trim(
                     m.item.path.parent().unwrap_or(&plan.target),
                     c,
                     expected,
-                    pacer,
-                    || {},
+                    &mut progress,
+                    |_| {},
                 ) {
                     Ok(res) => Some(res),
                     Err((_, why)) => {
@@ -6828,6 +6859,11 @@ fn trim(
             Some(Ok(crate::fsat::Removal::AlreadyAbsent)) => {
                 refused.push((m.item, "the aside is already absent".to_owned()));
             }
+            Some(Err(error)) if progress.removed => {
+                let note = format!("copy removed; claim directory cleanup failed: {error}");
+                maybe_freed += progress.bytes;
+                cleanup_errors.push((m.item, note, progress.bytes));
+            }
             Some(Err(error)) if crate::fsat::is_refusal(&error) => {
                 refused.push((m.item, error.to_string()));
             }
@@ -6837,8 +6873,9 @@ fn trim(
                 deferred.push((m.item, part));
             }
             Some(Err(error)) => {
-                maybe_freed += m.item.bytes;
-                failures.push((m.item, format!("delete the aside: {error}"), m.item.bytes));
+                let bytes = claimed.as_ref().map_or(m.item.bytes, |_| progress.bytes);
+                maybe_freed += bytes;
+                failures.push((m.item, format!("delete the aside: {error}"), bytes));
             }
         }
     }
@@ -6869,7 +6906,15 @@ fn trim(
             .unzip();
         Pending::Trimming { items, ids }
     });
-    let clear_note = if all_done
+    let clear_note = if !cleanup_errors.is_empty() {
+        Some(
+            cleanup_errors
+                .iter()
+                .map(|(item, error, _)| format!("{}: {error}", item.path.display()))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    } else if all_done
         || matches!(&next, Some(Pending::Trimming { items, .. }) if !items.is_empty())
     {
         if !synced {
@@ -6905,6 +6950,19 @@ fn trim(
             &item.path,
             item.bytes,
             &Outcome::Done { bytes: item.bytes },
+        );
+    }
+    for (item, error, bytes) in &cleanup_errors {
+        emit_action(
+            home,
+            plan,
+            "trim",
+            &item.path,
+            *bytes,
+            &Outcome::Partial {
+                bytes: *bytes,
+                error: error.clone(),
+            },
         );
     }
     for (item, error, bytes) in &failures {
@@ -6947,7 +7005,7 @@ fn trim(
     let outcome = trim_outcome(
         items.len(),
         bytes,
-        done.len(),
+        done.len() + cleanup_errors.len(),
         (!deferred.is_empty()).then(|| (deferred.len(), pacer.stop_reason())),
         &failures
             .iter()
@@ -7952,17 +8010,6 @@ fn finish_one(
                             ASIDE_CHANGED
                         };
                         kept.add(path, None, why);
-                        crate::events::emit(
-                            home,
-                            "prune.action",
-                            serde_json::json!({
-                                "target": entry.target.display().to_string(),
-                                "action": "finish",
-                                "path": path.display().to_string(),
-                                "bytes": 0,
-                                "result": Outcome::Skipped { reason: why.to_owned() },
-                            }),
-                        );
                     }
                 }
             }
@@ -7981,19 +8028,15 @@ fn finish_one(
                             .map(|(&i, copy)| (&found[i].0, copy, found[i].2))
                             .collect();
                         if let Err(err) = verify_claimed_markers(&check, &mut work) {
-                            let head = match err {
-                                ClaimVerifyErr::BudgetExhausted => WORK_LIMIT_RETRY.to_owned(),
-                                ClaimVerifyErr::MarkerOrRead => {
-                                    for (&i, c) in claim_indices.iter().zip(&copies) {
-                                        kept.add(
-                                            &c.path,
-                                            size_of(found[i].3, found[i].2),
-                                            MARKER_VETO,
-                                        );
-                                    }
-                                    held_claim_message(MARKER_VETO, &copies)
-                                }
-                            };
+                            let reason = err.reason();
+                            for (&index, copy) in claim_indices.iter().zip(&copies) {
+                                kept.add(
+                                    &copy.path,
+                                    size_of(found[index].3, found[index].2),
+                                    reason,
+                                );
+                            }
+                            let head = held_claim_message(reason, &copies);
                             drop((kache, lease));
                             kept.emit(home, &entry.target);
                             let mut notes = vec![head];
@@ -8024,7 +8067,8 @@ fn finish_one(
             // The asides that this pass removed: their names are checked at
             // the clear too.
             let mut removed_names: Vec<usize> = Vec::new();
-            let mut claim_resolved = false;
+            let mut resolution = None;
+            let mut cleanup_failed = false;
             for (index, (((dir, name, recorded, path), claim_copy), size)) in
                 found.iter().zip(&claimed_copies).zip(sizes).enumerate()
             {
@@ -8038,6 +8082,7 @@ fn finish_one(
                 let before = pacer.counted();
                 // A refusal before the delete starts is not a failed delete: no
                 // bytes are freed, and the copy stays aside with its record.
+                let mut progress = ClaimProgress::default();
                 let (looked_err, removed) = if let Some(claim_copy) = claim_copy {
                     match remove_claimed_copy(
                         (home, &entry.id, &active_record),
@@ -8045,8 +8090,8 @@ fn finish_one(
                         path.parent().unwrap_or(&entry.target),
                         claim_copy,
                         *recorded,
-                        pacer,
-                        || claim_resolved = true,
+                        &mut progress,
+                        |state| resolution = Some(state),
                     ) {
                         Ok(res) => (false, Some(res)),
                         Err((is_err, _)) => (is_err, None),
@@ -8072,6 +8117,17 @@ fn finish_one(
                         kept.add(path, None, why);
                         Outcome::Skipped {
                             reason: why.to_owned(),
+                        }
+                    }
+                    Some(Err(error)) if progress.removed => {
+                        cleanup_failed = true;
+                        freed += progress.bytes;
+                        let error =
+                            format!("copy removed; claim directory cleanup failed: {error}");
+                        errors.push(format!("{}: {error}", path.display()));
+                        Outcome::Partial {
+                            bytes: progress.bytes,
+                            error,
                         }
                     }
                     Some(Err(error)) if crate::fsat::is_refusal(&error) => {
@@ -8101,14 +8157,13 @@ fn finish_one(
                             reason: error.to_string(),
                         }
                     }
-                    // Part of it may be gone: count it (an upper bound), so
-                    // `kache gc` runs.
                     Some(Err(error)) => {
-                        freed += size;
+                        let bytes = claim_copy.as_ref().map_or(size, |_| progress.bytes);
+                        freed += bytes;
                         let shown = claim_copy.as_ref().map_or(*path, |c| c.path.as_path());
                         errors.push(format!("delete {}: {error}", shown.display()));
                         Outcome::Partial {
-                            bytes: size,
+                            bytes,
                             error: error.to_string(),
                         }
                     }
@@ -8143,14 +8198,14 @@ fn finish_one(
                 })
             };
             // The same check runs again right before the record is cleared.
-            let final_ok = all_bound(&removed_names) && (claim_resolved || claims_gone());
+            let final_ok = all_bound(&removed_names) && (resolution.is_some() || claims_gone());
             if !final_ok {
                 errors.push(last_check());
             }
             // No failure of its own: only copies that stay aside.
             let only_kept = errors.is_empty() && unmatched == 0;
             // A completed removal or a positive byte count records progress.
-            let removed_any = freed > 0 || !removed_names.is_empty();
+            let removed_any = cleanup_failed || freed > 0 || !removed_names.is_empty();
             let mut errors = recovery_notes(&errors, unmatched, &kept);
             let sync_parents = || {
                 found
@@ -8178,8 +8233,16 @@ fn finish_one(
                 } else {
                     Outcome::Failed { error: note }
                 }
-            } else if errors.is_empty() && claim_resolved {
-                Outcome::Done { bytes: freed }
+            } else if errors.is_empty()
+                && let Some(state) = &resolution
+            {
+                match state {
+                    ClaimResolution::Cleared => Outcome::Done { bytes: freed },
+                    ClaimResolution::Replaced => Outcome::Partial {
+                        bytes: freed,
+                        error: "a different record is pending for this target".to_owned(),
+                    },
+                }
             } else if errors.is_empty() {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-record-clear");
@@ -8222,7 +8285,7 @@ fn finish_one(
                 }
             } else {
                 if final_ok
-                    && !claim_resolved
+                    && resolution.is_none()
                     && deferred == 0
                     && !claim_indices.is_empty()
                     && removed_names.len() == claim_indices.len()
