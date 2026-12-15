@@ -5389,8 +5389,78 @@ enum ClaimResolution {
     Replaced,
 }
 
-fn remove_claimed_copy(
-    (home, id, pending): (&Home, &str, &Pending),
+#[derive(Default)]
+struct ClaimCleanup<'pass> {
+    retried: bool,
+    matched: Option<(File, crate::fsat::Stat, &'pass Pending)>,
+}
+
+impl<'pass> ClaimCleanup<'pass> {
+    fn lease(&mut self, home: &Home, id: &str) -> io::Result<File> {
+        crate::fault::pause("prune.before-trim-cleanup-lease");
+        if self.matched.is_some() {
+            crate::fault::pause("prune.before-next-cleanup-lease");
+        }
+        crate::fault::trace("prune.cleanup-attempt");
+        if let Some(lease) = crate::lease::try_exclusive(home, id)? {
+            return Ok(lease);
+        }
+        if !self.retried {
+            self.retried = true;
+            crate::fault::trace("prune.cleanup-retry");
+            if let Some(lease) = crate::lease::try_exclusive_briefly(home, id)? {
+                return Ok(lease);
+            }
+        }
+        Err(io::Error::other("the lease is busy during trim cleanup"))
+    }
+
+    fn check(
+        &mut self,
+        home: &Home,
+        id: &str,
+        pending: &'pass Pending,
+    ) -> io::Result<Option<ClaimResolution>> {
+        use std::io::Read as _;
+        let previous = self.matched.take();
+        let registry = match target::registry(home) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(Some(ClaimResolution::Cleared));
+            }
+            Err(error) => return Err(error),
+        };
+        let name = format!("{id}.json");
+        let Some(mut file) = registry.open_existing(OsStr::new(&name), false)? else {
+            return Ok(Some(ClaimResolution::Cleared));
+        };
+        let stat = crate::fsat::file_stat(&file)?;
+        if let Some((_, saved, checked)) = &previous
+            && *saved == stat
+            && std::ptr::eq(*checked, pending)
+        {
+            self.matched = previous;
+            return Ok(None);
+        }
+        crate::fault::trace("prune.cleanup-decode");
+        let mut text = String::new();
+        file.read_to_string(&mut text)
+            .map_err(|_| io::Error::other("the record can't be read"))?;
+        let entry: Entry = serde_json::from_str(&text)
+            .map_err(|_| io::Error::other("the record can't be decoded"))?;
+        match entry.pending.as_ref() {
+            Some(record) if record == pending => {
+                self.matched = Some((file, stat, pending));
+                Ok(None)
+            }
+            Some(_) => Ok(Some(ClaimResolution::Replaced)),
+            None => Ok(Some(ClaimResolution::Cleared)),
+        }
+    }
+}
+
+fn remove_claimed_copy<'pass>(
+    (home, id, pending, cleanup): (&Home, &str, &'pass Pending, &mut ClaimCleanup<'pass>),
     parent_dir: &crate::fsat::Dir,
     parent_path: &Path,
     copy: &ClaimedCopy,
@@ -5421,20 +5491,10 @@ fn remove_claimed_copy(
     Ok(res.and_then(|r| {
         if matches!(r, crate::fsat::Removal::Removed) {
             progress.removed = true;
-            crate::fault::pause("prune.before-trim-cleanup-lease");
-            let _lease = crate::lease::try_exclusive_briefly(home, id)?
-                .ok_or_else(|| io::Error::other("the lease is busy during trim cleanup"))?;
-            match target::stored(home, id)? {
-                target::Stored::Entry(entry) if entry.pending.as_ref() == Some(pending) => {
-                    remove_claim_dir(parent_path, copy)?;
-                }
-                target::Stored::Unreadable(reason) => return Err(io::Error::other(reason)),
-                target::Stored::Entry(entry) if entry.pending.is_some() => {
-                    on_resolved(ClaimResolution::Replaced);
-                }
-                target::Stored::Absent | target::Stored::Entry(_) => {
-                    on_resolved(ClaimResolution::Cleared);
-                }
+            let _lease = cleanup.lease(home, id)?;
+            match cleanup.check(home, id, pending)? {
+                Some(state) => on_resolved(state),
+                None => remove_claim_dir(parent_path, copy)?,
             }
         }
         Ok(r)
@@ -6800,6 +6860,7 @@ fn trim(
     drop((cargo_locks, overlap, kache, lease));
     let mut done: Vec<&Item> = Vec::new();
     let mut cleanup_errors = Vec::new();
+    let mut cleanup = ClaimCleanup::default();
     // Items whose delete started but failed: part of each may be gone.
     let mut maybe_freed = 0u64;
     // Items the day's cap stopped (or never started): they stay aside under
@@ -6819,7 +6880,7 @@ fn trim(
         let removed = if let Some(c) = claimed {
             match m.item.ids {
                 Some(expected) => match remove_claimed_copy(
-                    (home, &plan.id, &active_record),
+                    (home, &plan.id, &active_record, &mut cleanup),
                     &m.dir,
                     m.item.path.parent().unwrap_or(&plan.target),
                     c,
@@ -8069,6 +8130,9 @@ fn finish_one(
             let mut removed_names: Vec<usize> = Vec::new();
             let mut resolution = None;
             let mut cleanup_failed = false;
+            let mut cleanup = ClaimCleanup::default();
+            let alternate =
+                crate::fault::active("trim-equal-record").then(|| active_record.clone());
             for (index, (((dir, name, recorded, path), claim_copy), size)) in
                 found.iter().zip(&claimed_copies).zip(sizes).enumerate()
             {
@@ -8084,8 +8148,12 @@ fn finish_one(
                 // bytes are freed, and the copy stays aside with its record.
                 let mut progress = ClaimProgress::default();
                 let (looked_err, removed) = if let Some(claim_copy) = claim_copy {
+                    let current = alternate
+                        .as_ref()
+                        .filter(|_| index > 0)
+                        .unwrap_or(&active_record);
                     match remove_claimed_copy(
-                        (home, &entry.id, &active_record),
+                        (home, &entry.id, current, &mut cleanup),
                         dir,
                         path.parent().unwrap_or(&entry.target),
                         claim_copy,

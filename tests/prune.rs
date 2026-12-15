@@ -5054,6 +5054,7 @@ fn check_busy_trim_cleanup(recovery: bool, contents: &[u8]) {
     let point = "prune.before-trim-cleanup-lease";
     let (mut pruner, pauses, dir) = pause_trim_cleanup(&lab, point);
     let record = pending_of(&lab, &target);
+    let unchanged = unchanged_registration(&lab, &target);
     let ids = ferric::target::ids(&dir).unwrap();
     let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target))
         .unwrap()
@@ -5067,6 +5068,7 @@ fn check_busy_trim_cleanup(recovery: bool, contents: &[u8]) {
         "directory on busy lease"
     );
     assert_eq!(pending_of(&lab, &target), record);
+    unchanged();
     let report = prune_out(&lab);
     assert!(report.contains("the lease is busy"), "{report}");
     let json: serde_json::Value = serde_json::from_str(&report).unwrap();
@@ -5093,6 +5095,154 @@ fn trim_cleanup_reports_an_empty_file_removal_when_busy() {
 #[test]
 fn trim_cleanup_reports_an_empty_recovery_copy_when_busy() {
     check_busy_trim_cleanup(true, b"");
+}
+
+fn cleanup_copies(lab: &Lab, recovery: bool, count: usize) -> PathBuf {
+    lab.build(0);
+    let target = lab.target(0);
+    let deps = target.join("debug/deps");
+    let mut items = Vec::new();
+    let mut ids = Vec::new();
+    for index in 0..count {
+        let name = format!("gone-{index}.dsym.tar");
+        let path = deps.join(&name);
+        fs::write(&path, b"copy").unwrap();
+        if recovery {
+            let aside = deps.join(format!(".{name}.ferric-trim-1-{index}"));
+            fs::rename(&path, &aside).unwrap();
+            ids.push(ferric::target::ids(&aside));
+            items.push((path, aside));
+        }
+    }
+    if recovery {
+        let home = lab.sb.home();
+        let id = lab.id(&target);
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        entry.state = "trimming".to_owned();
+        entry.pending = Some(ferric::target::Pending::Trimming { items, ids });
+        write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    }
+    target
+}
+
+enum CleanupCheck {
+    Busy,
+    Stable,
+    EqualRecord,
+}
+
+fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, recovery, 3);
+    let point = "prune.before-trim-cleanup-lease";
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("{point}:{}", pauses.display());
+    let trace = lab.sb.root.join("trace");
+    let mut env = vec![("FERRIC_TEST_TRACE", trace.to_str().unwrap())];
+    match check {
+        CleanupCheck::Busy => env.push(("FERRIC_TEST_PAUSE", &spec)),
+        CleanupCheck::EqualRecord => env.push((
+            "FERRIC_TEST_FAULT",
+            "procscan-skip-uninspectable,trim-equal-record",
+        )),
+        CleanupCheck::Stable => {}
+    }
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
+    let lease = matches!(check, CleanupCheck::Busy).then(|| {
+        assert!(reached(&pauses, point), "{}", prune_out(&lab));
+        let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target))
+            .unwrap()
+            .unwrap();
+        go(&pauses, point);
+        lease
+    });
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    drop(lease);
+    let log = fs::read_to_string(trace).unwrap();
+    let count = |marker: &str| log.lines().filter(|line| line.ends_with(marker)).count();
+    assert_eq!(count("prune.cleanup-attempt"), 3, "{log}");
+    if matches!(check, CleanupCheck::Busy) {
+        assert!(prune_out(&lab).contains("the lease is busy"));
+        assert_eq!(count("prune.cleanup-decode"), 0);
+        assert_eq!(count("prune.cleanup-retry"), 1, "cleanup retry windows");
+        let (_, later) = log.split_once("prune.cleanup-retry").unwrap();
+        assert_eq!(later.matches("prune.cleanup-attempt").count(), 2);
+    } else {
+        assert_eq!(pending_of(&lab, &target), None);
+        let expected = 1 + usize::from(matches!(check, CleanupCheck::EqualRecord));
+        assert_eq!(count("prune.cleanup-decode"), expected, "cleanup decodes");
+    }
+}
+
+#[test]
+fn trim_cleanup_shares_one_retry_window() {
+    check_cleanup_pass(false, CleanupCheck::Busy);
+}
+
+#[test]
+fn trim_cleanup_shares_one_recovery_retry_window() {
+    check_cleanup_pass(true, CleanupCheck::Busy);
+}
+
+#[test]
+fn trim_cleanup_reuses_an_unchanged_registration() {
+    check_cleanup_pass(false, CleanupCheck::Stable);
+}
+
+#[test]
+fn trim_cleanup_reuses_an_unchanged_recovery_registration() {
+    check_cleanup_pass(true, CleanupCheck::Stable);
+}
+
+#[test]
+fn trim_cleanup_decodes_for_a_distinct_equal_record() {
+    check_cleanup_pass(true, CleanupCheck::EqualRecord);
+}
+
+#[test]
+fn trim_cleanup_checks_the_registration_again_between_copies() {
+    for case in ["changed", "missing", "unreadable"] {
+        let lab = lab(1);
+        let target = cleanup_copies(&lab, true, 2);
+        let home = lab.sb.home();
+        let id = lab.id(&target);
+        let point = "prune.before-next-cleanup-lease";
+        let pauses = lab.sb.root.join("pauses");
+        fs::create_dir(&pauses).unwrap();
+        let spec = format!("{point}:{}", pauses.display());
+        let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+        assert!(reached(&pauses, point), "{}", prune_out(&lab));
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        let Some(ferric::target::Pending::Claiming { claims, .. }) = &mut entry.pending else {
+            panic!("expected two claims");
+        };
+        assert!(!claims[0].claimed.parent().unwrap().exists());
+        let dir = claims[1].claimed.parent().unwrap().to_owned();
+        let ids = claims[1].claim_ids;
+        assert!(fs::read_dir(&dir).unwrap().next().is_none());
+        claims.swap(0, 1);
+        let registry = ferric::fsat::Dir::open_last(&home.targets_dir()).unwrap();
+        let name = format!("{id}.json");
+        match case {
+            "changed" => write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap()),
+            "missing" => registry
+                .rename_new(name.as_ref(), "saved".as_ref())
+                .unwrap(),
+            _ => write_entry(&home, &id, b"{"),
+        }
+        let saved = registry.ids(name.as_ref()).unwrap();
+        go(&pauses, point);
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        assert_eq!(ferric::target::ids(&dir), Some(ids), "directory: {case}");
+        assert_eq!(registry.ids(name.as_ref()).unwrap(), saved);
+        let report = prune_out(&lab);
+        match case {
+            "changed" => assert!(report.contains("record is pending"), "{report}"),
+            "missing" => assert!(report.contains("\"result\": \"done\""), "{report}"),
+            _ => assert!(report.contains("can't be decoded"), "{report}"),
+        }
+    }
 }
 
 #[test]
