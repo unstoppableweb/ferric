@@ -5284,6 +5284,8 @@ fn update_record(
 }
 
 const CLAIM_ENTRY: &str = "copy";
+const CLAIM_PREFIX: &str = ".ferric-claim-";
+const TRIM_CLAIM_PREFIX: &str = ".ferric-claim-v2-";
 
 struct ClaimSpec<'a>(&'a crate::fsat::Dir, &'a Path, (u64, u64), bool);
 
@@ -5596,13 +5598,18 @@ fn claim_copies(
             (Err(rb), Err(se)) => Err(format!("{rb}; parent sync failed: {se}")),
         }
     }
+    let prefix = if matches!(previous, Pending::Trimming { .. }) {
+        TRIM_CLAIM_PREFIX
+    } else {
+        CLAIM_PREFIX
+    };
     let stage = |s: &ClaimSpec<'_>| -> Result<_, String> {
         let (Some(pp), Some(an)) = (s.1.parent(), s.1.file_name()) else {
             return Err("the aside has no parent or name".to_owned());
         };
         let p_ids = s.0.self_stat().map_err(|e| format!("parent: {e}"))?.ids;
         let name = OsString::from(format!(
-            ".ferric-claim-{}",
+            "{prefix}{}",
             crate::fsat::random_hex().map_err(|e| format!("claim name: {e}"))?
         ));
         let copy_rm = format!(

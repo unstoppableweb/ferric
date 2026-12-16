@@ -3,7 +3,10 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path};
 
-use super::{CLAIM_ENTRY, Entry, Pending, RemovalClaim, Work, cargo_lock_dir_on, ids_below};
+use super::{
+    CLAIM_ENTRY, CLAIM_PREFIX, Entry, Pending, RemovalClaim, TRIM_CLAIM_PREFIX, Work,
+    cargo_lock_dir_on, ids_below,
+};
 use crate::fsat::Dir;
 use crate::target::target_id;
 
@@ -26,12 +29,51 @@ enum Hold {
     WorkLimit,
     Aside,
     Private,
+    Unversioned,
 }
 
 impl From<io::Error> for Hold {
     fn from(_: io::Error) -> Self {
         Self::ReadError
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrimClaimVersion {
+    V2,
+    Unversioned,
+}
+
+fn trim_claim_version(claims: &[RemovalClaim]) -> Result<TrimClaimVersion, Hold> {
+    let mut version = None;
+    let mut names = HashSet::new();
+    for claim in claims {
+        let dir = claim.claimed.parent().ok_or(Hold::BadPath)?;
+        if dir.components().any(|part| part == Component::ParentDir)
+            || dir.join(CLAIM_ENTRY).as_os_str() != claim.claimed.as_os_str()
+        {
+            return Err(Hold::BadPath);
+        }
+        let name = dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(Hold::BadPath)?;
+        if !names.insert(name) {
+            return Err(Hold::Overlap);
+        }
+        let current = if reserved_name(Some(name), TRIM_CLAIM_PREFIX).is_ok() {
+            TrimClaimVersion::V2
+        } else if reserved_name(Some(name), CLAIM_PREFIX).is_ok() {
+            TrimClaimVersion::Unversioned
+        } else {
+            return Err(Hold::BadPath);
+        };
+        if version.is_some_and(|previous| previous != current) {
+            return Err(Hold::Unversioned);
+        }
+        version = Some(current);
+    }
+    version.ok_or(Hold::BadRecord)
 }
 
 struct BoundClaim<'a> {
@@ -73,6 +115,11 @@ fn bind_claims<'a>(
     if work.max == 0 {
         return Err(Hold::WorkLimit);
     }
+    work.charge(claims.len() as u64)
+        .map_err(|_| Hold::WorkLimit)?;
+    if trim_claim_version(claims)? == TrimClaimVersion::Unversioned {
+        return Err(Hold::Unversioned);
+    }
     let target = entry.target.as_path();
     let mut names = HashSet::new();
     let mut recorded = HashMap::new();
@@ -103,7 +150,6 @@ fn bind_claims<'a>(
     let mut bound = Vec::new();
     let mut identities = HashSet::new();
     for claim in claims {
-        work.charge(1).map_err(|_| Hold::WorkLimit)?;
         let (parent, ids) = *recorded.get(&claim.aside).ok_or(Hold::BadRecord)?;
         if claim.ids != ids
             || ids.0 != entry.dev
@@ -113,10 +159,7 @@ fn bind_claims<'a>(
             return Err(Hold::Identity);
         }
         let dir_path = claim.claimed.parent().ok_or(Hold::BadPath)?;
-        let dir = reserved_name(
-            dir_path.file_name().and_then(OsStr::to_str),
-            ".ferric-claim-",
-        )?;
+        let dir = dir_path.file_name().ok_or(Hold::BadPath)?;
         let copy_rm = reserved_name(claim.copy_rm.as_deref(), ".ferric-rm-")?;
         let dir_rm = reserved_name(claim.dir_rm.as_deref(), ".ferric-rm-")?;
         let base = target.join(parent);

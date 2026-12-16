@@ -3,7 +3,10 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
-use super::{Entry, Hold, Location, Pending, Work, bind_claims, classify_trim_claim};
+use super::{
+    Entry, Hold, Location, Pending, TrimClaimVersion, Work, bind_claims, classify_trim_claim,
+    trim_claim_version,
+};
 use crate::target::{RemovalClaim, ids, target_id};
 
 fn claimed_entry(worktree: &Path) -> Entry {
@@ -11,7 +14,7 @@ fn claimed_entry(worktree: &Path) -> Entry {
     let parent = target.join("debug/incremental");
     let original = parent.join("cache");
     let aside = parent.join(".cache.ferric-trim-fixed");
-    let dir = parent.join(".ferric-claim-0123456789abcdef");
+    let dir = parent.join(".ferric-claim-v2-0123456789abcdef");
     let claimed = dir.join("copy");
     fs::create_dir_all(&parent).unwrap();
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
@@ -121,6 +124,89 @@ fn a_verified_copy_in_the_target_is_classified_as_copy() {
         Ok(vec![Location::Copy]),
         "expected one claimed copy"
     );
+}
+
+#[test]
+fn an_unversioned_trim_claim_is_held_by_the_classifier() {
+    let (_temp, mut entry, claim) = fixture();
+    let current = claim.claimed.parent().unwrap();
+    let unversioned = current.with_file_name(".ferric-claim-0123456789abcdef");
+    fs::rename(current, &unversioned).unwrap();
+    claims(&mut entry)[0].claimed = unversioned.join("copy");
+    assert_eq!(
+        observe(&entry, 100),
+        Err(Hold::Unversioned),
+        "expected an unversioned claim to stay held"
+    );
+    fs::rename(unversioned.join("copy"), entry.worktree.join("saved")).unwrap();
+    assert_eq!(observe(&entry, 100), Err(Hold::Unversioned));
+}
+
+#[test]
+fn claim_versions_accept_v2_and_unversioned_names() {
+    let (_temp, mut entry, _) = fixture();
+    let before = snapshot(&entry.worktree);
+    let recorded = claims(&mut entry);
+    assert_eq!(trim_claim_version(recorded), Ok(TrimClaimVersion::V2));
+    recorded[0].claimed = recorded[0]
+        .aside
+        .with_file_name(".ferric-claim-aaaaaaaaaaaaaaaa")
+        .join("copy");
+    assert_eq!(
+        trim_claim_version(recorded),
+        Ok(TrimClaimVersion::Unversioned),
+        "expected the unversioned version"
+    );
+    assert_eq!(snapshot(&entry.worktree), before);
+}
+
+#[test]
+fn mixed_claim_versions_are_held() {
+    let (_temp, mut entry, dir) = two_copies();
+    let unversioned = dir.with_file_name(".ferric-claim-3333333333333333");
+    fs::rename(dir, &unversioned).unwrap();
+    claims(&mut entry)[1].claimed = unversioned.join("copy");
+    for _ in 0..2 {
+        assert_eq!(
+            trim_claim_version(claims(&mut entry)),
+            Err(Hold::Unversioned),
+            "expected a mixed batch to stay held"
+        );
+        assert_eq!(observe(&entry, 100), Err(Hold::Unversioned));
+        claims(&mut entry).reverse();
+    }
+}
+
+#[test]
+fn absent_malformed_and_bad_suffix_names_are_held() {
+    let (_temp, mut entry, claim) = fixture();
+    for name in [
+        ".ferric-claim-v2-0123456789abcdeg",
+        ".ferric-claim-v2-0123456789abcde",
+        ".ferric-claim-v2-0123456789abcdef0",
+        ".ferric-claim-0123456789abcdeg",
+        ".ferric-claim-v3-0123456789abcdef",
+        "../.ferric-claim-v2-0123456789abcdef",
+    ] {
+        claims(&mut entry)[0].claimed = claim.aside.parent().unwrap().join(name).join("copy");
+        assert_eq!(
+            observe(&entry, 100),
+            Err(Hold::BadPath),
+            "expected a hold for {name}"
+        );
+    }
+    claims(&mut entry)[0].claimed = PathBuf::from("copy");
+    assert_eq!(observe(&entry, 100), Err(Hold::BadPath));
+    assert_eq!(trim_claim_version(&[]), Err(Hold::BadRecord));
+}
+
+#[test]
+fn duplicate_claim_directory_names_are_overlapping() {
+    let (_temp, mut entry, _) = two_copies();
+    let recorded = claims(&mut entry);
+    recorded[1].claimed = recorded[0].claimed.clone();
+    assert_eq!(trim_claim_version(recorded), Err(Hold::Overlap));
+    assert_eq!(observe(&entry, 100), Err(Hold::Overlap));
 }
 
 #[test]
@@ -340,11 +426,10 @@ fn both_private_names_stay_held() {
     assert_eq!(observe(&entry, 100), Err(Hold::Private));
 }
 
-#[test]
-fn one_unexpected_entry_holds_the_whole_batch() {
-    let (_temp, mut entry, mut second) = fixture();
+fn two_copies() -> (tempfile::TempDir, Entry, PathBuf) {
+    let (temp, mut entry, mut second) = fixture();
     let parent = second.aside.parent().unwrap().to_owned();
-    let dir = parent.join(".ferric-claim-3333333333333333");
+    let dir = parent.join(".ferric-claim-v2-3333333333333333");
     fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     second.aside = parent.join(".other.ferric-trim-fixed");
     second.claimed = dir.join("copy");
@@ -361,6 +446,12 @@ fn one_unexpected_entry_holds_the_whole_batch() {
     items.push((parent.join("other"), second.aside.clone()));
     ids.push(Some(second.ids));
     claims(&mut entry).push(second);
+    (temp, entry, dir)
+}
+
+#[test]
+fn one_unexpected_entry_holds_the_whole_batch() {
+    let (_temp, mut entry, dir) = two_copies();
     assert_eq!(
         observe(&entry, 100),
         Ok(vec![Location::Copy, Location::Copy])
