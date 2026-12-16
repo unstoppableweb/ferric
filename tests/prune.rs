@@ -1372,6 +1372,16 @@ fn prune_cli_to(
     args: &[&str],
     envs: &[(&str, &str)],
 ) -> Supervised {
+    Supervised::spawn(prune_command(lab, out, state, args, envs))
+}
+
+fn prune_command(
+    lab: &Lab,
+    out: &str,
+    state: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> std::process::Command {
     let hints = write_hints(lab, &lab.hints(&[(&lab.worktrees[0], state)]));
     let mut cmd = lab.sb.command(common::FERRIC);
     // JSON on a file, for the assertions' messages (see `prune_out`).
@@ -1399,7 +1409,7 @@ fn prune_cli_to(
         faults.push_str(",prune-any-os");
     }
     cmd.env("FERRIC_TEST_FAULT", faults);
-    Supervised::spawn(cmd)
+    cmd
 }
 
 /// What the last `prune_cli` printed.
@@ -2275,6 +2285,47 @@ fn trim_recovery_leaves_the_copies_while_a_cargo_holds_a_lock() {
         );
         assert!(!aside.exists(), "{case}");
     }
+}
+
+#[test]
+fn trim_recovery_holds_cargo_locks_through_claim_publication_and_verification() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, _) = one_copy_record(&lab);
+    let locks = [target.join(".cargo-lock"), target.join("debug/.cargo-lock")];
+    for lock in &locks {
+        fs::write(lock, []).unwrap();
+    }
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let points = [
+        "prune.claim-recorded",
+        "prune.claim-renamed",
+        "prune.claim-verified",
+        "fsat.before-lookup",
+    ];
+    let spec = points
+        .iter()
+        .map(|point| format!("{point}:{}", pauses.display()))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    let mut available = Vec::new();
+    for point in points {
+        assert!(reached(&pauses, point), "{point}: {}", prune_out(&lab));
+        for lock in &locks {
+            match fs::File::open(lock).unwrap().try_lock() {
+                Ok(()) => available.push(point),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(error) => panic!("{point}: {error}"),
+            }
+        }
+        go(&pauses, point);
+    }
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_eq!(pending_of(&lab, &target), None);
+    assert!(!aside.try_exists().unwrap());
+    assert_eq!(available, ["fsat.before-lookup"; 2], "Cargo lock lifetime");
 }
 
 #[test]
@@ -3788,6 +3839,29 @@ fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_no_copy_is_left
     let outcome = finish_leftovers_after_the_lock(&lab);
     assert!(matches!(&outcome, Outcome::Done { .. }), "{outcome:?}");
     assert!(pending_of(&lab, &target).is_none());
+}
+
+#[test]
+fn trim_recovery_reuses_parent_descriptors_for_siblings_under_fd_limit() {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, true, 160);
+    let Some(ferric::target::Pending::Trimming { items, .. }) = pending_of(&lab, &target) else {
+        panic!("expected a trim record");
+    };
+    for (_, aside) in items.iter().step_by(2) {
+        fs::remove_file(aside).unwrap();
+    }
+    let mut cmd = prune_command(&lab, "prune-out.json", "live", &["--apply"], &[]);
+    limit_open_files(&mut cmd);
+    let mut pruner = Supervised::spawn(cmd);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report["leftovers"][0]["outcome"];
+    assert_eq!(outcome["result"], "done", "sibling recovery: {outcome}");
+    assert_eq!(pending_of(&lab, &target), None);
+    for (_, aside) in items {
+        assert!(!aside.try_exists().unwrap());
+    }
 }
 
 #[test]
@@ -14814,9 +14888,25 @@ fn a_dir_that_cannot_be_read_is_refused_with_its_reason_and_leaves_the_target_al
     );
 }
 
+fn limit_open_files(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: only `setrlimit` runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 #[test]
 fn the_sweep_walk_holds_only_the_dirs_that_hold_incremental_data() {
-    use std::os::unix::process::CommandExt as _;
     let lab = lab(1);
     lab.build(0);
     let t = lab.target(0);
@@ -14831,19 +14921,7 @@ fn the_sweep_walk_holds_only_the_dirs_that_hold_incremental_data() {
     let mut cmd = lab.sb.command(common::FERRIC);
     cmd.args(["prune", "--incremental", "--json"])
         .stdout(std::process::Stdio::piped());
-    // SAFETY: only `setrlimit` runs between fork and exec.
-    unsafe {
-        cmd.pre_exec(|| {
-            let limit = libc::rlimit {
-                rlim_cur: 64,
-                rlim_max: 64,
-            };
-            if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    limit_open_files(&mut cmd);
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),

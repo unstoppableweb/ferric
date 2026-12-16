@@ -5,7 +5,7 @@
 //!   (the predicate), what may be done to it (by its hint state) and which
 //!   items that covers, with their allocated bytes. It writes nothing.
 //! - [`apply`] carries a plan out for one target, under the target's lease
-//!   and Kache's `target-use.lock`, both taken exclusive and non-blocking.
+//!   and Kache's `target-use.lock`, both taken exclusive with bounded retries.
 //!   A whole delete renames `T` aside, checks the aside copy, and only then
 //!   deletes it, after it has recorded the decision in the registry and
 //!   released the locks.
@@ -892,8 +892,8 @@ impl Work {
 
     /// Keeps `n` entries back for a later check. `false` when they don't fit
     /// inside the limit now. Until [`Work::release`], every other count stops
-    /// `n` short of the limit, so the later check never runs out of budget
-    /// because of what ran before it.
+    /// `n` short of the limit. A lock check sized from the first scan fits
+    /// if the scanned tree is unchanged. A larger tree can cost more.
     fn reserve(&mut self, n: u64) -> bool {
         if self.max != 0 && self.used.saturating_add(self.reserved).saturating_add(n) > self.max {
             return false;
@@ -3320,6 +3320,7 @@ type CargoLockPath = (PathBuf, (u64, u64));
 
 /// The `.cargo-lock` files of a target, taken and held: with them, the
 /// directories that had none when they were scanned.
+#[derive(Default)]
 struct HeldLocks {
     locks: Vec<CargoLock>,
     absent: Vec<PathBuf>,
@@ -3343,8 +3344,8 @@ impl HeldLocks {
         Ok(true)
     }
 
-    /// The most entries the checks after a scan read: the scan again, a look
-    /// at each directory that had no lock, and a look at each held lock.
+    /// The entries the checks read on an unchanged tree: the scan again, a
+    /// look at each directory that had no lock, and a look at each held lock.
     fn looks(&self, scan: u64) -> u64 {
         scan.saturating_add((self.absent.len() + self.locks.len()) as u64)
     }
@@ -5386,6 +5387,8 @@ fn verify_claimed_markers(
             _ => return Err(ClaimVerifyErr::MarkerOrRead),
         }
     }
+    #[cfg(debug_assertions)]
+    crate::fault::pause("prune.claim-verified");
     Ok(())
 }
 
@@ -7251,9 +7254,8 @@ pub fn finish_leftovers(
     finish_leftovers_paced(home, cfg, options, in_use, &mut Pacer::unlimited())
 }
 
-/// [`finish_leftovers`], with every delete paced by `pacer`. Only a paced
-/// pass finishes a paced trim's record (the incremental sweep's); an
-/// unlimited pass skips it.
+/// [`finish_leftovers`] with a `pacer`. A limited pass skips ordinary
+/// leftovers. Both modes leave `sweeping` records and their asides in place.
 #[must_use]
 pub fn finish_leftovers_paced(
     home: &Home,
@@ -7818,7 +7820,7 @@ fn finish_one(
             const CANT_CHECK: &str = "the trim aside can't be checked";
             const FAILED: &str = "the trim aside failed verification and was not deleted";
             const PARENT_CHANGED: &str = "the trim aside parent changed";
-            // The probe goes through the target root that was opened first.
+            // The lock checks use the target root that was opened first.
             let lock_root = crate::fsat::Dir::open(&entry.target);
             let root_ids = lock_root
                 .as_ref()
@@ -7841,9 +7843,19 @@ fn finish_one(
             // Directories of asides already gone: synced before the record
             // goes, so a power loss can't bring one back without a record.
             // A directory that was reached through the target root keeps its path.
-            let mut gone_in: Vec<(crate::fsat::Dir, PathBuf, std::ffi::OsString)> = Vec::new();
+            let mut gone_in = Vec::new();
             let mut absent_asides: std::collections::HashSet<&Path> =
                 std::collections::HashSet::new();
+            let cap = parent_cap();
+            let mut parents = std::collections::HashMap::new();
+            let mut share_parent = |dir: crate::fsat::Dir| {
+                let ids = dir.self_stat().ok()?.ids;
+                if parents.len() >= cap && !parents.contains_key(&ids) {
+                    return None;
+                }
+                let held = parents.entry(ids).or_insert_with(|| std::rc::Rc::new(dir));
+                Some(std::rc::Rc::clone(held))
+            };
             for (index, (_, aside)) in items.iter().enumerate() {
                 let recorded = ids.get(index).copied().flatten();
                 let reached = aside
@@ -7864,8 +7876,8 @@ fn finish_one(
                         }
                         Ok((crate::fsat::Dir::open_under(&entry.target, rel)?, name))
                     });
-                match reached {
-                    Ok((dir, name)) => match (dir.ids(name), recorded) {
+                match reached.map(|(dir, name)| (share_parent(dir), name)) {
+                    Ok((Some(dir), name)) => match (dir.ids(name), recorded) {
                         (Ok(None), _) => {
                             absent_asides.insert(aside.as_path());
                             gone_in.push((
@@ -7895,6 +7907,11 @@ fn finish_one(
                             kept.add(aside, None, FAILED);
                         }
                     },
+                    Ok((None, _)) => {
+                        open_failed = true;
+                        unmatched += 1;
+                        kept.add(aside, None, CANT_CHECK);
+                    }
                     // Its directory is gone (or a symlink): if nothing is at the
                     // path, and the directories show it too, there is nothing
                     // left of it. A lookup that fails for another reason keeps
@@ -7904,6 +7921,7 @@ fn finish_one(
                     Err(_) => match provably_absent(aside)
                         .then(|| absent_under(&entry.target, aside))
                         .flatten()
+                        .and_then(|(dir, at, name)| Some((share_parent(dir)?, at, name)))
                     {
                         Some(proof) => {
                             absent_asides.insert(aside.as_path());
@@ -8035,10 +8053,6 @@ fn finish_one(
                     .join("; "),
                 };
             }
-            // A copy that would be deleted: no cargo holds a `.cargo-lock` of
-            // the target. The locks are probed one by one and let go at
-            // once. A lock that is held, or that can't be checked, leaves
-            // every copy and the record for a later pass.
             // A copy whose size is not known is not deleted: it stays with the
             // record, and its open parent stays in the final check.
             for item in std::mem::take(&mut found) {
@@ -8102,15 +8116,20 @@ fn finish_one(
                     })
             };
             let locks = if found.is_empty() && gone_in.is_empty() {
-                Ok(false)
+                Ok(Some(HeldLocks::default()))
             } else {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-lock-probe");
                 match &lock_root {
-                    Ok(root) => cargo_lock_probe(root, &mut work),
-                    // The target is not there: no lock to probe.
+                    Ok(root) => cargo_lock_held_charged(root, &mut work).and_then(|locks| {
+                        if let Some(held) = &locks {
+                            verify_cargo_locks(root, &mut work, &held.locks)?;
+                        }
+                        Ok(locks)
+                    }),
+                    // The target is not there: no lock to take.
                     Err(error) if error.kind() == io::ErrorKind::NotFound && found.is_empty() => {
-                        Ok(false)
+                        Ok(Some(HeldLocks::default()))
                     }
                     Err(error) => Err(io::Error::other(error.to_string())),
                 }
@@ -8122,12 +8141,11 @@ fn finish_one(
                     }
                 })
             };
-            let why = match locks {
-                Ok(false) => None,
-                Ok(true) => Some("a cargo holds a .cargo-lock".to_owned()),
-                Err(error) => Some(format!("a .cargo-lock can't be checked: {error}")),
-            };
-            if let Some(why) = why {
+            let Ok(Some(cargo_locks)) = locks else {
+                let why = match locks {
+                    Ok(_) => "a cargo holds a .cargo-lock".to_owned(),
+                    Err(error) => format!("a .cargo-lock can't be checked: {error}"),
+                };
                 for (_, _, recorded, path) in &found {
                     kept.add(path, size_of(path, *recorded), &why);
                 }
@@ -8138,7 +8156,7 @@ fn finish_one(
                         .concat()
                         .join("; "),
                 };
-            }
+            };
             // Measured before the locks were taken (see `size_of`).
             let sizes: Vec<u64> = found
                 .iter()
@@ -8176,7 +8194,7 @@ fn finish_one(
                         let check: Vec<_> = claim_indices
                             .iter()
                             .zip(&copies)
-                            .map(|(&i, copy)| (&found[i].0, copy, found[i].2))
+                            .map(|(&i, copy)| (&*found[i].0, copy, found[i].2))
                             .collect();
                         if let Err(err) = verify_claimed_markers(&check, &mut work) {
                             let reason = err.reason();
@@ -8188,7 +8206,7 @@ fn finish_one(
                                 );
                             }
                             let head = held_claim_message(reason, &copies);
-                            drop((trim_removal, kache, lease));
+                            drop((cargo_locks, trim_removal, kache, lease));
                             kept.emit(home, &entry.target);
                             let mut notes = vec![head];
                             notes.extend(recovery_notes(&errors, unmatched, &kept));
@@ -8202,13 +8220,13 @@ fn finish_one(
                         rec
                     }
                     Err(error) => {
-                        drop((trim_removal, kache, lease));
+                        drop((cargo_locks, trim_removal, kache, lease));
                         kept.emit(home, &entry.target);
                         return Outcome::Failed { error };
                     }
                 }
             };
-            drop((kache, lease));
+            drop((cargo_locks, kache, lease));
             let kept_events = std::mem::take(&mut kept.events);
             let mut actions = Vec::new();
             let mut freed = 0u64;

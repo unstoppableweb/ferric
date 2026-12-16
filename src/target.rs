@@ -109,11 +109,9 @@ pub enum Pending {
         #[serde(default)]
         ids: Vec<Option<(u64, u64)>>,
     },
-    /// The incremental sweep's trim: allowlisted
-    /// `incremental/<crate>-<hash>` dirs renamed aside, deleted in paced batches (`crate::pace`). Only a paced
-    /// pass (`prune --incremental --apply`, or the background sweep)
-    /// finishes it. A kind of its own, so an older ferric (which knows only
-    /// `trimming`) can't read the entry and never finishes it unpaced.
+    /// An incremental sweep or an ordinary trim with `held` set. The sweep
+    /// removes its own verified copies in paced batches (`crate::pace`).
+    /// Recovery leaves this record and its asides in place in both modes.
     Sweeping {
         /// The renames: (original, aside) pairs.
         items: Vec<(PathBuf, PathBuf)>,
