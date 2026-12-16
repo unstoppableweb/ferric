@@ -4292,7 +4292,10 @@ pub fn apply_paced(
     } else {
         None
     };
-    // 1. Ferric's lease, then 2. Kache's lock: both exclusive, never waited.
+    // The removal lock stays held during the bounded target lease and
+    // Kache lock waits below (about 360 ms at most). Nothing waits for
+    // the removal lock: it is only tried, so no lock cycle exists. A
+    // pruner that starts in that window skips the target.
     let lease = match crate::lease::try_exclusive_briefly(home, &plan.id) {
         Ok(Some(lease)) => lease,
         Ok(None) => {
@@ -7523,6 +7526,10 @@ fn finish_one(
     } else {
         None
     };
+    // The removal lock stays held during the bounded target lease and
+    // Kache lock waits below (about 360 ms at most). Nothing waits for
+    // the removal lock: it is only tried, so no lock cycle exists. A
+    // pruner that starts in that window skips the target.
     let lease = match crate::lease::try_exclusive_briefly(home, &entry.id) {
         Ok(Some(lease)) => lease,
         Ok(None) => {
