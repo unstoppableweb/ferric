@@ -375,6 +375,27 @@ pub fn try_exclusive(home: &Home, id: &str) -> io::Result<Option<File>> {
     }
 }
 
+/// Try trim removal before the target lease and Kache lock; builds never take it.
+///
+/// `Ok(None)` means another pruner holds the lock. Dropping the file releases it.
+///
+/// # Errors
+///
+/// The file cannot be opened or locked.
+pub fn try_trim_removal(home: &Home, id: &str) -> io::Result<Option<File>> {
+    let file = open(home, id, "trim")?;
+    let result = if crate::fault::active("trim-lock-error") {
+        Err(TryLockError::Error(io::Error::other("trim lock I/O error")))
+    } else {
+        file.try_lock()
+    };
+    match result {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 /// [`try_exclusive`] with a brief, bounded retry (10 tries, 20 ms apart):
 /// a hold of a few milliseconds (a child that a fork gave a copy of the
 /// lease, until it execs) doesn't count as busy. A build that holds it

@@ -4215,6 +4215,18 @@ pub fn apply(
     apply_paced(home, cfg, hints, plan, in_use, &mut Pacer::unlimited())
 }
 
+fn trim_removal_lock(home: &Home, id: &str) -> Result<File, Outcome> {
+    match crate::lease::try_trim_removal(home, id) {
+        Ok(Some(lock)) => Ok(lock),
+        Ok(None) => Err(Outcome::Skipped {
+            reason: "another pruner holds the trim removal lock".to_owned(),
+        }),
+        Err(error) => Err(Outcome::Failed {
+            error: format!("trim removal lock: {error}"),
+        }),
+    }
+}
+
 /// [`apply`], with a trim's deletes paced by `pacer` (the incremental
 /// sweep's batches and day's cap). At the cap, nothing new is renamed
 /// aside, and a delete that reaches it stops between two files.
@@ -4272,6 +4284,14 @@ pub fn apply_paced(
             reason: "no planned item is still selected".to_owned(),
         };
     }
+    let trim_removal = if matches!(plan.action, Action::Trim) {
+        match trim_removal_lock(home, &plan.id) {
+            Ok(lock) => Some(lock),
+            Err(outcome) => return outcome,
+        }
+    } else {
+        None
+    };
     // 1. Ferric's lease, then 2. Kache's lock: both exclusive, never waited.
     let lease = match crate::lease::try_exclusive_briefly(home, &plan.id) {
         Ok(Some(lease)) => lease,
@@ -4467,7 +4487,7 @@ pub fn apply_paced(
                 plan,
                 &items,
                 &mut entry,
-                (lease, kache, overlap),
+                (trim_removal, lease, kache, overlap),
                 in_use,
                 pacer,
                 &mut work,
@@ -6399,12 +6419,12 @@ fn trim(
     plan: &Plan,
     items: &[Item],
     entry: &mut Entry,
-    locks: (File, File, Vec<File>),
+    locks: (Option<File>, File, File, Vec<File>),
     in_use: InUse<'_>,
     pacer: &mut Pacer<'_>,
     work: &mut Work,
 ) -> Outcome {
-    let (lease, kache, overlap) = locks;
+    let (trim_removal, lease, kache, overlap) = locks;
     // 4.T1: no cargo builds there, and no process runs from a trimmed path.
     let lock_root = match cargo_lock_root(&plan.target, plan.seen.ids) {
         Ok(root) => root,
@@ -6547,14 +6567,6 @@ fn trim(
         return Outcome::Skipped {
             reason: format!("left alone: {why}"),
         };
-    }
-    #[cfg(debug_assertions)]
-    if crate::fault::active("report-open-parents") {
-        crate::events::emit(
-            home,
-            "prune.pass",
-            serde_json::json!({ "open_parents": pass.open_parents() }),
-        );
     }
     // The target is scanned again before the record and the renames: a
     // `.cargo-lock` where there was none (in a directory that had none, or in
@@ -6853,7 +6865,7 @@ fn trim(
                         .map(|(a, copy)| (&*renamed[a.0].dir, copy, a.2))
                         .collect();
                     if let Err(err) = verify_claimed_markers(&check, pass.work) {
-                        drop((cargo_locks, overlap, kache, lease));
+                        drop((cargo_locks, overlap, kache, lease, trim_removal));
                         crate::fault::pause("prune.before-held-actions");
                         let reason = err.reason();
                         let skipped = |path: &Path, reason: String| {
@@ -6887,7 +6899,7 @@ fn trim(
             }
         }
     }
-    // 4.T4: release the locks, delete the asides (each still the planned
+    // 4.T4: release the build locks, delete the asides (each still the planned
     // entry, through its directory's descriptor), clear `trimming` or `claiming`.
     drop((cargo_locks, overlap, kache, lease));
     let mut done: Vec<&Item> = Vec::new();
@@ -7045,6 +7057,15 @@ fn trim(
     } else {
         None
     };
+    drop(trim_removal);
+    #[cfg(debug_assertions)]
+    if crate::fault::active("report-open-parents") {
+        crate::events::emit(
+            home,
+            "prune.pass",
+            serde_json::json!({ "open_parents": pass.open_parents() }),
+        );
+    }
     let bytes: u64 = done.iter().map(|i| i.bytes).sum::<u64>() + maybe_freed + deferred_freed;
     for item in &done {
         emit_action(
@@ -7487,6 +7508,21 @@ fn finish_one(
             .and_then(|(_, m)| m.filter(|(ids, _)| *ids == now))
             .map(|(_, n)| n)
     };
+    let needs_trim_removal = match pending {
+        Pending::Trimming { .. } => true,
+        Pending::Claiming { previous, .. } => {
+            matches!(previous.as_ref(), Pending::Trimming { .. })
+        }
+        _ => false,
+    };
+    let trim_removal = if needs_trim_removal {
+        match trim_removal_lock(home, &entry.id) {
+            Ok(lock) => Some(lock),
+            Err(outcome) => return outcome,
+        }
+    } else {
+        None
+    };
     let lease = match crate::lease::try_exclusive_briefly(home, &entry.id) {
         Ok(Some(lease)) => lease,
         Ok(None) => {
@@ -7882,7 +7918,7 @@ fn finish_one(
                 for (_, _, recorded, path) in &found {
                     kept.add(path, size_of(path, *recorded), &why);
                 }
-                drop((kache, lease));
+                drop((trim_removal, kache, lease));
                 kept.emit(home, &entry.target);
                 return Outcome::Skipped {
                     reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
@@ -7909,7 +7945,7 @@ fn finish_one(
                     for (_, _, recorded, path) in &found {
                         kept.add(path, size_of(path, *recorded), &why);
                     }
-                    drop((kache, lease));
+                    drop((trim_removal, kache, lease));
                     kept.emit(home, &entry.target);
                     return Outcome::Skipped {
                         reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
@@ -7925,7 +7961,7 @@ fn finish_one(
                             "the processes can't be scanned",
                         );
                     }
-                    drop((kache, lease));
+                    drop((trim_removal, kache, lease));
                     kept.emit(home, &entry.target);
                     return Outcome::Skipped {
                         reason: [
@@ -7981,7 +8017,7 @@ fn finish_one(
                     let bytes = if same { size_of(path, *recorded) } else { None };
                     kept.add(path, bytes, PARENT_CHANGED);
                 }
-                drop((kache, lease));
+                drop((trim_removal, kache, lease));
                 kept.emit(home, &entry.target);
                 return Outcome::Skipped {
                     reason: [
@@ -8088,7 +8124,7 @@ fn finish_one(
                 for (_, _, recorded, path) in &found {
                     kept.add(path, size_of(path, *recorded), &why);
                 }
-                drop((kache, lease));
+                drop((trim_removal, kache, lease));
                 kept.emit(home, &entry.target);
                 return Outcome::Skipped {
                     reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
@@ -8145,7 +8181,7 @@ fn finish_one(
                                 );
                             }
                             let head = held_claim_message(reason, &copies);
-                            drop((kache, lease));
+                            drop((trim_removal, kache, lease));
                             kept.emit(home, &entry.target);
                             let mut notes = vec![head];
                             notes.extend(recovery_notes(&errors, unmatched, &kept));
@@ -8159,15 +8195,15 @@ fn finish_one(
                         rec
                     }
                     Err(error) => {
-                        drop((kache, lease));
+                        drop((trim_removal, kache, lease));
                         kept.emit(home, &entry.target);
                         return Outcome::Failed { error };
                     }
                 }
             };
             drop((kache, lease));
-            // The locks are let go: now the kept asides are reported.
-            kept.emit(home, &entry.target);
+            let kept_events = std::mem::take(&mut kept.events);
+            let mut actions = Vec::new();
             let mut freed = 0u64;
             // Asides the day's cap stopped (or never started): the record
             // stays, for a pass on a later day.
@@ -8283,18 +8319,7 @@ fn finish_one(
                         }
                     }
                 };
-                // Each aside's own result, as a first pass logs each item.
-                crate::events::emit(
-                    home,
-                    "prune.action",
-                    serde_json::json!({
-                        "target": entry.target.display().to_string(),
-                        "action": "finish",
-                        "path": path.display().to_string(),
-                        "bytes": result.freed(),
-                        "result": result,
-                    }),
-                );
+                actions.push((*path, result));
             }
             let held = std::cell::Cell::new(None);
             let last_check = || {
@@ -8335,7 +8360,7 @@ fn finish_one(
             if matches!(resolution, Some(ClaimResolution::Replaced)) {
                 errors.push(REPLACED_RECORD.to_owned());
             }
-            if errors.is_empty() && deferred > 0 {
+            let outcome = if errors.is_empty() && deferred > 0 {
                 Outcome::Deferred {
                     bytes: freed,
                     reason: format!(
@@ -8456,7 +8481,25 @@ fn finish_one(
                         error: errors.join("; "),
                     }
                 }
+            };
+            drop(trim_removal);
+            for (path, bytes, reason) in kept_events {
+                report_kept_aside(home, &entry.target, &path, bytes, &reason);
             }
+            for (path, result) in actions {
+                crate::events::emit(
+                    home,
+                    "prune.action",
+                    serde_json::json!({
+                        "target": entry.target.display().to_string(),
+                        "action": "finish",
+                        "path": path.display().to_string(),
+                        "bytes": result.freed(),
+                        "result": result,
+                    }),
+                );
+            }
+            outcome
         }
         Pending::Conflict { .. } => Outcome::Skipped {
             reason: "a conflict is left for a person".to_owned(),

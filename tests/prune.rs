@@ -437,6 +437,133 @@ fn a_target_whose_lease_a_build_holds_is_skipped() {
     drop(held);
 }
 
+const TRIM_BUSY: &str = "another pruner holds the trim removal lock";
+
+#[test]
+fn a_trim_removal_lock_is_checked_before_the_target_lease() {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, false, 1);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &target);
+    assert_eq!(plan.action, Action::Trim);
+    let lock = ferric::lease::try_trim_removal(&home, &id)
+        .unwrap()
+        .unwrap();
+    let lease = ferric::lease::shared(&home, &id, || {}).unwrap();
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert_eq!(outcome, trim_busy(), "removal precedes the target lease");
+    drop((lease, lock));
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+}
+
+fn trim_busy() -> Outcome {
+    Outcome::Skipped {
+        reason: TRIM_BUSY.to_owned(),
+    }
+}
+
+#[test]
+fn a_busy_trim_removal_lock_prevents_publication() {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, false, 1);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let unchanged = unchanged_registration(&lab, &target);
+    let _lock = ferric::lease::try_trim_removal(&home, &id)
+        .unwrap()
+        .unwrap();
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &target);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert_eq!(outcome, trim_busy(), "ordinary trim must skip a busy lock");
+    unchanged();
+    assert_eq!(pending_of(&lab, &target), None);
+    assert_eq!(fs::read(&plan.items[0].path).unwrap(), b"copy");
+}
+
+#[test]
+fn trim_removal_locks_are_independent_per_target() {
+    let lab = lab(2);
+    let first = cleanup_copies(&lab, false, 1);
+    lab.build(1);
+    let second = lab.target(1);
+    fs::write(second.join("debug/deps/gone.dsym.tar"), b"copy").unwrap();
+    let home = lab.sb.home();
+    let _lock = ferric::lease::try_trim_removal(&home, &lab.id(&first))
+        .unwrap()
+        .unwrap();
+    let hints = lab.hints(&[(&lab.worktrees[1], "live")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &second);
+    assert_eq!(plan.action, Action::Trim);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    assert!(first.join("debug/deps/gone-0.dsym.tar").is_file());
+}
+
+#[test]
+fn a_trim_removal_lock_open_error_stops_the_pass() {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, false, 1);
+    let home = lab.sb.home();
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let cfg = lab.cfg();
+    let plan = lab.plan_for(&cfg, Some(&hints), &target);
+    let unchanged = unchanged_registration(&lab, &target);
+    let leases = ferric::fsat::Dir::open(&home.leases_dir()).unwrap();
+    let name = format!("{}.trim", lab.id(&target));
+    leases.make_child(name.as_ref()).unwrap();
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        matches!(outcome, Outcome::Failed { error } if error.starts_with("trim removal lock:"))
+    );
+    unchanged();
+    assert_eq!(fs::read(&plan.items[0].path).unwrap(), b"copy");
+}
+
+#[test]
+fn a_trim_removal_lock_io_error_is_not_contention() {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, true, 1);
+    let unchanged = unchanged_registration(&lab, &target);
+    let mut pruner = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[("FERRIC_TEST_FAULT", "trim-lock-error")],
+    );
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report["leftovers"][0]["outcome"];
+    assert_eq!(outcome["result"], "failed", "lock I/O must fail the pass");
+    assert_eq!(outcome["error"], "trim removal lock: trim lock I/O error");
+    unchanged();
+    assert!(
+        target
+            .join("debug/deps/.gone-0.dsym.tar.ferric-trim-1-0")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_trim_removal_lock_does_not_follow_a_link() {
+    let lab = lab(1);
+    lab.build(0);
+    let home = lab.sb.home();
+    let id = lab.id(&lab.target(0));
+    let destination = lab.sb.root.join("other-lock");
+    fs::write(&destination, b"lock").unwrap();
+    let link = home.leases_dir().join(format!("{id}.trim"));
+    std::os::unix::fs::symlink(&destination, link).unwrap();
+    assert!(ferric::lease::try_trim_removal(&home, &id).is_err());
+    assert_eq!(fs::read(destination).unwrap(), b"lock");
+}
+
 #[test]
 fn a_held_cargo_lock_stops_the_whole_target_rename() {
     let lab = lab(1);
@@ -4183,6 +4310,128 @@ fn a_second_pruner_leaves_the_active_removal_record() {
 }
 
 #[test]
+fn a_second_pruner_keeps_the_trim_claim_until_cleanup_finishes() {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, false, 1);
+    let point = "prune.before-trim-cleanup-lease";
+    let (mut first, pauses, dir) = pause_trim_cleanup(&lab, point);
+    let held = pending_of(&lab, &target).expect("the active trim claim");
+    let ids = ferric::target::ids(&dir).unwrap();
+    let mut second = prune_cli_to(&lab, "second.json", "live", &["--apply"], &[]);
+    let status = second.wait();
+    let after_second = pending_of(&lab, &target);
+    let after_ids = ferric::target::ids(&dir);
+    go(&pauses, point);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    assert_eq!(status, Some(0), "{}", second.stderr());
+    assert_eq!(after_second, Some(held), "expected the active trim claim");
+    assert_eq!(after_ids, Some(ids));
+    let report = fs::read_to_string(lab.sb.root.join("second.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let outcome = &report["leftovers"][0]["outcome"];
+    assert_eq!(outcome["result"], "skipped");
+    assert_eq!(
+        outcome["reason"],
+        "another pruner holds the trim removal lock"
+    );
+    assert_eq!(pending_of(&lab, &target), None);
+}
+
+#[test]
+fn trim_removal_stays_locked_through_the_record_update() {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, false, 1);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let point = "prune.before-trim-record-update";
+    let (mut first, pauses, _) = pause_trim_cleanup(&lab, point);
+    let busy = ferric::lease::try_trim_removal(&home, &id)
+        .unwrap()
+        .is_none();
+    go(&pauses, point);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    assert!(busy, "trim removal lock at final update");
+    assert_eq!(pending_of(&lab, &target), None);
+    assert!(
+        ferric::lease::try_trim_removal(&home, &id)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_second_pruner_keeps_trimming_recovery_exclusive() {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, true, 1);
+    let aside = target.join("debug/deps/.gone-0.dsym.tar.ferric-trim-1-0");
+    check_busy_recovery(&lab, &target, "trimming recovery must skip a busy lock");
+    assert_eq!(fs::read(&aside).unwrap(), b"copy");
+    check_recovery_clear(&lab, &target, true);
+}
+
+#[test]
+fn a_second_pruner_keeps_claim_recovery_exclusive() {
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, false, 1);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let point = "prune.before-trim-record-update";
+    let (mut publisher, pauses, _) = pause_trim_cleanup(&lab, point);
+    let saved = ferric::target::entry(&home, &id).unwrap();
+    go(&pauses, point);
+    assert_eq!(publisher.wait(), Some(0), "{}", publisher.stderr());
+    assert_eq!(pending_of(&lab, &target), None);
+    write_entry(&home, &id, &serde_json::to_vec(&saved).unwrap());
+    check_busy_recovery(&lab, &target, "claim recovery must skip a busy lock");
+    check_recovery_clear(&lab, &target, false);
+}
+
+fn check_busy_recovery(lab: &Lab, target: &Path, message: &str) {
+    let home = lab.sb.home();
+    let id = lab.id(target);
+    let unchanged = unchanged_registration(lab, target);
+    let pending = pending_of(lab, target).unwrap();
+    let _lock = ferric::lease::try_trim_removal(&home, &id)
+        .unwrap()
+        .unwrap();
+    let result = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    assert_eq!(result[0].1, trim_busy(), "{message}");
+    assert_eq!(pending_of(lab, target), Some(pending));
+    unchanged();
+}
+
+fn check_recovery_clear(lab: &Lab, target: &Path, trimming: bool) {
+    let point = "prune.recovery-record-clear";
+    let pauses = lab.sb.root.join("pauses-recovery-clear");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("{point}:{}", pauses.display());
+    let mut first = prune_cli(lab, "live", &["--apply"], &[("FERRIC_TEST_PAUSE", &spec)]);
+    assert!(reached(&pauses, point), "{}", prune_out(lab));
+    let held = pending_of(lab, target).unwrap();
+    let unchanged = unchanged_registration(lab, target);
+    let before = events(lab, "prune.action");
+    let mut second = prune_cli_to(lab, "second.json", "live", &["--apply"], &[]);
+    let status = second.wait();
+    let after = pending_of(lab, target);
+    unchanged();
+    go(&pauses, point);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    assert_eq!(status, Some(0), "{}", second.stderr());
+    assert_eq!(after, Some(held), "recovery claim before clear");
+    let report = fs::read_to_string(lab.sb.root.join("second.json")).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(
+        report["leftovers"][0]["outcome"],
+        serde_json::to_value(trim_busy()).unwrap()
+    );
+    assert_eq!(pending_of(lab, target), None);
+    if trimming {
+        assert_eq!(before, 0, "recovery actions before record clear");
+        assert_eq!(events(lab, "prune.action"), 1);
+    }
+}
+
+#[test]
 fn whole_target_prune_keeps_a_directory_at_the_original_aside_name() {
     use ferric::target::Pending;
 
@@ -4950,15 +5199,18 @@ fn check_trim_cleanup_after_clear(recovery: bool) {
     let point = "prune.before-trim-cleanup-lease";
     let (mut first, pauses, dir) = pause_trim_cleanup(&lab, point);
     let ids = ferric::target::ids(&dir).unwrap();
-    let mut second = prune_cli_to(&lab, "second.json", "live", &["--apply"], &[]);
-    let status = second.wait();
     let entry = || ferric::target::entry(&lab.sb.home(), &lab.id(&target)).unwrap();
-    let cleared = entry();
+    let mut cleared = entry();
+    cleared.pending = None;
+    cleared.state = "active".to_owned();
+    write_entry(
+        &lab.sb.home(),
+        &lab.id(&target),
+        &serde_json::to_vec(&cleared).unwrap(),
+    );
     let unchanged = unchanged_registration(&lab, &target);
     go(&pauses, point);
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
-    assert_eq!(status, Some(0), "{}", second.stderr());
-    assert!(cleared.pending.is_none());
     assert_eq!(entry(), cleared);
     unchanged();
     assert_eq!(
@@ -5011,25 +5263,27 @@ fn check_other_trim(point: &str, sync_error: bool) {
     fs::create_dir_all(next.join("s")).unwrap();
     fs::write(next.join("s/data"), b"other").unwrap();
     age(&next, 30);
-    let renamed = "prune.claim-renamed";
-    let spec = format!("{renamed}:{}", pauses.display());
-    let env = [("FERRIC_TEST_PAUSE", spec.as_str())];
-    let mut second = prune_cli_to(&lab, "second.json", "live", &["--apply"], &env);
-    assert!(reached(&pauses, renamed));
-    let copy = claimed_path(&lab, &target);
-    fs::write(copy.join("s").join(ferric::target::MARKER), b"{}").unwrap();
-    go(&pauses, renamed);
-    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
+    let other = target.join("debug/incremental/.w-next.ferric-trim-1-1");
+    fs::rename(&next, &other).unwrap();
+    fs::write(other.join("s").join(ferric::target::MARKER), b"{}").unwrap();
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let mut replacement = ferric::target::entry(&home, &id).unwrap();
+    replacement.state = "trimming".to_owned();
+    replacement.pending = Some(ferric::target::Pending::Trimming {
+        items: vec![(next, other.clone())],
+        ids: vec![Some(ferric::target::ids(&other).unwrap())],
+    });
+    write_entry(&home, &id, &serde_json::to_vec(&replacement).unwrap());
     let entry = || ferric::target::entry(&lab.sb.home(), &lab.id(&target)).unwrap();
     let retained = entry();
-    assert_eq!(claimed_path(&lab, &target), copy);
     let unchanged = unchanged_registration(&lab, &target);
     go(&pauses, point);
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
     unchanged();
     assert_eq!(entry(), retained);
     assert_eq!(ferric::target::ids(&dir), ids);
-    assert_eq!(fs::read(copy.join("s/data")).unwrap(), b"other");
+    assert_eq!(fs::read(other.join("s/data")).unwrap(), b"other");
     let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
     let outcome = &report["results"][0]["outcome"];
     assert_eq!(outcome["result"], "partial", "other trim: {outcome}");
@@ -5066,13 +5320,15 @@ fn check_unclaimed_aside(marked: bool) {
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
     let point = "prune.before-trim-cleanup-lease";
     let (mut first, pauses, dir) = pause_trim_cleanup(&lab, point);
-    let mut second = prune_cli_to(&lab, "second.json", "live", &["--apply"], &[]);
-    let status = second.wait();
+    if let Some(ferric::target::Pending::Trimming { items, ids }) = &mut entry.pending {
+        items.remove(0);
+        ids.remove(0);
+    }
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
     let retained = ferric::target::entry(&home, &id).unwrap();
     let unchanged = unchanged_registration(&lab, &target);
     go(&pauses, point);
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
-    assert_eq!(status, Some(0), "{}", second.stderr());
     assert_eq!(ferric::target::entry(&home, &id).unwrap(), retained);
     unchanged();
     assert!(
@@ -5673,6 +5929,9 @@ fn check_trim_marker_actions(refuse: bool, fail: bool) {
     let early = event_lines(&lab, "prune.action").len();
     let kache_free = fs::File::open(kache).unwrap().try_lock().is_ok();
     let cargo_free = fs::File::open(cargo).unwrap().try_lock().is_ok();
+    let trim_free = ferric::lease::try_trim_removal(&lab.sb.home(), &lab.id(&target))
+        .unwrap()
+        .is_some();
     let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&target)).unwrap();
     let available = lease.is_some();
     drop(lease);
@@ -5681,6 +5940,7 @@ fn check_trim_marker_actions(refuse: bool, fail: bool) {
     assert!(available, "target lease before held actions");
     assert!(kache_free, "Kache lock before held actions");
     assert!(cargo_free, "cargo lock before held actions");
+    assert!(trim_free, "trim removal lock before held actions");
     assert_eq!(early, 0, "early trim actions");
     let report = prune_out(&lab);
     assert!(c0.is_dir(), "first copy deleted: {report}");
