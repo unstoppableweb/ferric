@@ -336,21 +336,10 @@ pub(super) fn recovery_hold(entry: &Entry, pending: &Pending, work: &mut Work) -
     }
     let mut paths = Vec::new();
     let reason = match classify_trim_claim(entry, pending, work) {
-        Ok(locations) => {
-            for (claim, location) in claims.iter().zip(locations) {
-                if location == Location::Copy {
-                    paths.push(claim.claimed.display().to_string());
-                }
-            }
-            if paths.is_empty() {
-                return None;
-            }
-            if paths.len() < claims.len() {
-                "some paths remain"
-            } else {
-                "recovery does not delete claimed copies"
-            }
+        Ok(locations) if locations.iter().all(|location| *location == Location::Gone) => {
+            return None;
         }
+        Ok(_) => "trim claim removal is not available",
         Err(hold) => {
             if !matches!(
                 hold,
