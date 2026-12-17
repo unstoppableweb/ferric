@@ -3075,6 +3075,166 @@ fn trim_recovery_clears_v2_and_unversioned_claims_after_verified_absence() {
     }
 }
 
+fn two_absent_claims(lab: &Lab, mixed: bool) -> PathBuf {
+    use ferric::target::Pending;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    lab.build(0);
+    let (target, claimed) = trim_claim_record(lab, ".ferric-claim-v2-1111111111111111");
+    let saved = lab.sb.root.join("saved-unbound-copy");
+    fs::rename(&claimed, &saved).unwrap();
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    let Some(Pending::Claiming { previous, claims }) = &mut entry.pending else {
+        panic!("expected a claiming record");
+    };
+    let parent = claimed.parent().unwrap().parent().unwrap();
+    let dir = parent.join(if mixed {
+        ".ferric-claim-2222222222222222"
+    } else {
+        ".ferric-claim-v2-2222222222222222"
+    });
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let other = lab.sb.root.join("other-copy");
+    fs::write(&other, b"other").unwrap();
+    claims.push(ferric::target::RemovalClaim {
+        aside: parent.join(".other.ferric-trim-1-2"),
+        claimed: dir.join("copy"),
+        ids: ferric::target::ids(&other).unwrap(),
+        parent_ids: ferric::target::ids(parent).unwrap(),
+        claim_ids: ferric::target::ids(&dir).unwrap(),
+        copy_rm: Some(".ferric-rm-3333333333333333".into()),
+        dir_rm: Some(".ferric-rm-4444444444444444".into()),
+    });
+    if mixed {
+        let Pending::Trimming { items, ids } = previous.as_mut() else {
+            panic!("expected trim items");
+        };
+        items.push((parent.join("other"), claims[1].aside.clone()));
+        ids.push(Some(claims[1].ids));
+    }
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    target
+}
+
+fn check_claim_hold(lab: &Lab, target: &Path, expected: &str) {
+    let before = snapshot(target);
+    let record = pending_of(lab, target).unwrap();
+    let unchanged = unchanged_registration(lab, target);
+    let result = finish_leftovers_after_the_lock(lab);
+    let Outcome::Skipped { reason } = result else {
+        panic!("expected a held claim: {result:?}");
+    };
+    let prefix = format!("removal claim held: {expected}.");
+    assert!(
+        reason.starts_with(&prefix),
+        "expected {prefix}\ngot {reason}"
+    );
+    assert_eq!(pending_of(lab, target), Some(record));
+    unchanged();
+    assert_eq!(snapshot(target), before);
+}
+
+#[test]
+fn trim_claim_recovery_holds_an_unbound_claim() {
+    let lab = lab(1);
+    let target = two_absent_claims(&lab, false);
+    check_claim_hold(&lab, &target, "invalid trim record");
+}
+
+#[test]
+fn trim_claim_recovery_holds_mixed_versions() {
+    let lab = lab(1);
+    let target = two_absent_claims(&lab, true);
+    check_claim_hold(&lab, &target, "claim versions differ");
+}
+
+#[test]
+fn trim_claim_recovery_holds_an_unversioned_claim() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, copy) = trim_claim_record(&lab, ".ferric-claim-1111111111111111");
+    check_claim_hold(&lab, &target, "an unversioned copy remains");
+    fs::rename(copy, lab.sb.root.join("saved")).unwrap();
+    finish_leftovers_after_the_lock(&lab);
+    assert_eq!(pending_of(&lab, &target), None);
+}
+
+#[test]
+fn trim_claim_recovery_holds_malformed_reserved_names() {
+    for name in [".ferric-claim-v2-short", ".ferric-claim-111111111111111z"] {
+        let lab = lab(1);
+        lab.build(0);
+        let (target, copy) = trim_claim_record(&lab, name);
+        fs::rename(copy, lab.sb.root.join("saved")).unwrap();
+        check_claim_hold(&lab, &target, "invalid trim claim path");
+    }
+}
+
+fn claim_fixture() -> (Lab, PathBuf, PathBuf) {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, copy) = trim_claim_record(&lab, ".ferric-claim-v2-1111111111111111");
+    (lab, target, copy)
+}
+
+#[test]
+fn trim_claim_recovery_does_not_clear_after_a_failed_lookup() {
+    let (lab, target, _) = claim_fixture();
+    let parent = target.join("debug/incremental");
+    let saved = target.join("saved");
+    fs::rename(&parent, &saved).unwrap();
+    check_claim_hold(&lab, &target, "cannot verify claim paths");
+    std::os::unix::fs::symlink(saved, parent).unwrap();
+    check_claim_hold(&lab, &target, "cannot verify claim paths");
+}
+
+#[test]
+fn trim_claim_recovery_holds_duplicate_claims() {
+    let (lab, target, _) = claim_fixture();
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    let Some(ferric::target::Pending::Claiming { claims, .. }) = &mut entry.pending else {
+        panic!("expected a claim");
+    };
+    claims.push(claims[0].clone());
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    check_claim_hold(&lab, &target, "claim paths or identities overlap");
+}
+
+#[test]
+fn trim_claim_recovery_holds_a_replaced_copy() {
+    let (lab, target, copy) = claim_fixture();
+    fs::rename(&copy, target.join("saved")).unwrap();
+    fs::create_dir(copy).unwrap();
+    check_claim_hold(&lab, &target, "a recorded identity does not match");
+}
+
+#[test]
+fn trim_claim_recovery_holds_an_extra_entry() {
+    let (lab, target, copy) = claim_fixture();
+    fs::write(copy.with_file_name("extra"), b"extra").unwrap();
+    check_claim_hold(&lab, &target, "the claim directory has an unexpected entry");
+}
+
+#[test]
+fn trim_claim_recovery_holds_at_the_work_limit() {
+    let (lab, target, copy) = claim_fixture();
+    fs::rename(copy, target.join("saved")).unwrap();
+    let unchanged = unchanged_registration(&lab, &target);
+    let mut run = prune_cli(
+        &lab,
+        "live",
+        &["--apply"],
+        &[("FERRIC_TEST_WORK_LIMIT", "2")],
+    );
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert!(prune_out(&lab).contains("claim inspection reaches the work limit"));
+    unchanged();
+}
+
 #[test]
 fn trim_recovery_keeps_the_record_when_the_full_path_lookup_fails() {
     let lab = lab(1);

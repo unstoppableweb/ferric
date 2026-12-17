@@ -5146,6 +5146,15 @@ fn update_record(
     matches: impl Fn(&Pending) -> bool,
     replacement: Option<Pending>,
 ) -> Result<Option<String>, ClearFailure> {
+    update_bound_record(home, id, |_, pending| matches(pending), replacement)
+}
+
+fn update_bound_record(
+    home: &Home,
+    id: &str,
+    mut matches: impl FnMut(&Entry, &Pending) -> bool,
+    replacement: Option<Pending>,
+) -> Result<Option<String>, ClearFailure> {
     // A brief, bounded retry: a hold of a few milliseconds (a child that a
     // fork gave a copy of the lease, until it execs) shouldn't leave the
     // record behind. A build that holds the lease longer wins: the record
@@ -5165,7 +5174,8 @@ fn update_record(
     };
     let before_raw = target::read_registry(home, id);
     let mut entry = before.clone();
-    if entry.pending.as_ref().is_some_and(&matches) {
+    let mut matches = |pending: &Pending| matches(&before, pending);
+    if entry.pending.as_ref().is_some_and(&mut matches) {
         let is_update = replacement.is_some();
         if let Some(next_pending) = replacement {
             entry.pending = Some(next_pending);
@@ -5210,7 +5220,7 @@ fn update_record(
                 let raw = target::read_registry(home, id);
                 if raw.is_none()
                     || raw != before_raw
-                    || !before.pending.as_ref().is_some_and(&matches)
+                    || !before.pending.as_ref().is_some_and(&mut matches)
                 {
                     landed = Some(if let Some(err) = saw_new.take() {
                         let same = raw
@@ -8588,25 +8598,19 @@ fn finish_one(
                     reason: "a removal claim stays for a person to reconcile".to_owned(),
                 };
             };
-            let check = || {
-                if claims.is_empty() {
-                    return Some("The trim claim has no recorded paths.".to_owned());
+            let mut work = Work::new(locked_work_limit());
+            let mut check = |current: &Entry, record: &Pending| {
+                if current.id != entry.id
+                    || current.target != entry.target
+                    || (current.dev, current.ino) != (entry.dev, entry.ino)
+                    || current.reg_id != entry.reg_id
+                    || record != pending
+                {
+                    return Some("The trim claim changed.".to_owned());
                 }
-                let held: Vec<_> = claims.iter().filter_map(trim_claim_hold).collect();
-                if held.is_empty() {
-                    return None;
-                }
-                let reason = if held.len() < claims.len() {
-                    "some paths remain"
-                } else {
-                    "recovery does not delete claimed copies"
-                };
-                Some(format!(
-                    "removal claim held: {reason}. {}. Do not delete or move these paths by hand.",
-                    held.join(", ")
-                ))
+                trim_claim::recovery_hold(current, record, &mut work)
             };
-            if let Some(reason) = check() {
+            if let Some(reason) = check(&fresh, pending) {
                 return Outcome::Skipped { reason };
             }
             let claimed = claims.iter().map(|claim| claim.aside.as_path()).collect();
@@ -8618,19 +8622,14 @@ fn finish_one(
             };
             drop((kache, lease));
             crate::fault::pause("prune.recovery-record-clear");
-            let refused = std::cell::Cell::new(Some("The trim claim changed.".to_owned()));
-            let matches = |record: &Pending| {
-                if record != pending {
-                    return false;
-                }
-                let reason = check();
-                let clear = reason.is_none();
-                refused.set(reason);
-                clear
+            let mut refused = Some("The trim claim changed.".to_owned());
+            let matches = |current: &Entry, record: &Pending| {
+                refused = check(current, record);
+                refused.is_none()
             };
-            match update_record(home, &entry.id, matches, next) {
+            match update_bound_record(home, &entry.id, matches, next) {
                 Ok(None) => Outcome::Skipped {
-                    reason: refused.take().unwrap_or_else(|| message.to_owned()),
+                    reason: refused.unwrap_or_else(|| message.to_owned()),
                 },
                 Ok(Some(error)) => Outcome::Failed { error },
                 Err(failure) => Outcome::Failed {
@@ -8638,63 +8637,6 @@ fn finish_one(
                 },
             }
         }
-    }
-}
-
-fn trim_claim_hold(claim: &RemovalClaim) -> Option<String> {
-    let inspect = || -> io::Result<Vec<String>> {
-        let invalid = || io::Error::other("Cannot verify the recorded directory");
-        let root = claim.aside.parent().ok_or_else(invalid)?;
-        let path = claim.claimed.parent().ok_or_else(invalid)?;
-        let name = path.file_name().ok_or_else(invalid)?;
-        if path.parent() != Some(root) || claim.claimed != path.join(CLAIM_ENTRY) {
-            return Err(invalid());
-        }
-        let parent = open_verified_parent(root, claim.parent_ids).map_err(|_| invalid())?;
-        let mut paths = Vec::new();
-        let aside = claim.aside.file_name().ok_or_else(invalid)?;
-        let private = claim.dir_rm.as_deref().ok_or_else(invalid)?;
-        let copy = claim.copy_rm.as_deref().ok_or_else(invalid)?;
-        for entry in [aside, OsStr::new(private)] {
-            if parent.ids(entry)?.is_some() {
-                paths.push(root.join(entry).display().to_string());
-            }
-        }
-        if let Some(found) = parent.ids(name)? {
-            if found != (claim.claim_ids, true) {
-                return Err(invalid());
-            }
-            let (dir, stat) = parent.child_owned_stat(name)?;
-            if stat.ids != claim.claim_ids {
-                return Err(invalid());
-            }
-            for entry in [CLAIM_ENTRY, copy] {
-                if dir.ids(OsStr::new(entry))?.is_some() {
-                    paths.push(path.join(entry).display().to_string());
-                }
-            }
-            if paths.is_empty() {
-                if dir.entries_limited(0)?.1 {
-                    return Err(invalid());
-                }
-                dir.sync()?;
-                if dir.self_stat()? != stat || parent.ids(name)? != Some(found) {
-                    return Err(invalid());
-                }
-            }
-        }
-        if paths.is_empty() {
-            parent.sync()?;
-        }
-        Ok(paths)
-    };
-    match inspect() {
-        Ok(paths) if paths.is_empty() => None,
-        Ok(paths) => Some(paths.join(", ")),
-        Err(error) => Some(format!(
-            "Cannot verify absence: {} ({error})",
-            claim.claimed.display()
-        )),
     }
 }
 
@@ -9015,7 +8957,6 @@ pub fn run(
     Ok(std::process::ExitCode::SUCCESS)
 }
 
-#[cfg(test)]
 mod trim_claim;
 
 #[cfg(test)]

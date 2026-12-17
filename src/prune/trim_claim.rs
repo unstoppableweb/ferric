@@ -30,6 +30,25 @@ enum Hold {
     Aside,
     Private,
     Unversioned,
+    Mixed,
+}
+
+impl Hold {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::BadRecord => "invalid trim record",
+            Self::BadPath => "invalid trim claim path",
+            Self::Overlap => "claim paths or identities overlap",
+            Self::Identity => "a recorded identity does not match",
+            Self::UnexpectedEntry => "the claim directory has an unexpected entry",
+            Self::ReadError => "cannot verify claim paths",
+            Self::WorkLimit => "claim inspection reaches the work limit",
+            Self::Aside => "an aside remains",
+            Self::Private => "a private removal name remains",
+            Self::Unversioned => "an unversioned copy remains",
+            Self::Mixed => "claim versions differ",
+        }
+    }
 }
 
 impl From<io::Error> for Hold {
@@ -63,13 +82,14 @@ fn trim_claim_version(claims: &[RemovalClaim]) -> Result<TrimClaimVersion, Hold>
         }
         let current = if reserved_name(Some(name), TRIM_CLAIM_PREFIX).is_ok() {
             TrimClaimVersion::V2
-        } else if reserved_name(Some(name), CLAIM_PREFIX).is_ok() {
+        } else if !name.starts_with(CLAIM_PREFIX) || reserved_name(Some(name), CLAIM_PREFIX).is_ok()
+        {
             TrimClaimVersion::Unversioned
         } else {
             return Err(Hold::BadPath);
         };
         if version.is_some_and(|previous| previous != current) {
-            return Err(Hold::Unversioned);
+            return Err(Hold::Mixed);
         }
         version = Some(current);
     }
@@ -98,7 +118,7 @@ fn bind_claims<'a>(
     entry: &Entry,
     pending: &'a Pending,
     work: &mut Work,
-) -> Result<Vec<BoundClaim<'a>>, Hold> {
+) -> Result<(TrimClaimVersion, Vec<BoundClaim<'a>>), Hold> {
     let Pending::Claiming { previous, claims } = pending else {
         return Err(Hold::BadRecord);
     };
@@ -117,9 +137,7 @@ fn bind_claims<'a>(
     }
     work.charge(claims.len() as u64)
         .map_err(|_| Hold::WorkLimit)?;
-    if trim_claim_version(claims)? == TrimClaimVersion::Unversioned {
-        return Err(Hold::Unversioned);
-    }
+    let version = trim_claim_version(claims)?;
     let target = entry.target.as_path();
     let mut names = HashSet::new();
     let mut recorded = HashMap::new();
@@ -192,7 +210,7 @@ fn bind_claims<'a>(
     }) {
         return Err(Hold::Overlap);
     }
-    Ok(bound)
+    Ok((version, bound))
 }
 
 fn inspect_claim(root: &Dir, bound: &BoundClaim<'_>, work: &mut Work) -> Result<Location, Hold> {
@@ -253,6 +271,11 @@ fn inspect_claim(root: &Dir, bound: &BoundClaim<'_>, work: &mut Work) -> Result<
             };
         } else if private.is_some() {
             location = Location::Private;
+        } else if aside.is_none() {
+            if dir.stat(OsStr::new(CLAIM_ENTRY))?.is_some() || dir.stat(bound.copy_rm)?.is_some() {
+                return Err(Hold::UnexpectedEntry);
+            }
+            dir.sync()?;
         }
         if dir.self_stat()? != stat || parent.stat(name)? != Some(stat) {
             return Err(Hold::Identity);
@@ -267,6 +290,9 @@ fn inspect_claim(root: &Dir, bound: &BoundClaim<'_>, work: &mut Work) -> Result<
         }
         location = Location::Aside;
     }
+    if location == Location::Gone {
+        parent.sync()?;
+    }
     if parent.self_stat()? != before || ids_below(root, bound.parent)? != before.ids {
         return Err(Hold::Identity);
     }
@@ -278,7 +304,7 @@ fn classify_trim_claim(
     pending: &Pending,
     work: &mut Work,
 ) -> Result<Vec<Location>, Hold> {
-    let claims = bind_claims(entry, pending, work)?;
+    let (version, claims) = bind_claims(entry, pending, work)?;
     let root = Dir::open(&entry.target)?;
     let expected = (entry.dev, entry.ino);
     if root.self_stat()?.ids != expected {
@@ -295,7 +321,68 @@ fn classify_trim_claim(
     if Dir::open(&entry.target)?.self_stat()?.ids != expected {
         return Err(Hold::Identity);
     }
+    if version == TrimClaimVersion::Unversioned && locations.contains(&Location::Copy) {
+        return Err(Hold::Unversioned);
+    }
     Ok(locations)
 }
 
+pub(super) fn recovery_hold(entry: &Entry, pending: &Pending, work: &mut Work) -> Option<String> {
+    let Pending::Claiming { claims, .. } = pending else {
+        return Some(Hold::BadRecord.reason().to_owned());
+    };
+    if claims.is_empty() {
+        return Some("The trim claim has no recorded paths.".to_owned());
+    }
+    let mut paths = Vec::new();
+    let reason = match classify_trim_claim(entry, pending, work) {
+        Ok(locations) => {
+            for (claim, location) in claims.iter().zip(locations) {
+                if location == Location::Copy {
+                    paths.push(claim.claimed.display().to_string());
+                }
+            }
+            if paths.is_empty() {
+                return None;
+            }
+            if paths.len() < claims.len() {
+                "some paths remain"
+            } else {
+                "recovery does not delete claimed copies"
+            }
+        }
+        Err(hold) => {
+            if !matches!(
+                hold,
+                Hold::BadRecord | Hold::BadPath | Hold::Overlap | Hold::Mixed | Hold::WorkLimit
+            ) {
+                for claim in claims {
+                    paths.push(claim.claimed.display().to_string());
+                    if hold == Hold::Aside {
+                        paths.push(claim.aside.display().to_string());
+                    }
+                    if hold == Hold::Private {
+                        if let Some(name) = &claim.copy_rm {
+                            paths.push(claim.claimed.with_file_name(name).display().to_string());
+                        }
+                        if let Some(name) = &claim.dir_rm {
+                            paths.push(claim.aside.with_file_name(name).display().to_string());
+                        }
+                    }
+                }
+            }
+            hold.reason()
+        }
+    };
+    let details = if paths.is_empty() {
+        String::new()
+    } else {
+        format!(" {}.", paths.join(", "))
+    };
+    Some(format!(
+        "removal claim held: {reason}.{details} Do not delete or move these paths by hand."
+    ))
+}
+
+#[cfg(test)]
 mod tests;
