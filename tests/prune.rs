@@ -1119,6 +1119,7 @@ fn whole_target_recovery_checks_the_worktree_before_removal() {
         Some(ferric::target::Pending::Claiming { claims, .. }) => claims[0].clone(),
         other => panic!("{other:?}"),
     };
+    assert_claim_prefix(&claim.claimed, ".ferric-claim-");
     let saved = lab.sb.root.join("saved-worktree");
     fs::rename(&lab.worktrees[0], &saved).unwrap();
     fs::create_dir_all(&aside).unwrap();
@@ -3013,6 +3014,65 @@ fn one_copy_record(lab: &Lab) -> (PathBuf, PathBuf, ferric::target::Pending) {
     entry.pending = Some(pending.clone());
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
     (target, aside, pending)
+}
+
+fn trim_claim_record(lab: &Lab, name: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let (target, aside, previous) = one_copy_record(lab);
+    let parent = aside.parent().unwrap();
+    let dir = parent.join(name);
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    let claimed = dir.join("copy");
+    fs::rename(&aside, &claimed).unwrap();
+    let claim = ferric::target::RemovalClaim {
+        parent_ids: ferric::target::ids(parent).unwrap(),
+        aside,
+        claimed: claimed.clone(),
+        ids: ferric::target::ids(&claimed).unwrap(),
+        claim_ids: ferric::target::ids(&dir).unwrap(),
+        copy_rm: Some(".ferric-rm-1111111111111111".into()),
+        dir_rm: Some(".ferric-rm-2222222222222222".into()),
+    };
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.pending = Some(ferric::target::Pending::Claiming {
+        previous: Box::new(previous),
+        claims: vec![claim],
+    });
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    (target, claimed)
+}
+
+#[test]
+fn trim_recovery_clears_v2_and_unversioned_claims_after_verified_absence() {
+    for name in [
+        ".ferric-claim-v2-1111111111111111",
+        ".ferric-claim-2222222222222222",
+        ".recorded-claim",
+    ] {
+        let lab = lab(1);
+        lab.build(0);
+        let (target, claimed) = trim_claim_record(&lab, name);
+        let record = pending_of(&lab, &target).unwrap();
+        let held = finish_leftovers_after_the_lock(&lab);
+        assert!(
+            matches!(held, Outcome::Skipped { reason } if reason.contains("removal claim held"))
+        );
+        assert_eq!(pending_of(&lab, &target), Some(record));
+        assert_eq!(fs::read(claimed.join("nested/data")).unwrap(), b"data");
+        fs::rename(&claimed, lab.sb.root.join("saved-copy")).unwrap();
+        let result = finish_leftovers_after_the_lock(&lab);
+        assert_eq!(
+            pending_of(&lab, &target),
+            None,
+            "expected a clear for {name}: {result:?}"
+        );
+        assert!(
+            matches!(result, Outcome::Skipped { reason } if reason == "Trim claim cleared. No data deleted.")
+        );
+        assert!(claimed.parent().unwrap().is_dir());
+    }
 }
 
 #[test]
@@ -5933,6 +5993,45 @@ fn ordinary_trim_reports_a_failed_item_with_held_copies() {
     check_trim_marker_actions(false, true);
 }
 
+fn assert_claim_prefix(claimed: &Path, prefix: &str) {
+    let dir = claimed.parent().unwrap();
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    assert!(
+        name.strip_prefix(prefix).is_some_and(|suffix| {
+            suffix.len() == 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }),
+        "expected {prefix} and 16 hex digits, got {name}"
+    );
+}
+
+#[test]
+fn ordinary_trim_and_recovery_publish_v2_before_rename() {
+    for recovery in [false, true] {
+        let lab = lab(1);
+        let target = cleanup_copies(&lab, recovery, 1);
+        let pauses = lab.sb.root.join("pauses-trim-claim");
+        fs::create_dir(&pauses).unwrap();
+        let point = "prune.claim-recorded";
+        let spec = format!("{point}:{}", pauses.display());
+        let mut pruner = prune_cli(
+            &lab,
+            "live",
+            &["--apply"],
+            &[
+                ("FERRIC_TEST_PAUSE", &spec),
+                ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
+            ],
+        );
+        assert!(reached(&pauses, point), "{}", prune_out(&lab));
+        let claimed = claimed_path(&lab, &target);
+        let staged = claimed.parent().unwrap().is_dir() && !claimed.try_exists().unwrap();
+        go(&pauses, point);
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        assert!(staged, "expected a recorded directory before the move");
+        assert_claim_prefix(&claimed, ".ferric-claim-v2-");
+    }
+}
+
 fn check_trim_marker_actions(refuse: bool, fail: bool) {
     let lab = lab(1);
     lab.build(0);
@@ -6654,6 +6753,10 @@ fn whole_target_claim_records_private_removal_names_and_restores_on_enotempty() 
     )
     .unwrap();
     let claim0 = &raw["pending"]["claims"][0];
+    assert_claim_prefix(
+        Path::new(claim0["claimed"].as_str().unwrap()),
+        ".ferric-claim-",
+    );
     assert!(
         claim0["copy_rm"]
             .as_str()
