@@ -139,7 +139,7 @@ fn an_unversioned_trim_claim_is_held_by_the_classifier() {
         "expected an unversioned claim to stay held"
     );
     fs::rename(unversioned.join("copy"), entry.worktree.join("saved")).unwrap();
-    assert_eq!(observe(&entry, 100), Err(Hold::Unversioned));
+    assert_eq!(observe(&entry, 100), Ok(vec![Location::Gone]));
 }
 
 #[test]
@@ -169,10 +169,10 @@ fn mixed_claim_versions_are_held() {
     for _ in 0..2 {
         assert_eq!(
             trim_claim_version(claims(&mut entry)),
-            Err(Hold::Unversioned),
+            Err(Hold::Mixed),
             "expected a mixed batch to stay held"
         );
-        assert_eq!(observe(&entry, 100), Err(Hold::Unversioned));
+        assert_eq!(observe(&entry, 100), Err(Hold::Mixed));
         claims(&mut entry).reverse();
     }
 }
