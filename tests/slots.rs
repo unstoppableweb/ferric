@@ -73,10 +73,21 @@ fn child_process() {
 
     match mode.as_str() {
         "census" => {
+            use ferric::lease::ProbeState::Free;
+
             let probed = slots::read_only(&dir);
-            assert_eq!(probed.state, ferric::lease::ProbeState::Free);
-            assert_eq!(probed.claims.len(), 1);
-            assert_eq!(probed.claims[0].state, ferric::lease::ProbeState::Free);
+            let claims = &probed.claims;
+            let detail = || {
+                let count = claims.len();
+                let info: Vec<_> = claims.iter().map(|row| (row.state, &row.detail)).collect();
+                format!(
+                    "pool={:?} ledger={:?} detail={:?} count={count} claims={info:?}",
+                    probed.state, probed.ledger, probed.detail
+                )
+            };
+            assert_eq!(probed.state, Free, "pool state: {}", detail());
+            assert_eq!(claims.len(), 1, "claim count: {}", detail());
+            assert_eq!(claims[0].state, Free, "claim state: {}", detail());
         }
         "admit" => {
             assert!(matches!(
@@ -1214,7 +1225,9 @@ fn admission_scans_claims_after_the_census_releases_the_ledger() {
         .expect("create claim");
     claim.try_lock().expect("hold claim");
 
+    let stderr = temp_root.join("census.stderr");
     let mut census = child_command("census", &nest_path)
+        .stderr(fs::File::create_new(&stderr).expect("create census stderr"))
         .env(
             ferric::fault::PAUSE_ENV,
             format!("census.nest-probe:{}", temp_root.display()),
@@ -1243,7 +1256,13 @@ fn admission_scans_claims_after_the_census_releases_the_ledger() {
     let census_status = census.wait().expect("wait for census");
     let admission_status = admission.wait().expect("wait for admission");
     assert!(matches!(blocked, Err(std::fs::TryLockError::WouldBlock)));
-    assert!(census_status.success());
+    assert!(
+        census_status.success(),
+        "census child: {census_status}; stderr:\n{}",
+        fs::read(&stderr)
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_else(|error| format!("cannot read census stderr: {error}"))
+    );
     assert!(admission_status.success());
     assert!(nest_fd.stat(name).expect("stat claim").is_none());
 }
