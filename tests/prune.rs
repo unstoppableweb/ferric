@@ -6199,19 +6199,32 @@ fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
     let lab = lab(1);
     lab.build(0);
     let (target, aside, _) = one_copy_record(&lab);
-    for n in 0..60 {
-        fs::write(aside.join(format!("nested/e{n}")), b"x").unwrap();
+    for index in 0..30 {
+        fs::write(aside.join(format!("nested/e{index}")), b"x").unwrap();
     }
-    let before = held_tree(&aside);
-    assert_eq!(before.len(), 62);
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("prune.claim-renamed:{}", pauses.display());
     let env = [
         ("FERRIC_TEST_WORK_LIMIT", "100"),
+        ("FERRIC_TEST_PAUSE", spec.as_str()),
         ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
     ];
     let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
+    assert!(reached(&pauses, "prune.claim-renamed"));
+    let claimed = claimed_path(&lab, &target);
+    for index in 30..60 {
+        fs::write(claimed.join(format!("nested/e{index}")), b"x").unwrap();
+    }
+    let before = held_tree(&claimed);
+    assert_eq!(before.len(), 62);
+    go(&pauses, "prune.claim-renamed");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let report = prune_out(&lab);
-    let claimed = claimed_path(&lab, &target);
+    assert!(
+        claimed.is_dir(),
+        "recovery removed the growing copy: {report}"
+    );
     assert_work_limit_hold(&report, &claimed);
     assert_eq!(held_tree(&claimed), before, "recovery held files");
     let event = trim_item_event(&lab, &claimed);
@@ -6220,8 +6233,7 @@ fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
     assert_eq!(event["result"]["result"], "skipped");
     assert_eq!(events(&lab, "prune.gc"), 0);
     assert!(
-        claimed.is_dir()
-            && report.contains("work limit reached during post-claim verification")
+        report.contains("work limit reached during post-claim verification")
             && !report.contains("ferric target marker"),
         "{report}"
     );
@@ -6234,6 +6246,71 @@ fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
     assert!(prune_out(&lab).contains("removal claim held"));
     assert_eq!(held_tree(&claimed), before, "recovery retry files");
     assert_eq!(events(&lab, "prune.gc"), 0);
+}
+
+fn assert_retryable_trim(lab: &Lab, cmd: std::process::Command, reason: &str) {
+    let target = lab.target(0);
+    let pending = pending_of(lab, &target);
+    let incremental = target.join("debug/incremental");
+    let before = held_tree(&incremental);
+    let mut pruner = Supervised::spawn(cmd);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(lab)).unwrap();
+    let outcome = &report["leftovers"][0]["outcome"];
+    assert_eq!(
+        pending_of(lab, &target),
+        pending,
+        "retryable trim: {outcome}"
+    );
+    assert_eq!(held_tree(&incremental), before);
+    assert_eq!(outcome["result"], "skipped", "{outcome}");
+    assert!(
+        outcome["reason"].as_str().unwrap().contains(reason),
+        "{outcome}"
+    );
+    assert_eq!(events(lab, "prune.gc"), 0);
+    let mut retry = prune_cli(lab, "live", &["--apply"], &[]);
+    assert_eq!(retry.wait(), Some(0), "{}", retry.stderr());
+    assert_eq!(pending_of(lab, &target), None, "{}", prune_out(lab));
+    assert!(held_tree(&incremental).is_empty());
+}
+
+#[test]
+fn trim_recovery_keeps_trimming_when_claim_verification_exceeds_work_limit() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, _) = one_copy_record(&lab);
+    for index in 0..60 {
+        fs::write(aside.join(format!("nested/e{index}")), b"x").unwrap();
+    }
+    for index in 0..40 {
+        fs::write(target.join(format!("file{index}")), b"x").unwrap();
+    }
+    fs::write(target.join("debug/.cargo-lock"), []).unwrap();
+    let limits = [("FERRIC_TEST_WORK_LIMIT", "195")];
+    let cmd = prune_command(&lab, "prune-out.json", "live", &["--apply"], &limits);
+    assert_retryable_trim(&lab, cmd, "work limit");
+}
+
+#[test]
+fn trim_recovery_keeps_trimming_when_claim_verification_lacks_descriptors() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, _) = one_copy_record(&lab);
+    let mut deep = aside;
+    for index in 0..20 {
+        deep.push(format!("d{index}"));
+        fs::create_dir(&deep).unwrap();
+    }
+    fs::write(deep.join("data"), b"x").unwrap();
+    for index in 0..44 {
+        let dir = target.join(format!("profile-{index}"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(".cargo-lock"), []).unwrap();
+    }
+    let mut cmd = prune_command(&lab, "prune-out.json", "live", &["--apply"], &[]);
+    limit_open_files(&mut cmd);
+    assert_retryable_trim(&lab, cmd, "descriptor");
 }
 
 #[test]

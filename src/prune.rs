@@ -16,6 +16,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -878,6 +879,7 @@ struct Work {
     /// Entries kept back for a later check: the walks and listings in between
     /// stop that many short of the limit (see [`Work::reserve`]).
     reserved: u64,
+    marker_depth: usize,
 }
 
 impl Work {
@@ -887,6 +889,7 @@ impl Work {
             max,
             exhausted: false,
             reserved: 0,
+            marker_depth: 0,
         }
     }
 
@@ -1687,6 +1690,7 @@ fn holds_marker_under(
         false
     };
     if stream {
+        work.marker_depth = work.marker_depth.max(depth + 1);
         return work
             .visit_nested(dir, &mut |work, name, ino| {
                 if marked(work, name, ino, hook) {
@@ -5362,6 +5366,17 @@ impl ClaimVerifyErr {
     }
 }
 
+/// With the locks and parents open, the final walk needs one descriptor
+/// per directory on the deepest path, one for the claim directory and one
+/// for the current listing. The probe releases them before staging a claim.
+fn probe_claim_descriptors(root: &crate::fsat::Dir, depth: usize) -> io::Result<()> {
+    let mut probes = Vec::with_capacity(depth + 2);
+    for _ in 0..depth + 2 {
+        probes.push(root.as_fd().try_clone_to_owned()?);
+    }
+    Ok(())
+}
+
 fn verify_claimed_markers(
     items: &[(&crate::fsat::Dir, &ClaimedCopy, (u64, u64))],
     work: &mut Work,
@@ -7999,12 +8014,15 @@ fn finish_one(
                 }
             }
             let mut work = Work::new(locked_work_limit());
+            let mut verified = Vec::new();
             // A copy that fails its check stays aside with its record. It is
             // never deleted, and it is never put back.
             for item in std::mem::take(&mut found) {
                 let (dir, name, recorded, path) = &item;
+                let before = work.used;
+                work.marker_depth = 0;
                 let Err(error) = verify_trim_aside(dir, name, *recorded, &mut work, true) else {
-                    found.push(item);
+                    verified.push((item, (work.used - before, work.marker_depth)));
                     continue;
                 };
                 let reason = match error {
@@ -8023,7 +8041,7 @@ fn finish_one(
             }
             // The parent of every copy that was found.
             let mut parent_changed = false;
-            for (dir, _, _, aside) in found.iter().chain(&rejected) {
+            for (dir, _, _, aside) in verified.iter().map(|(item, _)| item).chain(&rejected) {
                 if !aside
                     .parent()
                     .is_some_and(|parent| parent_still(parent, dir))
@@ -8034,7 +8052,7 @@ fn finish_one(
             }
             // A parent that changed leaves every copy and the record.
             if parent_changed {
-                for (dir, _, recorded, path) in &found {
+                for ((dir, _, recorded, path), _) in &verified {
                     // A parent that is another directory now: not measured.
                     let same = path
                         .parent()
@@ -8055,8 +8073,10 @@ fn finish_one(
             }
             // A copy whose size is not known is not deleted: it stays with the
             // record, and its open parent stays in the final check.
-            for item in std::mem::take(&mut found) {
+            let mut walks = Vec::new();
+            for (item, walk) in verified {
                 if size_of(item.3, item.2).is_some() {
+                    walks.push(walk);
                     found.push(item);
                     continue;
                 }
@@ -8115,36 +8135,72 @@ fn finish_one(
                             .is_some_and(|parent| bound(dir, parent, Some(name)))
                     })
             };
+            let use_claims = !pacer.limited();
+            let mut claim_indices = Vec::new();
+            let mut refused = Vec::new();
+            let lock_error = |error: io::Error| format!("a .cargo-lock can't be checked: {error}");
+            let mut check_locks = |root: &crate::fsat::Dir| {
+                let before = work.used;
+                let Some(held) = cargo_lock_held_charged(root, &mut work).map_err(lock_error)?
+                else {
+                    return Ok(None);
+                };
+                let scan = work.used - before;
+                let mut marker_entries = 0u64;
+                let mut deepest = 0;
+                if use_claims {
+                    for (index, (dir, name, recorded, path)) in found.iter().enumerate() {
+                        match dir.ids(name) {
+                            Ok(Some((now, _))) if now == *recorded => {
+                                claim_indices.push(index);
+                                let (entries, depth) = walks[index];
+                                marker_entries = marker_entries.saturating_add(entries);
+                                deepest = deepest.max(depth);
+                            }
+                            Err(_) => refused.push((*path, CANT_CHECK)),
+                            Ok(_) => refused.push((*path, ASIDE_CHANGED)),
+                        }
+                    }
+                }
+                if !claim_indices.is_empty()
+                    && (!work.room_for(held.looks(scan).saturating_add(marker_entries))
+                        || !work.reserve(marker_entries))
+                {
+                    return Err("work limit reached before trim claim verification".to_owned());
+                }
+                verify_cargo_locks(root, &mut work, &held.locks).map_err(lock_error)?;
+                if !claim_indices.is_empty() {
+                    probe_claim_descriptors(root, deepest)
+                        .map_err(|error| format!("trim claim descriptor check failed: {error}"))?;
+                }
+                Ok(Some(held))
+            };
             let locks = if found.is_empty() && gone_in.is_empty() {
                 Ok(Some(HeldLocks::default()))
             } else {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-lock-probe");
                 match &lock_root {
-                    Ok(root) => cargo_lock_held_charged(root, &mut work).and_then(|locks| {
-                        if let Some(held) = &locks {
-                            verify_cargo_locks(root, &mut work, &held.locks)?;
-                        }
-                        Ok(locks)
-                    }),
+                    Ok(root) => check_locks(root),
                     // The target is not there: no lock to take.
                     Err(error) if error.kind() == io::ErrorKind::NotFound && found.is_empty() => {
                         Ok(Some(HeldLocks::default()))
                     }
-                    Err(error) => Err(io::Error::other(error.to_string())),
+                    Err(error) => Err(format!("a .cargo-lock can't be checked: {error}")),
                 }
                 .and_then(|held| {
                     if all_bound(&[]) {
                         Ok(held)
                     } else {
-                        Err(io::Error::other("the target did not pass the last check"))
+                        Err("a .cargo-lock can't be checked: the target did not pass the last check"
+                            .to_owned())
                     }
                 })
             };
             let Ok(Some(cargo_locks)) = locks else {
                 let why = match locks {
                     Ok(_) => "a cargo holds a .cargo-lock".to_owned(),
-                    Err(error) => format!("a .cargo-lock can't be checked: {error}"),
+                    Err(error) => error,
                 };
                 for (_, _, recorded, path) in &found {
                     kept.add(path, size_of(path, *recorded), &why);
@@ -8162,26 +8218,11 @@ fn finish_one(
                 .iter()
                 .map(|(_, _, recorded, p)| size_of(p, *recorded).unwrap_or(0))
                 .collect();
-            let use_claims = !pacer.limited();
-            let mut claim_indices: Vec<usize> = Vec::new();
+            for (path, why) in refused {
+                kept.add(path, None, why);
+            }
             let mut claimed_copies: Vec<Option<ClaimedCopy>> =
                 (0..found.len()).map(|_| None).collect();
-            for (index, (dir, name, recorded, path)) in found.iter().enumerate() {
-                if !use_claims {
-                    break;
-                }
-                match dir.ids(name) {
-                    Ok(Some((now, _))) if now == *recorded => claim_indices.push(index),
-                    looked => {
-                        let why = if looked.is_err() {
-                            CANT_CHECK
-                        } else {
-                            ASIDE_CHANGED
-                        };
-                        kept.add(path, None, why);
-                    }
-                }
-            }
             let active_record = if claim_indices.is_empty() {
                 pending.clone()
             } else {
@@ -8196,6 +8237,7 @@ fn finish_one(
                             .zip(&copies)
                             .map(|(&i, copy)| (&*found[i].0, copy, found[i].2))
                             .collect();
+                        work.release();
                         if let Err(err) = verify_claimed_markers(&check, &mut work) {
                             let reason = err.reason();
                             for (&index, copy) in claim_indices.iter().zip(&copies) {
