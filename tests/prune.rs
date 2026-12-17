@@ -3235,6 +3235,125 @@ fn trim_claim_recovery_holds_at_the_work_limit() {
     unchanged();
 }
 
+fn intact_claim(lab: &Lab, target: &Path) -> impl FnOnce() {
+    let before = snapshot(target);
+    let home = lab.sb.home();
+    let id = lab.id(target);
+    let entry = ferric::target::entry(&home, &id).unwrap();
+    let unchanged = unchanged_registration(lab, target);
+    move || {
+        unchanged();
+        let Some(ferric::target::Pending::Claiming { claims, .. }) = &entry.pending else {
+            panic!("expected a claim");
+        };
+        assert!(!claims.is_empty());
+        for claim in claims {
+            assert_eq!(ferric::target::ids(&claim.claimed), Some(claim.ids));
+            let dir = claim.claimed.parent().unwrap();
+            assert_eq!(ferric::target::ids(dir), Some(claim.claim_ids));
+        }
+        assert_eq!(ferric::target::entry(&home, &id).unwrap(), entry);
+        assert_eq!(snapshot(target), before);
+        assert_eq!(events(lab, "prune.gc"), 0);
+    }
+}
+
+fn claim_recovery_result(lab: &Lab, faults: &str) -> serde_json::Value {
+    let mut run = prune_cli(lab, "live", &["--apply"], &[("FERRIC_TEST_FAULT", faults)]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(lab)).unwrap();
+    report["leftovers"][0]["outcome"].clone()
+}
+
+#[test]
+fn trim_claim_recovery_removes_no_copy_from_a_mixed_batch() {
+    let lab = lab(1);
+    let target = two_absent_claims(&lab, true);
+    let Some(ferric::target::Pending::Claiming { claims, .. }) = pending_of(&lab, &target) else {
+        panic!("expected a claim");
+    };
+    assert_eq!(claims.len(), 2);
+    fs::rename(lab.sb.root.join("saved-unbound-copy"), &claims[0].claimed).unwrap();
+    fs::rename(lab.sb.root.join("other-copy"), &claims[1].claimed).unwrap();
+    let cfg = lab.cfg();
+    let check = intact_claim(&lab, &target);
+    let done = prune::finish_leftovers(&lab.sb.home(), &cfg, &Options::default(), &idle);
+    check();
+    let Outcome::Skipped { reason } = &done[0].1 else {
+        panic!("expected a mixed claim hold: {done:?}");
+    };
+    assert!(
+        reason.starts_with("removal claim held: claim versions differ."),
+        "expected a mixed version hold: {reason}"
+    );
+}
+
+#[test]
+fn trim_claim_recovery_holds_both_copies_on_a_marker_veto() {
+    let (lab, target, _, second) = claim_with_marker_veto();
+    let cfg = lab.cfg();
+    let check = intact_claim(&lab, &target);
+    let done = prune::finish_leftovers(&lab.sb.home(), &cfg, &Options::default(), &idle);
+    check();
+    assert!(second.join("s").join(ferric::target::MARKER).is_file());
+    assert!(
+        matches!(&done[0].1, Outcome::Skipped { reason } if reason.starts_with("removal claim held:"))
+    );
+}
+
+#[test]
+fn trim_claim_recovery_holds_a_working_directory_inside_the_copy() {
+    let (lab, target, copy) = claim_fixture();
+    let cfg = lab.cfg();
+    let check = intact_claim(&lab, &target);
+    let working_dir = copy.join("nested");
+    assert!(working_dir.is_dir());
+    let veto = |paths: &[&Path], cwd: bool| {
+        assert!(cwd && paths == [copy.as_path()]);
+        Ok(paths
+            .iter()
+            .any(|path| working_dir.starts_with(path))
+            .then(|| "a process runs from it".to_owned()))
+    };
+    let done = prune::finish_leftovers(&lab.sb.home(), &cfg, &Options::default(), &veto);
+    check();
+    assert!(
+        matches!(&done[0].1, Outcome::Skipped { reason } if reason.starts_with("removal claim held:"))
+    );
+}
+
+#[test]
+fn trim_claim_recovery_refuses_a_mount_veto() {
+    let (lab, target, _) = claim_fixture();
+    let check = intact_claim(&lab, &target);
+    let result = claim_recovery_result(&lab, "procscan-skip-uninspectable,mount-list-error");
+    check();
+    assert_eq!(result["result"], "skipped");
+    assert!(
+        result["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("removal claim held:")
+    );
+}
+
+const SURVIVING_COPY_REASON: &str = "removal claim held: trim claim removal is not available. \
+                                     Do not delete or move these paths by hand.";
+
+#[test]
+fn trim_claim_recovery_holds_a_surviving_v2_copy_with_a_fixed_reason() {
+    let (lab, target, _) = claim_fixture();
+    let check = intact_claim(&lab, &target);
+    let result = claim_recovery_result(&lab, "procscan-skip-uninspectable");
+    check();
+    assert_eq!(result["result"], "skipped");
+    assert_eq!(
+        result["reason"].as_str().unwrap(),
+        SURVIVING_COPY_REASON,
+        "the surviving v2 copy uses the fixed hold reason"
+    );
+}
+
 #[test]
 fn trim_recovery_keeps_the_record_when_the_full_path_lookup_fails() {
     let lab = lab(1);
@@ -6321,8 +6440,7 @@ fn check_trim_marker_actions(refuse: bool, fail: bool) {
     ));
 }
 
-#[test]
-fn trim_recovery_marker_in_second_claimed_copy_reports_marker_veto_and_keeps_both() {
+fn claim_with_marker_veto() -> (Lab, PathBuf, PathBuf, PathBuf) {
     let lab = lab(1);
     lab.build(0);
     let (target, _a0, mut pending) = one_copy_record(&lab);
@@ -6379,16 +6497,19 @@ fn trim_recovery_marker_in_second_claimed_copy_reports_marker_veto_and_keeps_bot
     assert_eq!(trim_item_event(&lab, &c0)["action"], "finish");
     assert_eq!(trim_item_event(&lab, &c1)["action"], "finish");
     assert_eq!(events(&lab, "prune.action"), 2);
+    (lab, target, c0, c1)
+}
+
+#[test]
+fn trim_recovery_marker_in_second_claimed_copy_reports_marker_veto_and_keeps_both() {
+    let (lab, target, c0, c1) = claim_with_marker_veto();
     let record = pending_of(&lab, &target);
     fs::rename(c0.parent().unwrap(), lab.sb.root.join("gone")).unwrap();
     fs::remove_file(c1.join("s").join(ferric::target::MARKER)).unwrap();
     let outcome = finish_leftovers_after_the_lock(&lab);
     assert_eq!(fs::read(c1.join("s/f")).unwrap(), b"data");
     assert_eq!(pending_of(&lab, &target), record);
-    assert!(
-        matches!(outcome, Outcome::Skipped { reason } if reason.contains("some paths remain")
-        && reason.contains(&c1.display().to_string()) && !reason.contains(&c0.display().to_string()))
-    );
+    assert!(matches!(outcome, Outcome::Skipped { reason } if reason == SURVIVING_COPY_REASON));
 }
 
 fn held_tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
@@ -6715,26 +6836,17 @@ fn trim_claim_recovery_holds_survivors_and_accepts_only_verified_empty_directori
     go(&p, "prune.claim-renamed");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     assert!(claimed.is_dir());
-    let fault = [("FERRIC_TEST_FAULT", "procscan-skip-uninspectable")];
-    let mut rec_m = prune_cli(&lab, "live", &["--apply"], &fault);
-    assert_eq!(rec_m.wait(), Some(0), "{}", rec_m.stderr());
-    let rm_out = prune_out(&lab);
-    assert!(
-        claimed.is_dir()
-            && rm_out.contains("removal claim held")
-            && rm_out.contains("recovery does not delete claimed copies")
-            && rm_out.contains("Do not delete or move these paths by hand")
-            && !rm_out.contains("ferric target marker")
-            && rm_out.contains(&claimed.display().to_string()),
-        "{rm_out}"
-    );
+    let result = claim_recovery_result(&lab, "procscan-skip-uninspectable");
+    assert!(claimed.is_dir());
+    assert_eq!(result["result"], "skipped");
+    assert_eq!(result["reason"], SURVIVING_COPY_REASON);
     fs::remove_file(&marker).unwrap();
     // Paced recovery skips ordinary trim claims and changes nothing.
     let _ = sweep_cli(&lab, &[]);
     assert!(claimed.is_dir() && pending_of(&lab, &target).is_some());
     let record = pending_of(&lab, &target);
     let Some(ferric::target::Pending::Claiming { claims, .. }) = &record else {
-        panic!("{rm_out}");
+        panic!("{result}");
     };
     let claim = &claims[0];
     let held = |path: &Path| {
@@ -6745,7 +6857,9 @@ fn trim_claim_recovery_holds_survivors_and_accepts_only_verified_empty_directori
             "{outcome:?}"
         );
     };
-    held(&claimed);
+    let outcome = finish_leftovers_after_the_lock(&lab);
+    assert_eq!(pending_of(&lab, &target), record);
+    assert!(matches!(outcome, Outcome::Skipped { reason } if reason == SURVIVING_COPY_REASON));
     let orig_cd = claim_dir.with_extension("orig");
     fs::rename(&claim_dir, &orig_cd).unwrap();
     fs::create_dir(&claim_dir).unwrap();
