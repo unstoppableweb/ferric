@@ -9122,7 +9122,32 @@ fn sweep_apply(lab: &Lab, cfg: &Config, plan: &prune::Plan) -> Outcome {
         day_bytes: 1 << 40,
     };
     let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, ferric::events::now_ms, |_| {});
-    prune::apply_paced(&home, cfg, None, plan, &idle, &mut pacer)
+    let outcome = prune::apply_paced(&home, cfg, None, plan, &idle, &mut pacer);
+    assert_trim_removal_released(&home, &plan.id, &outcome);
+    outcome
+}
+
+fn assert_trim_removal_released(home: &ferric::home::Home, id: &str, outcome: &Outcome) {
+    // A child can hold a copy of the lock descriptor between fork and exec.
+    const BOUND: Duration = Duration::from_secs(2);
+    const STEP: Duration = Duration::from_millis(20);
+    if outcome == &trim_busy() {
+        return;
+    }
+    let deadline = std::time::Instant::now() + BOUND;
+    loop {
+        if let Some(lock) = ferric::lease::try_trim_removal(home, id).expect("probe trim lock") {
+            lock.unlock().expect("unlock trim probe");
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "sweep_apply: trim lock held at {BOUND:?}; target {id}; path {}; outcome {outcome:?}",
+            home.leases_dir().join(format!("{id}.trim")).display()
+        );
+        std::thread::sleep(STEP.min(remaining));
+    }
 }
 
 fn sweep_plan(lab: &Lab, cfg: &Config, target: &Path) -> prune::Plan {
