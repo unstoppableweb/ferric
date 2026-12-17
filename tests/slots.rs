@@ -594,6 +594,9 @@ fn target_lease_read_only_distinguishes_states_without_creating_files() {
 
     let shared = ferric::lease::shared(&home, &id, || {}).expect("take shared lease");
     check(ferric::lease::ProbeState::Busy, 89);
+    // The copy models a descriptor that a child inherits at fork.
+    let _shared_copy = shared.try_clone().expect("clone shared lease");
+    shared.unlock().expect("unlock shared lease");
     drop(shared);
 
     // Released: probe reports Free.
@@ -1003,6 +1006,9 @@ fn target_lease_read_only_aliases_and_non_utf8_paths() {
         serde_json::from_slice(&out.stdout).expect("deserialize non-UTF-8 LeaseProbe");
     assert_eq!(roundtrip.requested_path, non_utf8_path);
     assert_eq!(roundtrip.state, ferric::lease::ProbeState::Busy);
+    // The copy models a descriptor that a child inherits at fork.
+    let _alias_copy = held.try_clone().expect("clone target lease");
+    held.unlock().expect("unlock target lease");
     drop(held);
 
     // Equivalent missing target paths with duplicate slashes must probe the same lease.
@@ -1045,6 +1051,9 @@ fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
     draining_fd
         .unlink(std::ffi::OsStr::new("slot-1"))
         .expect("unlink draining slot-1");
+    // The copy models a descriptor that a child inherits at fork.
+    let _active_copy = active_file.try_clone().expect("clone active slot");
+    active_file.unlock().expect("unlock active slot");
     drop(active_file);
 
     let probed = slots::read_only(&draining_path);
@@ -1251,6 +1260,9 @@ fn admission_scans_claims_after_the_census_releases_the_ledger() {
     wait_for(Duration::from_secs(5), || {
         fs::read_to_string(&trace).is_ok_and(|text| text.contains(" ledger.waiting\n"))
     });
+    // The copy models a descriptor that a child inherits at fork.
+    let _claim_copy = claim.try_clone().expect("clone claim");
+    claim.unlock().expect("unlock claim");
     drop(claim);
     write_marker(&temp_root.join("census.nest-probe.go"), "");
     let census_status = census.wait().expect("wait for census");
@@ -1386,10 +1398,16 @@ fn target_lease_read_only_overlaps_advisory_race_and_cli_spelling() {
         unknown_probe.overlapping[0].state,
         ferric::lease::ProbeState::Busy
     );
+    // The copy models a descriptor that a child inherits at fork.
+    let _unmapped_copy = unmapped_held.try_clone().expect("clone unmapped lease");
+    unmapped_held.unlock().expect("unlock unmapped lease");
     drop(unmapped_held);
 
     // Advisory-only check: after release, parent query summarizes as Free (not NoRecord)
     // while keeping exact_state as NoRecord, and a build can still take the lease.
+    // The copy models a descriptor that a child inherits at fork.
+    let _held_copy = held.try_clone().expect("clone held lease");
+    held.unlock().expect("unlock held lease");
     drop(held);
     let parent_free = ferric::lease::probe_path(&home, &wt_path);
     assert_eq!(parent_free.exact_state, ferric::lease::ProbeState::NoRecord);
@@ -1468,7 +1486,11 @@ fn census_reports_missing_registered_lease() {
     let name = format!("{}.lock", reg.id);
     leases.unlink(OsStr::new(&name)).unwrap();
     let parent_id = ferric::target::target_id(&reg.worktree);
-    drop(ferric::lease::shared(&home, &parent_id, || {}).unwrap());
+    let parent_held = ferric::lease::shared(&home, &parent_id, || {}).unwrap();
+    // The copy models a descriptor that a child inherits at fork.
+    let _parent_copy = parent_held.try_clone().unwrap();
+    parent_held.unlock().unwrap();
+    drop(parent_held);
 
     for args in [&["leases"][..], &["targets", "lease"]] {
         let probe = |target: &Path| {
