@@ -6656,6 +6656,37 @@ fn assert_retryable_trim(lab: &Lab, cmd: std::process::Command, reason: &str) {
 }
 
 #[test]
+fn trim_recovery_counts_absence_proofs_toward_the_parent_cap() {
+    for missing_first in [false, true] {
+        let lab = lab(1);
+        lab.build(0);
+        let (target, aside, mut pending) = one_copy_record(&lab);
+        let ferric::target::Pending::Trimming { items, ids } = &mut pending else {
+            unreachable!();
+        };
+        let second = aside.with_file_name(".second.ferric-trim-1-1");
+        fs::write(&second, b"copy").unwrap();
+        ids.push(ferric::target::ids(&second));
+        items.push((aside.with_file_name("second"), second));
+        let missing = target.join("debug/missing");
+        items.push((missing.join("item"), missing.join(".item.ferric-trim-1-1")));
+        ids.push(Some((1, 2)));
+        if missing_first {
+            items.reverse();
+            ids.reverse();
+        }
+        let home = lab.sb.home();
+        let id = lab.id(&target);
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        entry.pending = Some(pending);
+        write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+        let limits = [("FERRIC_TEST_PARENT_CAP", "1")];
+        let cmd = prune_command(&lab, "prune-out.json", "live", &["--apply"], &limits);
+        assert_retryable_trim(&lab, cmd, "a trim aside can't be opened");
+    }
+}
+
+#[test]
 fn trim_recovery_keeps_trimming_when_claim_verification_exceeds_work_limit() {
     let lab = lab(1);
     lab.build(0);

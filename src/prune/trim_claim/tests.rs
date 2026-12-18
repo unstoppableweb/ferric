@@ -133,6 +133,16 @@ fn an_unversioned_trim_claim_is_held_by_the_classifier() {
     let unversioned = current.with_file_name(".ferric-claim-0123456789abcdef");
     fs::rename(current, &unversioned).unwrap();
     claims(&mut entry)[0].claimed = unversioned.join("copy");
+    let parent = claim.aside.parent().unwrap();
+    let moved = entry.worktree.join("moved");
+    fs::rename(parent, &moved).unwrap();
+    let bound = bind_claims(&entry, entry.pending.as_ref().unwrap(), &mut Work::new(100));
+    assert_eq!(
+        bound.map(|(version, _)| version),
+        Ok(TrimClaimVersion::Unversioned)
+    );
+    assert_eq!(observe(&entry, 100), Err(Hold::ReadError));
+    fs::rename(moved, parent).unwrap();
     assert_eq!(
         observe(&entry, 100),
         Err(Hold::Unversioned),
@@ -175,6 +185,8 @@ fn mixed_claim_versions_are_held() {
         assert_eq!(observe(&entry, 100), Err(Hold::Mixed));
         claims(&mut entry).reverse();
     }
+    fs::rename(unversioned.parent().unwrap(), entry.worktree.join("moved")).unwrap();
+    assert_eq!(observe(&entry, 100), Err(Hold::Mixed));
 }
 
 #[test]
