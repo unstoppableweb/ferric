@@ -270,12 +270,48 @@ impl From<ShellArg> for Shell {
     }
 }
 
+fn escape_parse_error(error: &mut clap::Error) {
+    use clap::error::{ContextKind as Kind, ContextValue as Value};
+
+    for kind in [
+        Kind::InvalidArg,
+        Kind::InvalidValue,
+        Kind::InvalidSubcommand,
+        Kind::PriorArg,
+    ] {
+        let context = match error.get(kind) {
+            Some(Value::String(raw)) => {
+                let escaped = escape_controls(raw);
+                if escaped == *raw {
+                    continue;
+                }
+                if let Some(Value::StyledStrs(tips)) = error.get(Kind::Suggested) {
+                    let tips = tips
+                        .iter()
+                        .map(|tip| tip.ansi().to_string().replace(raw, &escaped).into())
+                        .collect();
+                    error.insert(Kind::Suggested, Value::StyledStrs(tips));
+                }
+                Value::String(escaped)
+            }
+            Some(Value::Strings(values)) => {
+                Value::Strings(values.iter().map(|value| escape_controls(value)).collect())
+            }
+            _ => continue,
+        };
+        error.insert(kind, context);
+    }
+}
+
 /// The CLI's main.
 pub fn run() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) => {
+        Err(mut error) => {
             let code = error.exit_code();
+            if error.use_stderr() {
+                escape_parse_error(&mut error);
+            }
             let _ = error.print();
             return ExitCode::from(u8::try_from(code).unwrap_or(exit::USAGE));
         }
