@@ -36,6 +36,9 @@ if [ -n "$LINGER" ]; then
   T="$PWD/target"; touch "$T/debug/held"
   (cd / && trap '' HUP && exec sleep 30 3<"$T/debug/held") &
   echo $! > "$LINGER"
+  if [ -n "$LINGER_GO" ]; then
+    until [ -f "$LINGER_GO" ]; do sleep 0.05; done
+  fi
 fi
 if [ -n "$FORK_AFTER" ]; then
   T="$PWD/target"; touch "$T/debug/held"
@@ -8660,30 +8663,130 @@ fn a_survivors_later_child_keeps_the_lease() {
     );
 }
 
+struct ListedLinger {
+    run: Supervised,
+    survivor: ferric::procinfo::Ident,
+    holder: ferric::procinfo::Ident,
+    stop_survivor: common::KillPids,
+    _stop_holder: common::KillPids,
+    trace: PathBuf,
+}
+
+fn listed_linger(lab: &Lab, fault: &str, keep_leader: bool) -> ListedLinger {
+    let root = &lab.sb.root;
+    let trace = root.join("trace");
+    let pidfile = root.join("survivor.pid");
+    let cargo = root.join("home/bin/cargo");
+    let mut cmd = if keep_leader {
+        let mut shell = lab.sb.command("/bin/sh");
+        let script = r#""$0" build || exit 1
+            : > "$HOME/shim.done"
+            until [ -f "$HOME/leader.go" ]; do sleep 0.05; done"#;
+        shell.arg("-c").arg(script).arg(cargo);
+        shell
+    } else {
+        let mut shim = lab.sb.command(cargo);
+        shim.arg("build");
+        shim
+    };
+    let pause = format!("linger.before-send:{}", root.display());
+    cmd.current_dir(&lab.worktrees[0])
+        .env("LINGER", &pidfile)
+        .env("LINGER_GO", root.join("cargo.go"))
+        .env("FERRIC_TEST_PAUSE", pause)
+        .env("FERRIC_TEST_FAULT", fault)
+        .env("FERRIC_TEST_TRACE", &trace);
+    let mut run = Supervised::spawn(cmd);
+    let pid = pid_file(lab, &mut run, &pidfile);
+    let mut survivor = None;
+    assert!(common::wait_until(Duration::from_secs(10), || {
+        let Some(before) = common::found(pid) else {
+            return false;
+        };
+        survivor = (before.pgid == run.pgid
+            && ferric::procinfo::exe(pid).is_some_and(|path| path.ends_with("sleep"))
+            && common::found(pid) == Some(before))
+        .then_some(before);
+        survivor.is_some()
+    }));
+    let survivor = survivor.unwrap();
+    let stop_survivor = common::KillPids::of(vec![survivor]);
+    go(root, "cargo");
+    assert!(reached(root, "linger.before-send"));
+    let event = fs::read_to_string(lab.sb.home().events_path())
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|event| event["kind"] == "lease.lingering")
+        .unwrap();
+    let listed = event["survivors"].as_array().unwrap();
+    assert!(listed.contains(&serde_json::Value::from(pid)), "{event}");
+    let holder_pid = i32::try_from(event["holder"].as_i64().unwrap()).unwrap();
+    let holder = common::holder(holder_pid).unwrap();
+    assert_eq!(holder.pgid, run.pgid);
+    let shim = common::read_pid(&root.join("linger.before-send.reached"));
+    assert_eq!(Some(holder.ppid), shim);
+    let stop_holder = common::KillPids::of(vec![holder]);
+    go(root, "linger.before-send");
+    if keep_leader {
+        let done = root.join("shim.done");
+        assert!(common::wait_until(Duration::from_secs(10), || done.exists()));
+    } else {
+        assert_eq!(run.wait(), Some(0));
+    }
+    assert_eq!(events(lab, "lease.replaced"), 0);
+    assert_eq!(events(lab, "lease.handoff_failed"), 0);
+    assert!(traced(&trace, holder.pid, "holder.lingering"));
+    ListedLinger {
+        run,
+        survivor,
+        holder,
+        stop_survivor,
+        _stop_holder: stop_holder,
+        trace,
+    }
+}
+
+fn expect_held(lab: &Lab) {
+    let lease = ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&lab.target(0))).unwrap();
+    assert!(lease.is_none(), "the lingering lease is free");
+}
+
+fn expect_release(lab: &Lab) {
+    let id = lab.id(&lab.target(0));
+    assert!(common::wait_until(Duration::from_secs(10), || {
+        let Some(file) = ferric::lease::try_exclusive(&lab.sb.home(), &id).unwrap() else {
+            return false;
+        };
+        file.unlock().unwrap();
+        true
+    }));
+}
+
 #[test]
 fn an_inspection_error_keeps_the_lingering_lease() {
+    use ferric::procinfo::{Status, status};
     let lab = lab(1);
-    let pidfile = lab.sb.root.join("survivor.pid");
-    let mut run = lab.build_in(
-        &lab.worktrees[0],
-        &[
-            ("LINGER", pidfile.to_str().unwrap()),
-            ("FERRIC_TEST_FAULT", "holder-inspect-error"),
-        ],
-    );
-    // Recorded by identity as soon as its pid file appears, before the
-    // build's end or a go can end it.
-    let survivor = pid_file(&lab, &mut run, &pidfile);
-    let survivor_kill = common::KillPids::new(vec![survivor]);
-    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
-    let _holder = common::KillPids::of(vec![lingering_holder_id(&lab)]);
-    drop(survivor_kill);
-    let t = lab.target(0);
-    std::thread::sleep(Duration::from_millis(800));
-    assert!(
-        !lease_free(&lab, &t),
-        "an inspection error let the lease go"
-    );
+    let linger = listed_linger(&lab, "holder-inspect-error", false);
+    let holder = linger.holder;
+    drop(linger.stop_survivor);
+    assert!(common::wait_until(Duration::from_secs(10), || matches!(
+        status(linger.survivor.pid, linger.survivor.start),
+        Status::Gone | Status::Mismatch | Status::Zombie
+    )));
+    let marker = format!(" {} holder.linger-inspect-error\n", holder.pid);
+    let holds = || {
+        fs::read_to_string(&linger.trace)
+            .unwrap()
+            .matches(&marker)
+            .count()
+    };
+    let required = holds() + 2;
+    assert!(common::wait_until(Duration::from_secs(10), || holds() >= required));
+    let now = common::found(holder.pid).unwrap();
+    assert_eq!(ferric::tree::key(&now), ferric::tree::key(&holder));
+    assert!(matches!(status(holder.pid, holder.start), Status::Running));
+    expect_held(&lab);
 }
 
 #[test]
@@ -9112,43 +9215,20 @@ fn a_new_leader_of_the_group_number_ends_the_group_watch() {
     // counts: the lease ends with the last listed survivor, while the shell
     // still runs.
     let lab = lab(1);
-    let pidfile = lab.sb.root.join("survivor.pid");
-    let trace = lab.sb.root.join("trace");
-    let mut cmd = lab.sb.command("/bin/sh");
-    cmd.arg("-c")
-        .arg(r#""$0" build; sleep 30"#)
-        .arg(lab.sb.root.join("home/bin/cargo"))
-        .current_dir(&lab.worktrees[0])
-        .env("LINGER", &pidfile)
-        .env("FERRIC_TEST_FAULT", "holder-leader-skew")
-        .env("FERRIC_TEST_TRACE", &trace);
-    let mut run = Supervised::spawn(cmd);
-    let survivor = pid_file(&lab, &mut run, &pidfile);
-    let cleanup = common::KillPids::new(vec![survivor]);
-    assert!(
-        common::wait_until(Duration::from_secs(20), || events(&lab, "lease.lingering")
-            == 1),
-        "no hand-off"
-    );
-    let holder_id = lingering_holder_id(&lab);
-    let holder = holder_id.pid;
-    let _holder = common::KillPids::of(vec![holder_id]);
-    let t = lab.target(0);
-    assert!(
-        !lease_free(&lab, &t),
-        "the lease ended under a listed survivor"
-    );
-    drop(cleanup);
-    assert!(
-        common::wait_until(Duration::from_secs(10), || lease_free(&lab, &t)),
-        "the lease followed a group that is no longer the build's"
-    );
-    assert!(traced(&trace, holder, "holder.linger-group-reused"));
-    assert!(
-        ferric::procinfo::alive(run.pgid),
-        "the shell left before the check"
-    );
-    drop(run);
+    let mut linger = listed_linger(&lab, "holder-leader-skew", true);
+    let holder = linger.holder.pid;
+    assert!(traced(&linger.trace, holder, "holder.linger-group-reused"));
+    assert!(matches!(
+        ferric::procinfo::status(linger.survivor.pid, linger.survivor.start),
+        ferric::procinfo::Status::Running
+    ));
+    expect_held(&lab);
+    drop(linger.stop_survivor);
+    assert!(traced(&linger.trace, holder, "holder.linger-done"));
+    expect_release(&lab);
+    assert!(linger.run.exited().is_none(), "the shell exited early");
+    go(&lab.sb.root, "leader");
+    assert_eq!(linger.run.wait(), Some(0));
 }
 
 #[test]
