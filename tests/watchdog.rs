@@ -1704,22 +1704,62 @@ impl Drop for OwnChild {
 }
 
 #[test]
+fn a_held_helper_excludes_an_inheritable_lock_descriptor() {
+    use std::os::fd::AsRawFd as _;
+
+    if in_own_process(
+        "a_held_helper_excludes_an_inheritable_lock_descriptor",
+        "FERRIC_TEST_HELPER_LOCK",
+    ) {
+        return;
+    }
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let probe = file.reopen().unwrap();
+    let owner = file.into_file();
+    owner.try_lock().unwrap();
+    let fd = owner.as_raw_fd();
+    assert!(fd > 2);
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(flags >= 0);
+    let inheritable = flags & !libc::FD_CLOEXEC;
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFD, inheritable) }, 0);
+    assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, inheritable);
+
+    let (pid, _stdout) = ferric::watchdog::spawn_held("/bin/sleep", &["60"]).unwrap();
+    let _child = OwnChild(pid);
+    let ident = common::found(pid).unwrap();
+    let duplicate = owner.try_clone().unwrap();
+    drop(owner);
+    assert!(matches!(
+        probe.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(duplicate);
+    probe.try_lock().unwrap();
+    assert!(ferric::procinfo::running(pid, ident.start));
+    probe.unlock().unwrap();
+}
+
+#[test]
 fn a_helper_pipe_waits_for_a_build_fork() {
     // The build's fork and a helper pipe's creation (until both ends are
     // close-on-exec) exclude each other.
-    let held = std::thread::spawn(|| {
-        let _guard = ferric::launch::fork_lock();
-        std::thread::sleep(Duration::from_millis(400));
+    use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+
+    let guard = ferric::launch::fork_lock();
+    let (ready, start) = sync_channel(0);
+    let (send, result) = sync_channel(1);
+    let worker = std::thread::spawn(move || {
+        ready.send(()).unwrap();
+        send.send(ferric::watchdog::helper_pipe()).unwrap();
     });
-    std::thread::sleep(Duration::from_millis(100));
-    let started = std::time::Instant::now();
-    let _pipe = ferric::watchdog::helper_pipe().unwrap();
-    assert!(
-        started.elapsed() >= Duration::from_millis(200),
-        "{:?}",
-        started.elapsed()
-    );
-    held.join().unwrap();
+    let limit = Duration::from_secs(10);
+    start.recv_timeout(limit).unwrap();
+    let blocked = result.recv_timeout(Duration::from_millis(200));
+    drop(guard);
+    assert!(matches!(blocked, Err(RecvTimeoutError::Timeout)));
+    let _pipe = result.recv_timeout(limit).unwrap().unwrap();
+    worker.join().unwrap();
 }
 
 #[test]
