@@ -999,12 +999,40 @@ fn deliver(life: &mut Lifecycle, sig: i32, pid_directed: bool, daemon: Option<&I
                 signalled.insert((member.pid, member.start, sig));
             }
             Ok(procinfo::Sent::Gone) => tree.forget(member.pid),
-            Err(error) => emit(
-                "signal.delivery_failed",
-                serde_json::json!({ "signal": sig, "pid": member.pid, "error": error.to_string() }),
-            ),
+            Err(error) => {
+                let status = procinfo::status(member.pid, member.start);
+                let (event, payload) =
+                    delivery_error_event(sig, member.pid, member.start, &error.to_string(), status);
+                emit(event, payload);
+            }
         }
     }
+}
+
+fn delivery_error_event(
+    sig: i32,
+    target_pid: i32,
+    target_start: u64,
+    error: &str,
+    status: procinfo::Status,
+) -> (&'static str, serde_json::Value) {
+    use crate::procinfo::Status;
+
+    let (event, status) = match status {
+        Status::Gone => ("signal.delivery_transient", "gone"),
+        Status::Mismatch => ("signal.delivery_transient", "mismatch"),
+        Status::Zombie => ("signal.delivery_transient", "zombie"),
+        Status::Running => ("signal.delivery_failed", "running"),
+        Status::Error(_) => ("signal.delivery_failed", "error"),
+    };
+    let payload = serde_json::json!({
+        "signal": sig,
+        "target_pid": target_pid,
+        "target_start": target_start,
+        "error": error,
+        "status": status,
+    });
+    (event, payload)
 }
 
 fn verified_daemon() -> Option<Ident> {
