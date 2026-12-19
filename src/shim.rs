@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use crate::config::Config;
 use crate::home::{Home, Pool};
 use crate::launch::Exit;
+use crate::{escape_controls, escape_path};
 use crate::{
     events, exit, guard, holder, kacheenv, launch, layout, procinfo, resolve, seed, signals, slots,
     target,
@@ -211,7 +212,7 @@ pub fn classify(target: Option<&Path>) -> Class {
 }
 
 fn say(line: impl std::fmt::Display) {
-    eprintln!("ferric: {line}");
+    eprintln!("ferric: {}", escape_controls(&line.to_string()));
 }
 
 fn report_ledger_wait(notices: &mut HashSet<String>, error: &std::io::Error) {
@@ -226,7 +227,7 @@ fn shared_lease(home: &Home, id: &str, target: &Path) -> std::io::Result<File> {
         let _ = writeln!(
             std::io::stderr().lock(),
             "ferric: waiting for the lease on {}",
-            target.display()
+            escape_path(target)
         );
     })
 }
@@ -334,7 +335,7 @@ pub fn run_with(
     ) {
         guard::Decision::Proceed { depth } => depth,
         guard::Decision::Refuse { reason } => {
-            eprintln!("{reason}");
+            eprintln!("{}", escape_controls(&reason));
             events::emit(
                 &home,
                 "shim.loop",

@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::Config;
 use crate::home::Home;
+use crate::{escape_controls, escape_path};
 
 /// The outcome of seeding admission for one build.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1038,8 +1039,8 @@ pub fn report(home: &Home, target: &Path, outcome: &Outcome, waited_ms: u64) {
             let listed: Vec<String> = donors.iter().map(|d| d.display().to_string()).collect();
             eprintln!(
                 "ferric: Kache did not seed {} (silent seeding loss; idle donors: {})",
-                target.display(),
-                listed.join(", ")
+                escape_path(target),
+                escape_controls(&listed.join(", "))
             );
             crate::events::emit(
                 home,

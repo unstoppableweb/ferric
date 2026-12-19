@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::Config;
 use crate::home::{Home, Pool};
-use crate::{kacheenv, slots};
+use crate::{escape_path, kacheenv, slots};
 use anyhow::Context as _;
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -112,7 +112,7 @@ pub fn setup(
         eprintln!(
             "ferric: {} differs from ferric's template, so Kache builds will be refused; \
              run `ferric setup --rewrite-kache-config` to restore it",
-            home.kache_config().display()
+            escape_path(&home.kache_config())
         );
     }
     Ok(())

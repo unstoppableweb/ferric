@@ -12,7 +12,9 @@ use crate::doctor;
 use crate::envcmd::{self, Shell};
 use crate::exit;
 use crate::home::{Home, Pool};
-use crate::{hints, kachecmd, kacheenv, resolve, setup, slots, target};
+use crate::{
+    escape_controls, escape_path, hints, kachecmd, kacheenv, resolve, setup, slots, target,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -268,12 +270,48 @@ impl From<ShellArg> for Shell {
     }
 }
 
+fn escape_parse_error(error: &mut clap::Error) {
+    use clap::error::{ContextKind as Kind, ContextValue as Value};
+
+    for kind in [
+        Kind::InvalidArg,
+        Kind::InvalidValue,
+        Kind::InvalidSubcommand,
+        Kind::PriorArg,
+    ] {
+        let context = match error.get(kind) {
+            Some(Value::String(raw)) => {
+                let escaped = escape_controls(raw);
+                if escaped == *raw {
+                    continue;
+                }
+                if let Some(Value::StyledStrs(tips)) = error.get(Kind::Suggested) {
+                    let tips = tips
+                        .iter()
+                        .map(|tip| tip.ansi().to_string().replace(raw, &escaped).into())
+                        .collect();
+                    error.insert(Kind::Suggested, Value::StyledStrs(tips));
+                }
+                Value::String(escaped)
+            }
+            Some(Value::Strings(values)) => {
+                Value::Strings(values.iter().map(|value| escape_controls(value)).collect())
+            }
+            _ => continue,
+        };
+        error.insert(kind, context);
+    }
+}
+
 /// The CLI's main.
 pub fn run() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(error) => {
+        Err(mut error) => {
             let code = error.exit_code();
+            if error.use_stderr() {
+                escape_parse_error(&mut error);
+            }
             let _ = error.print();
             return ExitCode::from(u8::try_from(code).unwrap_or(exit::USAGE));
         }
@@ -308,7 +346,7 @@ pub fn run() -> ExitCode {
             if let Some(target) = lease_json_target {
                 return report_unknown_lease_json(target, format!("--home: {error:#}"));
             }
-            eprintln!("ferric: --home: {error:#}");
+            eprintln!("ferric: --home: {}", escape_controls(&format!("{error:#}")));
             return ExitCode::from(exit::USAGE);
         }
     };
@@ -352,12 +390,16 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 return Ok(ExitCode::SUCCESS);
             }
             setup::setup(home, cfg, slots, kache_bin.as_deref(), rewrite_kache_config)?;
-            println!("created ferric layout under {}", home.root().display());
-            println!("  shim: {}", home.shim_path().display());
+            println!("created ferric layout under {}", escape_path(home.root()));
+            println!("  shim: {}", escape_path(&home.shim_path()));
             for pool in Pool::ALL {
-                println!("  slots/{}: {}", pool.name(), home.pool_dir(pool).display());
+                println!(
+                    "  slots/{}: {}",
+                    pool.name(),
+                    escape_path(&home.pool_dir(pool))
+                );
             }
-            println!("  Kache config: {}", home.kache_config().display());
+            println!("  Kache config: {}", escape_path(&home.kache_config()));
             Ok(ExitCode::SUCCESS)
         }
         Command::Env { shell, kache } => {
@@ -379,7 +421,9 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 for check in &checks {
                     println!(
                         "{:<5}  {:<name_width$}  {}",
-                        check.status, check.name, check.detail
+                        check.status,
+                        check.name,
+                        escape_controls(&check.detail)
                     );
                 }
             }
@@ -411,11 +455,11 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 };
                 return Ok(match slots::release_orphan(&home.pool_dir(pool), slot) {
                     Ok(done) => {
-                        println!("{done}");
+                        println!("{}", escape_controls(&done));
                         ExitCode::SUCCESS
                     }
                     Err(why) => {
-                        eprintln!("ferric: {why}");
+                        eprintln!("ferric: {}", escape_controls(&why));
                         ExitCode::from(1)
                     }
                 });
@@ -462,7 +506,7 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 for usage in &usages {
                     println!(
                         "{}: {}/{} held, {} waiting",
-                        usage.pool,
+                        escape_controls(&usage.pool),
                         usage.held.len(),
                         usage.capacity,
                         usage.waiting.len()
@@ -484,8 +528,8 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                                     held.slot,
                                     entry.pid,
                                     shim,
-                                    entry.command,
-                                    entry.cwd,
+                                    escape_controls(&entry.command),
+                                    escape_controls(&entry.cwd),
                                     age(entry.since),
                                     draining
                                 );
@@ -513,7 +557,8 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                                     match (held.build, held.holder_verified) {
                                         (None | Some(slots::Life::Ended), Some(true)) => println!(
                                             "    orphaned: free it with `ferric slots --release {} {}`",
-                                            usage.pool, held.slot
+                                            escape_controls(&usage.pool),
+                                            held.slot
                                         ),
                                         (Some(slots::Life::Running), _) => println!(
                                             "    its holder keeps it until the build ends: end pid {} to free it",
@@ -536,8 +581,8 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                         println!(
                             "  slot {slot}: nested build pid {} {} in {} for {}",
                             claim.pid,
-                            claim.command,
-                            claim.cwd,
+                            escape_controls(&claim.command),
+                            escape_controls(&claim.cwd),
                             age(claim.since)
                         );
                     }
@@ -545,8 +590,8 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                         println!(
                             "  waiting: pid {} {} in {} for {}",
                             waiter.pid,
-                            waiter.command,
-                            waiter.cwd,
+                            escape_controls(&waiter.command),
+                            escape_controls(&waiter.cwd),
                             age(waiter.since)
                         );
                     }
@@ -559,9 +604,9 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             ..
         } => {
             if target::forget(home, &target)? {
-                println!("forgot the registration of {}", target.display());
+                println!("forgot the registration of {}", escape_path(&target));
             } else {
-                println!("{} has no registration", target.display());
+                println!("{} has no registration", escape_path(&target));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -653,7 +698,7 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 Ok(true) => ExitCode::SUCCESS,
                 Ok(false) => ExitCode::from(1),
                 Err(failure) => {
-                    eprintln!("ferric: {failure}");
+                    eprintln!("ferric: {}", escape_controls(&failure.to_string()));
                     ExitCode::from(failure.code())
                 }
             })
@@ -691,7 +736,7 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             } else {
                 println!(
                     "{}: {:.1} GiB free: {} (a cold build: {}){}",
-                    path.display(),
+                    escape_path(&path),
                     free as f64 / f64::from(1u32 << 30),
                     level.name(),
                     cold.name(),
@@ -795,15 +840,18 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                     } else {
                         "incomplete"
                     };
-                    println!("source: {} ({fresh}, {complete})", found.source);
+                    println!(
+                        "source: {} ({fresh}, {complete})",
+                        escape_controls(&found.source)
+                    );
                     for root in &found.roots {
-                        println!("root: {}", root.display());
+                        println!("root: {}", escape_path(root));
                     }
                     for wt in &found.worktrees {
                         println!(
                             "  {:<10} {}",
                             format!("{:?}", wt.state).to_lowercase(),
-                            wt.path.display()
+                            escape_path(&wt.path)
                         );
                     }
                 }
@@ -813,7 +861,7 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 if json {
                     println!("{}", serde_json::json!({ "error": reason }));
                 } else {
-                    println!("no hints: {reason}");
+                    println!("no hints: {}", escape_controls(&reason));
                 }
                 Ok(ExitCode::from(1))
             }
@@ -850,14 +898,19 @@ fn refuse_kache(args: &[OsString]) -> ExitCode {
         .collect::<Vec<_>>()
         .join(" ");
     eprintln!(
-        "ferric: `kache {shown}` is not allowed. Allowed: stats, gc, explain (with read-only options only), daemon start|stop|status, --version"
+        "ferric: `kache {}` is not allowed. Allowed: stats, gc, explain (with read-only options only), daemon start|stop|status, --version",
+        escape_controls(&shown)
     );
     ExitCode::from(exit::USAGE)
 }
 
 fn report_error(error: anyhow::Error) -> ExitCode {
     use std::io::Write as _;
-    let _ = writeln!(std::io::stderr().lock(), "ferric: {error:#}");
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "ferric: {}",
+        escape_controls(&format!("{error:#}"))
+    );
     ExitCode::from(exit::INTERNAL)
 }
 
@@ -926,7 +979,7 @@ fn seeds(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
             ));
         }
         line.push_str(&format!(" waited {} ms", field("waited_ms")));
-        println!("{line}");
+        println!("{}", escape_controls(&line));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -948,8 +1001,8 @@ fn flakes(home: &Home, json: bool, since: Option<&str>) -> anyhow::Result<ExitCo
     for row in &rows {
         println!(
             "{}::{}: {} failure(s), {} passed on rerun, {} failed every rerun ({} reruns; last {} ago)",
-            row.package,
-            row.name,
+            escape_controls(&row.package),
+            escape_controls(&row.name),
             row.failures,
             row.passed,
             row.failed,
@@ -1016,7 +1069,10 @@ fn targets(home: &Home, cfg: &Config, json: bool) -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if rows.is_empty() {
-        println!("no targets recorded under {}", home.targets_dir().display());
+        println!(
+            "no targets recorded under {}",
+            escape_path(&home.targets_dir())
+        );
     }
     for row in &rows {
         let e = &row.entry;
@@ -1038,17 +1094,17 @@ fn targets(home: &Home, cfg: &Config, json: bool) -> anyhow::Result<ExitCode> {
             .map_or_else(|| "-".to_owned(), |s| format!("{s:?}").to_lowercase());
         println!(
             "{}  hint={hint}  last={} ({})  {}",
-            e.target.display(),
+            escape_path(&e.target),
             age(e.last_used_ms / 1000),
-            e.last_command,
+            escape_controls(&e.last_command),
             flags.join(",")
         );
         println!(
             "    worktree {}  repo {}",
-            e.worktree.display(),
+            escape_path(&e.worktree),
             e.repo
-                .as_ref()
-                .map_or_else(|| "-".to_owned(), |r| r.display().to_string())
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), escape_path)
         );
     }
     Ok(ExitCode::SUCCESS)
@@ -1095,7 +1151,7 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
         });
         println!(
             "{}: state={} capacity={} ledger={}{}",
-            pool.pool,
+            escape_controls(&pool.pool),
             pool.state.label(),
             cap,
             pool.ledger.label(),
@@ -1105,7 +1161,7 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
             println!("  check_slot={index}");
         }
         if let Some(detail) = &pool.detail {
-            println!("  detail: {detail}");
+            println!("  detail: {}", escape_controls(detail));
         }
         for slot in &pool.slots {
             let draining = if slot.draining { " draining" } else { "" };
@@ -1134,7 +1190,7 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
             );
             println!(
                 "  claim {} (slot {}): {}{}",
-                claim.name,
+                escape_controls(&claim.name),
                 claim.slot,
                 claim.state.label(),
                 extra
@@ -1150,7 +1206,7 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
             );
             println!(
                 "  waiter {}: {}{}",
-                waiter.name,
+                escape_controls(&waiter.name),
                 waiter.state.label(),
                 extra
             );
@@ -1171,8 +1227,8 @@ fn describe_record_or_detail(
             (Some(slots::RecordState::Valid), Some(entry)) => format!(
                 " (recorded pid {} {} in {} for {})",
                 entry.pid,
-                entry.command,
-                entry.cwd,
+                escape_controls(&entry.command),
+                escape_controls(&entry.cwd),
                 age(entry.since)
             ),
             (Some(slots::RecordState::NoRecord), _) => " (no record)".to_owned(),
@@ -1182,7 +1238,7 @@ fn describe_record_or_detail(
         },
         crate::lease::ProbeState::Free if stale_note => " (stale record kept)".to_owned(),
         crate::lease::ProbeState::NoRecord | crate::lease::ProbeState::Unknown => {
-            detail.map_or_else(String::new, |text| format!(" ({text})"))
+            detail.map_or_else(String::new, |text| format!(" ({})", escape_controls(text)))
         }
         crate::lease::ProbeState::Free => String::new(),
     }
@@ -1209,15 +1265,15 @@ fn target_lease_read_only(
     if json {
         println!("{}", serde_json::to_string_pretty(&probe)?);
     } else {
-        println!("target: {}", probe.requested_path.display());
+        println!("target: {}", escape_path(&probe.requested_path));
         if let Some(resolved) = &probe.resolved_path {
-            println!("resolved: {}", resolved.display());
+            println!("resolved: {}", escape_path(resolved));
         }
         if let Some(id) = &probe.target_id {
-            println!("id: {id}");
+            println!("id: {}", escape_controls(id));
         }
         if let Some(lease_path) = &probe.lease_path {
-            println!("lease: {}", lease_path.display());
+            println!("lease: {}", escape_path(lease_path));
         }
         println!("state: {}", probe.state.label());
         println!("exact_state: {}", probe.exact_state.label());
@@ -1225,19 +1281,19 @@ fn target_lease_read_only(
             let extra = overlap
                 .detail
                 .as_deref()
-                .map_or_else(String::new, |text| format!(" ({text})"));
+                .map_or_else(String::new, |text| format!(" ({})", escape_controls(text)));
             println!(
                 "overlap: {} id={} state={}{}",
-                overlap.target.display(),
-                overlap.target_id,
+                escape_path(&overlap.target),
+                escape_controls(&overlap.target_id),
                 overlap.state.label(),
                 extra
             );
         }
         if let Some(detail) = &probe.detail {
-            println!("detail: {detail}");
+            println!("detail: {}", escape_controls(detail));
         }
-        println!("note: {}", probe.advisory);
+        println!("note: {}", escape_controls(&probe.advisory));
     }
     Ok(probe_exit([probe.state]))
 }
