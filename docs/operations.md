@@ -52,6 +52,8 @@ ferric does not install Kache. ferric uses environment variables to enable Kache
 
 A release can change the pool format or the holder protocol. Use an idle machine for the upgrade.
 
+Outside cutover, unpaced recovery verifies that all claimed copies, their asides and their private names are absent. Only then can it clear the trim claim or restore a `trimming` record for the unclaimed items. Neither action deletes data. Whole-target claims stay on hold. During cutover, every pending record blocks the upgrade, including a claim that normal recovery can clear.
+
 1. Stop all builds. Stop shells, harnesses, and agents that can start builds. Keep them stopped until step 6.
    Check that `ferric slots --json` shows no `held`, `claims`, or `waiting` entries in any pool.
    Wait for the background prune sweep to end. `pgrep -fl 'ferric prune-sweep'` must show nothing.

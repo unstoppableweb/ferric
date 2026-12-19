@@ -5701,9 +5701,14 @@ fn check_other_trim(point: &str, sync_error: bool) {
     let outcome = &report["results"][0]["outcome"];
     assert_eq!(outcome["result"], "partial", "other trim: {outcome}");
     let error = outcome["error"].as_str().unwrap();
-    assert!(error.contains("record is pending"), "{error}");
-    let sync_note = error.contains("could not be synced");
-    assert_eq!(sync_note, sync_error, "sync note");
+    let replaced = "a different record is pending for this target";
+    let sync = "a parent directory could not be synced after deletion";
+    assert_eq!(error.matches(replaced).count(), 1, "{error}");
+    assert_eq!(
+        error.matches(sync).count(),
+        usize::from(sync_error),
+        "{error}"
+    );
     assert_eq!(outcome["bytes"], bytes);
     assert_eq!(trim_item_event(&lab, &item)["bytes"], bytes);
 }
@@ -6089,7 +6094,13 @@ fn assert_cleanup_read_error(outcome: &serde_json::Value, event: &serde_json::Va
     assert_eq!(event["result"]["result"], "partial");
     assert_eq!(event["result"]["bytes"], event["bytes"]);
     assert_eq!(event["result"]["error"], note, "cleanup read event");
-    assert!(outcome["error"].as_str().unwrap().contains(note));
+    let path = event["path"].as_str().unwrap();
+    let expected = match event["action"].as_str().unwrap() {
+        "trim" => format!("the copies were deleted, but {path}: {note}"),
+        "finish" => format!("{path}: {note}"),
+        action => panic!("unexpected cleanup action: {action}"),
+    };
+    assert_eq!(outcome["error"], expected, "cleanup read target");
 }
 
 #[test]
