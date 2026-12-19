@@ -1193,12 +1193,13 @@ fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<libc::stat> {
             ),
         ));
     }
+    // SAFETY: geteuid has no arguments and cannot fail.
+    let euid = unsafe { libc::geteuid() };
     #[cfg(debug_assertions)]
     if !dir && name == Path::new(".tmp.uid-check") && crate::fault::active("temp-other-uid") {
-        st.st_uid = st.st_uid.wrapping_add(1);
+        st.st_uid = euid ^ 1;
     }
-    // SAFETY: geteuid has no arguments and cannot fail.
-    if st.st_uid != unsafe { libc::geteuid() } {
+    if st.st_uid != euid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{} belongs to another user", name.display()),

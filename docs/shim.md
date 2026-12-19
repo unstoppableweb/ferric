@@ -201,11 +201,15 @@ Under the exclusive ledger, normal cleanup removes stale temporary files
 in the pool root and `nest/`. It leaves files it cannot verify or open
 for reading and writing (for example, mode `0444` for a normal user).
 
-ferric creates pools, `space/`, `nest/` and `waiting/` with mode `0700`.
-It accepts existing directories such as `0755` and `0750` without
+ferric creates pools, `space/`, `nest/` and `waiting/` with mode `0700`
+(before the umask). If the umask removes owner permissions, ferric may
+fail to open or use a new directory.
+
+ferric accepts existing directories such as `0755` and `0750` without
 changing their modes. It refuses group or other write access even with
-the sticky bit. Stop builds and check ownership and permissions before
-correcting such a directory.
+the sticky bit. ferric checks the group and other write bits, not access
+control lists (ACLs). Stop builds and check ownership and permissions
+before correcting such a directory.
 
 ferric refuses symlinks at `slots/<pool>`, `targets/`, or `leases/` (`O_NOFOLLOW`). A symlink at `FERRIC_HOME` or `slots/` still works. ferric resolves each once as a trusted parent.
 
