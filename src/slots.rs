@@ -62,10 +62,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::fsat::Dir;
+use crate::home::Pool;
 use crate::lease::ProbeState;
 
-/// The pool format this ferric writes and expects.
+/// The default pool format.
 pub const FORMAT: &str = "2";
+const CHECK_SLOT: usize = 3;
+const READ_ONLY_MAX_SLOTS: usize = 1024;
+const READ_ONLY_MAX_DIR_ENTRIES: u64 = 2048;
 
 /// The size of a record on disk.
 const RECORD: usize = 4096;
@@ -252,6 +256,8 @@ pub struct Usage {
     pub pool: String,
     /// Its capacity.
     pub capacity: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_slot: Option<usize>,
     /// Held slots, by index.
     pub held: Vec<Held>,
     /// Live claims of nested builds, by slot.
@@ -766,6 +772,89 @@ fn canonical_claim(name: &str) -> Option<(usize, u32, u64)> {
 ///
 /// The directory or files cannot be created, or the ledger can't be taken.
 pub fn ensure_pool(dir: &Path, capacity: usize) -> io::Result<()> {
+    resize(dir, capacity, false)
+}
+
+pub(crate) fn enable_check_slot(home: &crate::home::Home) -> io::Result<()> {
+    for kind in [Pool::Cold, Pool::Seed] {
+        let dir = home.pool_dir(kind);
+        let pool = pool(&dir)?;
+        pool.open_file(OsStr::new("ledger.lock"), libc::O_RDWR)?;
+        check_filesystem(&dir)?;
+        let _ledger = Ledger::exclusive_within(&dir, Duration::ZERO)?;
+        require_idle_pool(&pool, kind)?;
+    }
+    if read_only_wait_queue(&home.slots_dir().join("space")).state != ProbeState::Free {
+        return Err(io::Error::other("drain all pools and wait queues first"));
+    }
+    let build = home.pool_dir(Pool::Build);
+    pool(&build)?.open_file(OsStr::new("ledger.lock"), libc::O_RDWR)?;
+    resize(&build, CHECK_SLOT + 1, true)
+}
+
+fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
+    let (max_format, max_capacity) = match kind {
+        Pool::Build => (3, CHECK_SLOT + 1),
+        Pool::Cold | Pool::Seed => (2, READ_ONLY_MAX_SLOTS),
+    };
+    let invalid = || {
+        io::Error::other(format!(
+            "need an idle {kind:?} pool of 1 to {max_capacity} slots"
+        ))
+    };
+    let number = |name: &str| {
+        pool.read_text(OsStr::new(name))?
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .ok_or_else(invalid)
+    };
+    let format = number("format")?;
+    let capacity = number("capacity")?;
+    let high = number("high_water")?;
+    if !(2..=max_format).contains(&format)
+        || !(1..=max_capacity).contains(&capacity)
+        || !(capacity..=READ_ONLY_MAX_SLOTS).contains(&high)
+    {
+        return Err(invalid());
+    }
+    let mut present = 0;
+    let nest = pool.child_owned(OsStr::new("nest"))?;
+    let waiting = pool.child_owned(OsStr::new("waiting"))?;
+    for (area, dir) in [("pool", pool), ("nest", &nest), ("waiting", &waiting)] {
+        let (entries, overflow) = dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES)?;
+        if overflow {
+            return Err(invalid());
+        }
+        for (name, _) in entries {
+            let text = name.to_str().ok_or_else(invalid)?;
+            match (area, text) {
+                ("pool", "format" | "capacity" | "high_water" | "nest" | "waiting")
+                | ("pool", "ledger.lock" | "ledger.owner") => continue,
+                ("pool", _) => {
+                    let slot = canonical_slot(text)
+                        .filter(|slot| *slot < READ_ONLY_MAX_SLOTS)
+                        .ok_or_else(invalid)?;
+                    present += usize::from(slot < high);
+                }
+                ("nest", _)
+                    if canonical_claim(text)
+                        .is_some_and(|(slot, _, _)| slot < READ_ONLY_MAX_SLOTS) => {}
+                ("waiting", _) if text.parse::<u32>().is_ok_and(|pid| pid.to_string() == text) => {}
+                _ => return Err(invalid()),
+            }
+            let file = dir.open_file(&name, libc::O_RDWR)?;
+            if !try_probe(&file, true)? {
+                return Err(invalid());
+            }
+            file.unlock()?;
+        }
+    }
+    if present != high {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn resize(dir: &Path, capacity: usize, enable: bool) -> io::Result<()> {
     // Only the pool's own directories: its parent must already exist, so a
     // stray `FERRIC_HOME` never gets created along with its ancestors.
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
@@ -777,6 +866,17 @@ pub fn ensure_pool(dir: &Path, capacity: usize) -> io::Result<()> {
     let pool = Dir::open(&parent.canonicalize()?)?.make_child(name)?;
     // Setup and resize refuse the same filesystems admission does.
     check_filesystem(dir)?;
+    let _ledger = Ledger::exclusive(dir)?;
+    let reserved = check_format(dir)?.is_some();
+    if (reserved || enable) && capacity > CHECK_SLOT + 1 {
+        return Err(io::Error::other(
+            "the check pool supports at most four slots",
+        ));
+    }
+    if enable {
+        require_idle_pool(&pool, Pool::Build)?;
+        pool.write_atomic(OsStr::new("format"), b"3", true)?;
+    }
     pool.make_child(OsStr::new("waiting"))?;
     pool.make_child(OsStr::new("nest"))?;
     // Opened for writing: a slot file with other links (a hard link to a
@@ -784,14 +884,11 @@ pub fn ensure_pool(dir: &Path, capacity: usize) -> io::Result<()> {
     for slot in 0..capacity {
         pool.open_file(&slot_name(slot), libc::O_RDWR | libc::O_CREAT)?;
     }
-    let _ledger = Ledger::exclusive(dir)?;
-    // Never rewrite (or downgrade) a pool a newer ferric owns.
-    check_format(dir)?;
     let old = high_water(dir);
     // Lower the mark only when every index at or above the new capacity is
     // free and unclaimed; otherwise those holders still drain.
     let live = live_claims(dir)?;
-    let mut high = capacity;
+    let mut high = if reserved { CHECK_SLOT + 1 } else { capacity };
     for slot in capacity..old.max(capacity) {
         let busy = match pool.open_existing(&slot_name(slot), false)? {
             Some(file) => !try_probe(&file, false)? || live.get(&slot).is_some_and(|n| *n > 0),
@@ -805,10 +902,17 @@ pub fn ensure_pool(dir: &Path, capacity: usize) -> io::Result<()> {
     write_number(dir, "high_water", high.max(capacity))?;
     crate::fault::pause("resize.between-highwater-and-capacity");
     write_number(dir, "capacity", capacity)?;
-    write_text(dir, "format", FORMAT)
+    if !reserved && !enable {
+        write_text(dir, "format", FORMAT)?;
+    }
+    Ok(())
 }
 
-/// Refuses a pool whose `format` marker is newer than [`FORMAT`]: a newer
+fn supported(dir: &Path) -> u32 {
+    if dir.ends_with("build") { 3 } else { 2 }
+}
+
+/// Refuses unsupported pool formats: a different version of
 /// ferric's records and rules may differ, so this one must not admit into
 /// it, nor rewrite it. No marker (a pool from before the ledger, whose
 /// records are recognized by their content) is fine.
@@ -816,9 +920,9 @@ pub fn ensure_pool(dir: &Path, capacity: usize) -> io::Result<()> {
 /// # Errors
 ///
 /// The marker is newer or unreadable (`Unsupported`/`InvalidData`).
-fn check_format(dir: &Path) -> io::Result<()> {
+pub(crate) fn check_format(dir: &Path) -> io::Result<Option<usize>> {
     let Some(text) = pool(dir)?.read_text(OsStr::new("format"))? else {
-        return Ok(());
+        return Ok(None);
     };
     let found = text.trim().parse::<u32>().map_err(|_| {
         io::Error::new(
@@ -826,7 +930,7 @@ fn check_format(dir: &Path) -> io::Result<()> {
             format!("{}'s format marker can't be read", dir.display()),
         )
     })?;
-    let ours = FORMAT.parse::<u32>().unwrap_or(0);
+    let ours = supported(dir);
     if found > ours {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -836,7 +940,7 @@ fn check_format(dir: &Path) -> io::Result<()> {
             ),
         ));
     }
-    Ok(())
+    Ok((found == 3).then_some(CHECK_SLOT))
 }
 
 /// Writes `value` to `dir/name` atomically (temp file + rename).
@@ -990,6 +1094,7 @@ pub struct Ancestry {
     /// unknown, never a non-match (which could make the build wait on its
     /// own ancestor's slot).
     pub uncertain: Vec<i32>,
+    pub(crate) check_only: bool,
 }
 
 impl Ancestry {
@@ -1011,7 +1116,11 @@ impl Ancestry {
                 None => uncertain.push(pid),
             }
         }
-        Ok(Ancestry { procs, uncertain })
+        Ok(Ancestry {
+            procs,
+            uncertain,
+            check_only: false,
+        })
     }
 
     fn contains(&self, pid: u32, start: u64) -> bool {
@@ -1193,7 +1302,7 @@ pub fn admit_within(
     check_filesystem(dir)?;
     let ledger = Ledger::exclusive_within(dir, wait)?;
     crate::fault::pause("admit.after-ledger");
-    check_format(dir)?;
+    let reserved = check_format(dir)?;
     // Read under the ledger: a resize that finished while this section
     // waited must be seen (a stale capacity would hand out a draining slot).
     let capacity = capacity(dir)?;
@@ -1205,8 +1314,16 @@ pub fn admit_within(
     }
     let bound = high_water(dir);
     let ancestry = nest.map(|(ancestry, _)| ancestry);
+    let check = ancestry.is_some_and(|request| request.check_only);
     let mut unknown = None;
     let mut matched = None;
+    let mut observe = |class| match class {
+        Class::Match { slot, generation } if matched.is_none() || Some(slot) == reserved => {
+            matched = Some((slot, generation));
+        }
+        Class::Unknown(why) if unknown.is_none() => unknown = Some(why),
+        _ => {}
+    };
     let mut free: Vec<(usize, File)> = Vec::new();
     let pool_dir = pool(dir)?;
     for slot in 0..bound {
@@ -1223,11 +1340,7 @@ pub fn admit_within(
             }
             continue;
         }
-        match classify(slot, &read_record(&file), ancestry) {
-            Class::Match { slot, generation } => matched = matched.or(Some((slot, generation))),
-            Class::NonMatch => {}
-            Class::Unknown(why) => unknown = unknown.or(Some(why)),
-        }
+        observe(classify(slot, &read_record(&file), ancestry));
     }
     let mut live = BTreeMap::new();
     let nest_dir = sub(&pool_dir, "nest")?;
@@ -1242,11 +1355,7 @@ pub fn admit_within(
             continue;
         }
         *live.entry(slot).or_insert(0usize) += 1;
-        match classify(slot, &record, ancestry) {
-            Class::Match { slot, generation } => matched = matched.or(Some((slot, generation))),
-            Class::NonMatch => {}
-            Class::Unknown(why) => unknown = unknown.or(Some(why)),
-        }
+        observe(classify(slot, &record, ancestry));
     }
     let release_free = |free: Vec<(usize, File)>| {
         for (_, file) in free {
@@ -1255,6 +1364,9 @@ pub fn admit_within(
     };
     if let (Some((slot, generation)), Some((_, cap))) = (matched, nest) {
         release_free(free);
+        if Some(slot) == reserved && !check {
+            return Err(io::Error::other("a check slot cannot lend to this command"));
+        }
         if live.get(&slot).copied().unwrap_or(0) >= cap {
             drop(ledger);
             return Ok(Admit::Breadth(cap));
@@ -1275,7 +1387,14 @@ pub fn admit_within(
         return Ok(Admit::None { unknown });
     }
     let start = usize::try_from(entry.pid).unwrap_or(0) % capacity;
-    free.retain(|(slot, _)| live.get(slot).copied().unwrap_or(0) == 0);
+    free.retain(|(slot, file)| {
+        let eligible = reserved.is_none_or(|index| index >= capacity || (*slot == index) == check);
+        if !eligible || live.contains_key(slot) {
+            let _ = file.unlock();
+            return false;
+        }
+        true
+    });
     free.sort_by_key(|(slot, _)| (*slot + capacity - start) % capacity);
     let mut free = free.into_iter();
     let Some((slot, file)) = free.next() else {
@@ -1618,6 +1737,7 @@ pub fn usage_within(dir: &Path, wait: Duration) -> io::Result<Usage> {
             Err(error) => return Err(error),
         };
         result.capacity = capacity;
+        result.check_slot = check_format(dir)?;
         let pool_dir = pool(dir)?;
         for slot in 0..high_water(dir) {
             let Some(file) = pool_dir.open_existing(&slot_name(slot), false)? else {
@@ -1790,6 +1910,8 @@ pub struct ReadOnlyPool {
     /// Recorded capacity when readable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check_slot: Option<usize>,
     /// Per-slot probe results for indices `0..high_water`.
     pub slots: Vec<ReadOnlySlot>,
     /// Claim files in `nest/` (stale records are kept on disk).
@@ -1973,6 +2095,7 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
         ledger,
         ledger_file: None,
         capacity: None,
+        check_slot: None,
         slots: Vec::new(),
         claims: Vec::new(),
         waiters: Vec::new(),
@@ -2015,15 +2138,18 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
         };
     }
 
+    let mut check_slot = None;
+    let limit = supported(dir);
     match pool_dir.read_text(OsStr::new("format")) {
         Ok(Some(text)) => match text.trim().parse::<u32>() {
-            Ok(found) if found > FORMAT.parse::<u32>().unwrap_or(0) => {
+            Ok(found) if found > limit => {
                 return empty(
                     ProbeState::Unknown,
                     ledger_state,
-                    format!("pool format {found} is newer than supported format {FORMAT}"),
+                    format!("pool format {found} exceeds the supported format {limit}"),
                 );
             }
+            Ok(3) => check_slot = Some(CHECK_SLOT),
             Ok(_) => {}
             Err(_) => {
                 return empty(
@@ -2073,9 +2199,6 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
             None
         }
     };
-
-    const READ_ONLY_MAX_SLOTS: usize = 1024;
-    const READ_ONLY_MAX_DIR_ENTRIES: u64 = 2048;
 
     let mut max_bound = 0usize;
     let mut index_overflow = false;
@@ -2265,6 +2388,7 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
         ledger: ledger_state,
         ledger_file: None,
         capacity,
+        check_slot,
         slots,
         claims,
         waiters,
@@ -2317,6 +2441,7 @@ pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
                 ledger,
                 ledger_file: Some(ledger_file),
                 capacity: None,
+                check_slot: None,
                 slots: Vec::new(),
                 claims: Vec::new(),
                 waiters: Vec::new(),
@@ -2373,6 +2498,7 @@ pub fn read_only_wait_queue(dir: &Path) -> ReadOnlyPool {
         ledger,
         ledger_file: Some(ledger_file),
         capacity: None,
+        check_slot: None,
         slots: Vec::new(),
         claims: Vec::new(),
         waiters,

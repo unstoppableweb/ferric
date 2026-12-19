@@ -736,19 +736,27 @@ fn a_build_canceled_while_it_waits_for_space_leaves_nothing_held() {
 
 #[test]
 fn the_recheck_releases_the_class_slots_and_the_lease() {
+    recheck("build");
+    recheck("check");
+}
+
+fn recheck(command: &str) {
     // A new target in a git checkout: a `cold` build, which takes `cold`
     // and `build`, then the target's lease. Space falls below the hard
     // floor just before its re-check: it releases all of them while it
     // waits.
     let sb = Sandbox::new(1, CARGO);
     new_checkout(&sb);
+    if command == "check" {
+        assert!(sb.enable_check_slot());
+    }
     let free = free_file(&sb, 500);
     let pauses = sb.root.join("pauses");
     fs::create_dir_all(&pauses).unwrap();
     let spec = format!("space.before-recheck:{}", pauses.display());
     let mut run = cargo(
         &sb,
-        &["build"],
+        &[command],
         &[
             ("FERRIC_TEST_FREE_BYTES", free.to_str().unwrap()),
             ("FERRIC_TEST_SPACE_POLL_MS", "100"),
@@ -767,6 +775,10 @@ fn the_recheck_releases_the_class_slots_and_the_lease() {
     assert_eq!(held(&sb, Pool::Cold), 1, "the build doesn't hold `cold`");
     assert_eq!(held(&sb, Pool::Build), 1, "the build doesn't hold `build`");
     assert!(!lease_free(), "the build doesn't hold its lease");
+    if command == "check" {
+        let usage = ferric::slots::usage(&sb.pool(Pool::Build)).unwrap();
+        assert_eq!(usage.held[0].slot, 3);
+    }
     set_free(&free, 100);
     fs::write(pauses.join("space.before-recheck.go"), "").unwrap();
     assert!(
@@ -780,6 +792,25 @@ fn the_recheck_releases_the_class_slots_and_the_lease() {
     set_free(&free, 500);
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_eq!(sb.log_lines(), vec!["ran"]);
+    if command == "check" {
+        let home = sb.home();
+        let lease = ferric::lease::try_exclusive(&home, &id).unwrap().unwrap();
+        let trace = sb.root.join("trace");
+        let env = [("FERRIC_TEST_TRACE", trace.to_str().unwrap())];
+        let mut next = cargo(&sb, &[command], &env);
+        assert!(wait_until(Duration::from_secs(10), || {
+            fs::read_to_string(&trace).is_ok_and(|text| text.contains("lease.waiting"))
+        }));
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        entry.generation += 1;
+        let dir = ferric::fsat::Dir::open_last(&home.targets_dir()).unwrap();
+        let bytes = serde_json::to_vec(&entry).unwrap();
+        dir.write_atomic(format!("{id}.json").as_ref(), &bytes, true)
+            .unwrap();
+        drop(lease);
+        assert_eq!(next.wait(), Some(0));
+        assert_eq!(events(&sb, "lease.restart"), 1);
+    }
 }
 
 #[test]

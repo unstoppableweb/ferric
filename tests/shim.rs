@@ -2148,13 +2148,237 @@ fn a_holder_whose_executable_cant_be_read_fails_at_publication() {
     assert!(sb.log_lines().is_empty());
 }
 
+fn clippy_proxy(sb: &Sandbox) {
+    let proxy = sb.root.join("real/cargo-clippy");
+    fs::hard_link(sb.root.join("real/cargo"), &proxy).unwrap();
+    fs::create_dir_all(sb.root.join(".cargo/bin")).unwrap();
+    fs::hard_link(proxy, sb.root.join(".cargo/bin/cargo-clippy")).unwrap();
+}
+
+#[test]
+fn check_slot_rechecks_the_clippy_alias_at_launch() {
+    let sb = Sandbox::new(
+        3,
+        r#"[ "$1" = clippy ] || exit 1
+touch "$HOME/start"
+while [ ! -e "$HOME/go" ]; do sleep 0.02; done"#,
+    );
+    clippy_proxy(&sb);
+    assert!(sb.enable_check_slot());
+    let pool = sb.pool(Pool::Build);
+    let point = "space.before-recheck";
+    let pause = format!("{point}:{}", sb.root.display());
+    let env = [
+        ("FERRIC_TEST_PAUSE", pause.as_str()),
+        ("CARGO_TARGET_DIR", "target"),
+    ];
+    let mut run = sb.cargo(&["clippy"], &env);
+    let config = sb.root.join(".cargo/config.toml");
+    at_pause(&sb.root, point, || {
+        assert_eq!(slots::usage(&pool).unwrap().held[0].slot, 3);
+        fs::write(config, "[alias]\nclippy='build'").unwrap();
+    });
+    let start = sb.root.join("start");
+    assert!(wait_until(Duration::from_secs(10), || start.exists()));
+    let report = slots::usage(&pool).unwrap();
+    fs::write(sb.root.join("go"), "").unwrap();
+    assert_eq!(run.wait(), Some(0));
+    assert_eq!(report.held.len(), 1);
+    assert!(report.held[0].slot < 3);
+}
+
+#[test]
+fn check_slot_probes_retained_files_on_enable() {
+    let sb = Sandbox::new(4, "exit 0");
+    let pool = sb.pool(Pool::Build);
+    slots::ensure_pool(&pool, 3).unwrap();
+    assert_eq!(
+        slots::read_only(&pool).state,
+        ferric::lease::ProbeState::Unknown
+    );
+    let dir = ferric::fsat::Dir::open_last(&pool).unwrap();
+    let surplus = dir.open_file("slot-3".as_ref(), libc::O_RDWR).unwrap();
+    surplus.try_lock().unwrap();
+    assert!(!sb.enable_check_slot());
+    assert_eq!(slots::usage(&pool).unwrap().check_slot, None);
+    surplus.unlock().unwrap();
+    assert!(sb.enable_check_slot(), "idle surplus slot");
+    assert_eq!(slots::capacity(&pool).unwrap(), 4);
+}
+
+#[test]
+fn check_slot_probes_active_and_surplus_cold_and_seed_slots() {
+    for kind in [Pool::Cold, Pool::Seed] {
+        let sb = Sandbox::new(3, "exit 0");
+        let pool = sb.pool(kind);
+        slots::ensure_pool(&pool, 2).unwrap();
+        slots::ensure_pool(&pool, 1).unwrap();
+        let dir = ferric::fsat::Dir::open_last(&pool).unwrap();
+        let build = sb.pool(Pool::Build);
+        for name in ["slot-0", "slot-1"] {
+            let file = dir.open_file(name.as_ref(), libc::O_RDWR).unwrap();
+            file.try_lock().unwrap();
+            assert!(!sb.enable_check_slot(), "{kind:?} holds {name}");
+            assert_eq!(slots::usage(&build).unwrap().check_slot, None);
+            file.unlock().unwrap();
+        }
+        assert!(sb.enable_check_slot(), "idle {kind:?} surplus slot");
+        assert_eq!(slots::usage(&build).unwrap().check_slot, Some(3));
+        assert_eq!(slots::capacity(&pool).unwrap(), 1);
+        assert_eq!(
+            slots::read_only(&pool).state,
+            ferric::lease::ProbeState::Unknown
+        );
+    }
+}
+
+#[test]
+fn check_slot_resumes_with_the_marker_and_three_slots() {
+    let sb = Sandbox::new(3, "exit 0");
+    let pool = sb.pool(Pool::Build);
+    let dir = ferric::fsat::Dir::open_last(&pool).unwrap();
+    dir.write_atomic("format".as_ref(), b"3", true).unwrap();
+    assert!(sb.enable_check_slot(), "idle pool with the check marker");
+    let report = slots::read_only(&pool);
+    assert_eq!((report.capacity, report.check_slot), (Some(4), Some(3)));
+    assert_eq!(report.state, ferric::lease::ProbeState::Free);
+}
+
+#[test]
+fn check_slot_separates_work_and_drains_on_shrink() {
+    let sb = Sandbox::new(
+        4,
+        r#"case " $* " in *" metadata "*) exit 1 ;; esac
+[ -n "$FAST" ] && exit 0
+gate=${GATE:-$1}
+echo "$gate" >> "$LOG"
+if [ "$1" = clippy ]; then
+    while [ ! -e "$HOME/shrunk" ]; do sleep 0.02; done
+    FAST=1 cargo build; echo "child $?" >> "$LOG"
+fi
+while [ ! -e "$HOME/$gate.go" ]; do sleep 0.02; done"#,
+    );
+    let pool = sb.pool(Pool::Build);
+    let general = (0..4).map(|_| sb.hold_build_slot()).collect::<Vec<_>>();
+    assert!(!sb.enable_check_slot());
+    assert_eq!(slots::usage(&pool).unwrap().check_slot, None);
+    drop(general);
+    assert!(sb.enable_check_slot());
+    clippy_proxy(&sb);
+    let mut builds = (0..2)
+        .map(|_| sb.cargo(&["build"], &[]))
+        .collect::<Vec<_>>();
+    builds.push(sb.cargo(&["build"], &[("GATE", "first")]));
+    assert!(wait_until(Duration::from_secs(10), || sb.log_lines().len() == 3));
+    let pause = format!("acquire.queued:{}", sb.root.display());
+    builds.push(sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &pause), ("FAST", "1")]));
+    let seen = |name: &str| sb.log_lines().iter().any(|line| line == name);
+    at_pause(&sb.root, "acquire.queued", || {
+        builds.push(sb.cargo(&["test", "--no-run"], &[("FAST", "1")]));
+        builds.push(sb.cargo(&["check", "--tests"], &[("FAST", "1")]));
+        builds.push(sb.cargo(
+            &["clippy"],
+            &[("CARGO_ALIAS_CLIPPY", "build"), ("FAST", "1")],
+        ));
+        assert!(wait_until(Duration::from_secs(10), || sb.waiting() == 4));
+        for args in [&["check", "--lib"][..], &["clippy", "--", "-D", "warnings"]] {
+            let mut run = sb.cargo(args, &[]);
+            assert!(wait_until(Duration::from_secs(10), || seen(args[0])));
+            let report = slots::read_only(&pool);
+            assert_eq!(report.check_slot, Some(3));
+            assert_eq!(report.slots[3].record.as_ref().unwrap().command, args[0]);
+            if args[0] == "clippy" {
+                let point = "resize.between-highwater-and-capacity";
+                let mut resize = sb
+                    .command(FERRIC)
+                    .args(["slots", "--resize", "build", "3"])
+                    .env(
+                        "FERRIC_TEST_PAUSE",
+                        format!("{point}:{}", sb.root.display()),
+                    )
+                    .spawn()
+                    .unwrap();
+                at_pause(&sb.root, point, || {
+                    assert_eq!(slots::capacity(&pool).unwrap(), 4)
+                });
+                assert!(resize.wait().unwrap().success());
+                assert!(slots::read_only(&pool).slots[3].draining);
+                fs::write(sb.root.join("shrunk"), "").unwrap();
+                assert!(wait_until(Duration::from_secs(10), || seen("child 70")));
+                builds.push(sb.cargo(&["check"], &[("GATE", "fallback")]));
+                assert!(wait_until(Duration::from_secs(10), || sb.waiting() == 5));
+                fs::write(sb.root.join("first.go"), "").unwrap();
+                assert!(wait_until(Duration::from_secs(10), || seen("fallback")));
+                let usage = slots::usage(&pool).unwrap();
+                assert!(usage.held[..3].iter().any(|held| {
+                    held.slot < 3 && held.entry.as_ref().unwrap().command == "check"
+                }));
+                assert!(usage.held[3].draining);
+            }
+            fs::write(sb.root.join(format!("{}.go", args[0])), "").unwrap();
+            assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+        }
+    });
+    for name in ["fallback.go", "build.go"] {
+        fs::write(sb.root.join(name), "").unwrap();
+    }
+    for mut run in builds {
+        assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    }
+}
+
+#[test]
+fn check_slot_claim_outlives_its_lender() {
+    let sb = Sandbox::new(
+        3,
+        r#"case " $* " in *" metadata "*) exit 1 ;; esac
+case "$ROLE" in
+outer) ROLE=heavy cargo build; echo "direct $?" >> "$LOG"
+       ROLE=child cargo check &
+       while [ ! -e "$HOME/start" ]; do sleep 0.02; done ;;
+child) touch "$HOME/start"
+       while [ ! -e "$HOME/go" ]; do sleep 0.02; done
+       ROLE=heavy cargo build; echo "heavy $?" >> "$LOG" ;;
+parent) ROLE=nested cargo check ;;
+*) echo "$ROLE" >> "$LOG" ;;
+esac"#,
+    );
+    let pool = sb.pool(Pool::Build);
+    assert!(sb.enable_check_slot());
+    let point = "claim.before-rename";
+    let pause = format!("{point}:{}", sb.root.display());
+    let mut outer = sb.cargo(
+        &["check"],
+        &[("ROLE", "outer"), ("FERRIC_TEST_PAUSE", &pause)],
+    );
+    at_pause(&sb.root, point, || assert!(!sb.root.join("start").exists()));
+    assert_eq!(outer.wait(), Some(0));
+    let report = slots::usage(&pool).unwrap();
+    assert!(report.held.is_empty());
+    assert_eq!(report.claims[0].0, 3);
+    let mut other = sb.cargo(&["check"], &[("ROLE", "other")]);
+    assert!(wait_until(Duration::from_secs(10), || sb.waiting() == 1));
+    let mut parent = sb.cargo(&["build"], &[("ROLE", "parent")]);
+    assert_eq!(parent.wait(), Some(0));
+    assert_eq!(sb.log_lines(), ["direct 70", "nested"]);
+    fs::write(sb.root.join("go"), "").unwrap();
+    assert_eq!(other.wait(), Some(0));
+    assert_eq!(sb.log_lines(), ["direct 70", "nested", "heavy 70", "other"]);
+    let point = "nest.before-decide";
+    let pause = format!("{point}:{}", sb.root.display());
+    let mut check = sb.cargo(&["check"], &[("FERRIC_TEST_PAUSE", &pause)]);
+    let mut torn = None;
+    at_pause(&sb.root, point, || torn = Some(hold_slot_torn(&sb, 3)));
+    assert_eq!(check.wait(), Some(70));
+    assert!(check.stderr().contains("can't tell"));
+    drop(torn);
+}
+
 #[test]
 fn a_pool_from_a_newer_ferric_is_refused_not_misread() {
-    // A newer ferric set the pool up (format 3): this one must not admit
-    // into it, nor rewrite it on resize.
     let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
     let pool = sb.pool(Pool::Build);
-    fs::write(pool.join("format"), "3\n").unwrap();
+    fs::write(pool.join("format"), "4\n").unwrap();
     let mut run = sb.cargo(&["build"], &[]);
     assert_eq!(run.wait(), Some(70));
     assert!(run.stderr().contains("newer ferric"));
@@ -2168,7 +2392,7 @@ fn a_pool_from_a_newer_ferric_is_refused_not_misread() {
         .output()
         .unwrap();
     assert!(!resize.status.success());
-    assert_eq!(fs::read_to_string(pool.join("format")).unwrap(), "3\n");
+    assert_eq!(fs::read_to_string(pool.join("format")).unwrap(), "4\n");
 }
 
 #[test]
