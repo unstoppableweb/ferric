@@ -7148,6 +7148,78 @@ fn ordinary_trim_reports_the_moved_prefix_of_eligible_asides() {
 }
 
 #[test]
+fn ordinary_trim_withholds_bytes_for_a_replaced_unmoved_aside() {
+    check_unmoved_aside_replacement(false);
+}
+
+#[test]
+fn ordinary_trim_withholds_bytes_for_an_unmoved_aside_under_a_replaced_parent() {
+    check_unmoved_aside_replacement(true);
+}
+
+fn check_unmoved_aside_replacement(replace_parent: bool) {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    for profile in ["debug", "release"] {
+        let deps = target.join(profile).join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        fs::write(deps.join("gone.dsym.tar"), vec![42; 16384]).unwrap();
+    }
+    let point = "prune.claim-recorded";
+    let (mut pruner, pauses) =
+        pause_record_update(&lab, "live", point, "procscan-skip-uninspectable");
+    let record = pending_of(&lab, &target).unwrap();
+    let ferric::target::Pending::Claiming { claims, .. } = &record else {
+        panic!("expected claims")
+    };
+    let [first, second] = claims.as_slice() else {
+        panic!("expected two claims")
+    };
+    let size = prune::walk_allocated(&first.aside);
+    assert!(size > 0);
+    let aside = &second.aside;
+    let parent = aside.parent().unwrap();
+    let saved = lab.sb.root.join("saved");
+    let original = if replace_parent {
+        let claim_dir = second.claimed.parent().unwrap();
+        fs::rename(claim_dir, lab.sb.root.join("saved-claim")).unwrap();
+        fs::create_dir(claim_dir).unwrap();
+        fs::rename(parent, &saved).unwrap();
+        fs::create_dir(parent).unwrap();
+        assert_eq!(ferric::target::ids(&saved), Some(second.parent_ids));
+        let original = saved.join(aside.file_name().unwrap());
+        fs::hard_link(&original, aside).unwrap();
+        original
+    } else {
+        fs::rename(aside, &saved).unwrap();
+        fs::write(aside, b"replacement").unwrap();
+        saved
+    };
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_eq!(pending_of(&lab, &target).as_ref(), Some(&record));
+    assert_eq!(ferric::target::ids(&first.claimed), Some(first.ids));
+    assert_eq!(prune::walk_allocated(&first.claimed), size);
+    assert_eq!(ferric::target::ids(&original), Some(second.ids));
+    assert_eq!(fs::read(original).unwrap(), vec![42; 16384]);
+    if replace_parent {
+        assert_ne!(ferric::target::ids(parent), Some(second.parent_ids));
+        assert_eq!(ferric::target::ids(aside), Some(second.ids));
+    } else {
+        assert_eq!(ferric::target::ids(parent), Some(second.parent_ids));
+        assert_eq!(fs::read(aside).unwrap(), b"replacement");
+    }
+    let error = check_live_claim_failure(
+        &lab,
+        "the aside copy or claim directory changed before the claim rename",
+        &[(&first.claimed, Some(size)), (aside, None)],
+        0,
+    );
+    assert_eq!(error.matches("not measured").count(), 1);
+}
+
+#[test]
 fn ordinary_trim_rechecks_claim_and_entry_identities_before_reporting_bytes() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, false, 3);
