@@ -4882,13 +4882,7 @@ fn delete(
                 &claiming,
                 freed,
             ),
-            Err(error) => Outcome::Partial {
-                bytes: freed,
-                error: format!(
-                    "copy removed; claim directory cleanup failed: {}: {error}",
-                    plan.worktree.join(&copy.dir_name).display()
-                ),
-            },
+            Err(error) => whole_cleanup_failure(&plan.worktree, copy, freed, error),
         },
         Err(error) if crate::fsat::is_refusal(&error) => Outcome::Skipped {
             reason: error.to_string(),
@@ -5061,6 +5055,22 @@ fn clear_pending(
 
 const CLAIM_HOLD_NOTE: &str = "recovery skips the removal claim and no supported tool resolves it \
     yet; do not delete or move its paths by hand";
+
+fn whole_cleanup_failure(
+    worktree: &Path,
+    copy: &ClaimedCopy,
+    bytes: u64,
+    error: io::Error,
+) -> Outcome {
+    Outcome::Partial {
+        bytes,
+        error: format!(
+            "copy removed; claim directory cleanup failed: {}: {error}; \
+             the claiming record stays; {CLAIM_HOLD_NOTE}",
+            worktree.join(&copy.dir_name).display()
+        ),
+    }
+}
 
 const TRIM_CLAIM_NOTE: &str = "Unpaced recovery checks the trim claim and leaves surviving \
     copies in place; do not delete or move its paths by hand";
@@ -5251,14 +5261,7 @@ fn update_bound_record(
                 }
             }
         }
-        let landed = landed.unwrap_or_else(|| match (saw_new, last) {
-            (Some(error), _) => Landed::NotDurable(error),
-            (None, Some(failed)) => Landed::Missed(failed.observed, failed.error),
-            (None, None) => Landed::Missed(
-                target::Observed::Unreadable("the record write did not run".to_owned()),
-                io::Error::other("no record write was attempted"),
-            ),
-        });
+        let landed = landed.unwrap_or_else(|| failed_attempts(saw_new, last));
         return Ok(match landed {
             Landed::Durable => None,
             Landed::NotDurable(error) => Some(format!(
@@ -5869,6 +5872,22 @@ enum Landed {
     Missed(target::Observed, io::Error),
 }
 
+fn failed_attempts(saw_new: Option<io::Error>, last: Option<target::WriteFailed>) -> Landed {
+    if let Some(error) = saw_new {
+        return Landed::NotDurable(error);
+    }
+    match last {
+        Some(failed) if failed.observed == target::Observed::New => {
+            Landed::NotDurable(failed.error)
+        }
+        Some(failed) => Landed::Missed(failed.observed, failed.error),
+        None => Landed::Missed(
+            target::Observed::Unreadable("the record write did not run".to_owned()),
+            io::Error::other("no record write was attempted"),
+        ),
+    }
+}
+
 /// Writes `to` over `from` (the record write named `label` in the trim's
 /// record model), trying again up to [`RECORD_TRIES`] times, and says what the
 /// registry holds after the last failure. It never assumes what an error means.
@@ -5880,13 +5899,7 @@ fn write_tries(registry: &Path, label: &str, from: &Entry, to: &Entry) -> Landed
             Err(failed) => last = Some(failed),
         }
     }
-    match last {
-        Some(failed) if failed.observed == target::Observed::New => {
-            Landed::NotDurable(failed.error)
-        }
-        Some(failed) => Landed::Missed(failed.observed, failed.error),
-        None => Landed::Durable,
-    }
+    failed_attempts(None, last)
 }
 
 /// The record that `entry` holds, for a message.
@@ -7670,22 +7683,23 @@ fn finish_one(
                 }
                 drop((kache, lease));
                 crate::fault::pause("prune.whole-recovery-before-clear");
-                let refused = std::cell::Cell::new(false);
+                let refused = std::cell::Cell::new(None);
                 let result = clear_record(home, &entry.id, |p| {
-                    let bound = p == pending
-                        && provably_absent(aside)
-                        && open_verified_parent(&entry.worktree, expected_parent)
-                            .is_ok_and(|w_now| matches!(w_now.ids(name), Ok(None)));
-                    refused.set(!bound);
-                    bound
+                    if p != pending {
+                        refused.set(Some("its record changed"));
+                    } else if !provably_absent(aside)
+                        || !open_verified_parent(&entry.worktree, expected_parent)
+                            .is_ok_and(|w_now| matches!(w_now.ids(name), Ok(None)))
+                    {
+                        refused.set(Some("the aside's absence could not be confirmed"));
+                    }
+                    refused.get().is_none()
                 });
                 return match result {
                     Err(ClearFailure::Unconfirmed) => Outcome::Skipped {
-                        reason: if refused.get() {
-                            "the aside's absence could not be confirmed".to_owned()
-                        } else {
-                            ClearFailure::Unconfirmed.note(pending)
-                        },
+                        reason: refused
+                            .get()
+                            .map_or_else(|| ClearFailure::Unconfirmed.note(pending), str::to_owned),
                     },
                     Ok(None) => Outcome::Done { bytes: 0 },
                     Ok(Some(error)) => Outcome::Failed { error },
@@ -7823,13 +7837,9 @@ fn finish_one(
                             &claiming,
                             freed,
                         ),
-                        Err(error) => Outcome::Partial {
-                            bytes: freed,
-                            error: format!(
-                                "copy removed; claim directory cleanup failed: {}: {error}",
-                                entry.worktree.join(&claim_copy.dir_name).display()
-                            ),
-                        },
+                        Err(error) => {
+                            whole_cleanup_failure(&entry.worktree, claim_copy, freed, error)
+                        }
                     }
                 }
                 Err(error) if crate::fsat::is_refusal(&error) => Outcome::Skipped {
@@ -8530,6 +8540,7 @@ fn finish_one(
                 let _ = bytes;
                 // What stopped the clear is the outcome; a clear that did not
                 // happen is never `Done`.
+                let unconfirmed = matches!(cleared, Err(ClearFailure::Unconfirmed));
                 let stopped = if refused.get() {
                     Some(last_check())
                 } else if changed.get() {
@@ -8547,7 +8558,7 @@ fn finish_one(
                         bytes: freed,
                         error: note,
                     },
-                    Some(note) if refused.get() || changed.get() => {
+                    Some(note) if unconfirmed || refused.get() || changed.get() => {
                         Outcome::Skipped { reason: note }
                     }
                     Some(note) => Outcome::Failed { error: note },
@@ -8573,6 +8584,7 @@ fn finish_one(
                         let note = if let Some(failed) = sync_error {
                             Some(format!("a directory could not be synced: {failed}"))
                         } else {
+                            crate::fault::pause("prune.before-retained-update");
                             let (refused, changed) =
                                 (std::cell::Cell::new(false), std::cell::Cell::new(false));
                             let res = update_record(
@@ -9369,6 +9381,90 @@ mod tests {
         assert!(super::cargo_lock_probe(&dir, &mut Work::new(2)).is_err());
         assert!(super::cargo_lock_probe(&dir, &mut Work::new(3)).is_err());
         assert!(!super::cargo_lock_probe(&dir, &mut Work::new(4)).unwrap());
+    }
+
+    #[test]
+    fn failed_record_attempts_preserve_the_observed_state() {
+        use super::{Landed, failed_attempts};
+        use crate::target::{Observed, WriteFailed};
+        use std::io::Error;
+
+        let last = |observed| {
+            Some(WriteFailed {
+                observed,
+                error: Error::other("last"),
+            })
+        };
+        assert!(matches!(failed_attempts(None, None),
+            Landed::Missed(Observed::Unreadable(why), error)
+                if why == "the record write did not run" && error.to_string() == "no record write was attempted"));
+        assert!(matches!(failed_attempts(None, last(Observed::Old)),
+            Landed::Missed(Observed::Old, error) if error.to_string() == "last"));
+        assert!(matches!(failed_attempts(None, last(Observed::New)),
+            Landed::NotDurable(error) if error.to_string() == "last"));
+        assert!(
+            matches!(failed_attempts(Some(Error::other("first")), last(Observed::Old)),
+            Landed::NotDurable(error) if error.to_string() == "first")
+        );
+    }
+
+    #[test]
+    fn recovery_leaves_a_whole_target_claim_for_inspection() {
+        use super::{Config, Entry, Home, Pacer, finish_one, target};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let home = Home::at(root.join("home"));
+        fs::create_dir_all(home.kache_store()).unwrap();
+        fs::create_dir(home.targets_dir()).unwrap();
+        let pending = Pending::Claiming {
+            previous: Box::new(Pending::Deleting {
+                aside: root.join(".target.ferric-removing-1-1"),
+                dev: 1,
+                ino: 2,
+                generation: 1,
+                parent_ids: target::ids(&root),
+            }),
+            claims: Vec::new(),
+        };
+        let path = root.join("target");
+        let entry = Entry {
+            schema: 1,
+            id: target::target_id(&path),
+            target: path,
+            worktree: root.clone(),
+            workspace: root,
+            repo: None,
+            main_worktree: false,
+            linked_worktree: true,
+            standard: true,
+            first_seen_ms: 1,
+            reg_id: None,
+            last_used_ms: 1,
+            last_command: "build".to_owned(),
+            kache: false,
+            rustc: None,
+            dev: 1,
+            ino: 2,
+            state: "deleting".to_owned(),
+            generation: 1,
+            pending: Some(pending.clone()),
+        };
+        let registry = home.targets_dir().join(format!("{}.json", entry.id));
+        target::write_atomic_json(&registry, &entry).unwrap();
+        let outcome = finish_one(
+            &home,
+            &Config::default(),
+            &entry,
+            &pending,
+            &|_, _| Ok(None),
+            &mut Pacer::unlimited(),
+        );
+        let Outcome::Skipped { reason } = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(reason, super::CLAIM_HOLD_NOTE);
+        assert_eq!(target::entry(&home, &entry.id).as_ref(), Some(&entry));
     }
 
     #[test]
