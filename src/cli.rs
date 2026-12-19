@@ -1,11 +1,11 @@
 //! The `ferric` CLI.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Context as _;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use crate::config::Config;
 use crate::doctor;
@@ -305,7 +305,19 @@ fn escape_parse_error(error: &mut clap::Error) {
 
 /// The CLI's main.
 pub fn run() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let argv0 = std::env::args_os().next().unwrap_or_default();
+    let name = Path::new(&argv0).file_name().map_or_else(
+        || "ferric".to_owned(),
+        |name| escape_controls(&name.to_string_lossy()),
+    );
+    let parsed = Cli::command()
+        .bin_name(name)
+        .try_get_matches()
+        .and_then(|mut matches| {
+            Cli::from_arg_matches_mut(&mut matches)
+                .map_err(|error| error.format(&mut Cli::command()))
+        });
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(mut error) => {
             let code = error.exit_code();
