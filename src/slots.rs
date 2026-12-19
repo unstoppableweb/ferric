@@ -779,7 +779,9 @@ pub fn ensure_pool(dir: &Path, capacity: usize) -> io::Result<()> {
 pub(crate) fn enable_check_slot(home: &crate::home::Home) -> io::Result<()> {
     for kind in Pool::ALL {
         if kind == Pool::Build {
-            require_idle_waiters(&census_pool(&home.slots_dir().join("space"))?)?;
+            crate::lease::open_census_parent(home.root())?;
+            let slots = crate::lease::open_census_parent(&home.slots_dir())?;
+            require_idle_waiters(&slots.pool_child(OsStr::new("space"))?)?;
         }
         let dir = home.pool_dir(kind);
         let pool = pool(&dir)?;
@@ -2187,7 +2189,7 @@ fn census_pool(dir: &Path) -> io::Result<Dir> {
     if parent.ends_with("slots")
         && let Some(home) = parent.parent()
     {
-        crate::lease::open_census_parent(home)?;
+        crate::lease::check_census_home(home)?;
     }
     crate::lease::open_census_parent(parent)?.pool_child(name)
 }
@@ -2413,8 +2415,9 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
                     let Some((slot, _, _)) = name
                         .to_str()
                         .and_then(canonical_claim)
-                        .filter(|&(slot, _, _)| slot < bound)
+                        .filter(|&(slot, pid, _)| slot < bound && pid > 0)
                     else {
+                        unknown_detail.get_or_insert_with(|| "unrecognized claim name".to_owned());
                         continue;
                     };
                     crate::fault::pause("census.nest-probe");
@@ -2516,11 +2519,18 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
 fn probe_waiters(pool_dir: &Dir) -> (Vec<ReadOnlyWaiter>, bool, Option<String>) {
     let mut waiters = Vec::new();
     match sub(pool_dir, "waiting") {
-        Ok(Some(waiting_dir)) => match waiting_dir.names() {
-            Ok(mut names) => {
-                names.sort();
-                for name in names {
-                    if name.to_str().is_none_or(|n| n.starts_with('.')) {
+        Ok(Some(waiting_dir)) => match waiting_dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES) {
+            Ok((mut entries, false)) => {
+                let mut detail = None;
+                entries.sort();
+                for (name, _) in entries {
+                    if !name.to_str().is_some_and(canonical_pid) {
+                        let reason = if name.to_str().is_some_and(canonical_temp) {
+                            "waiter publication temporary present"
+                        } else {
+                            "unrecognized waiter name"
+                        };
+                        detail.get_or_insert_with(|| reason.to_owned());
                         continue;
                     }
                     if let Some(probed) = probe_lock_file(&waiting_dir, &name) {
@@ -2533,8 +2543,15 @@ fn probe_waiters(pool_dir: &Dir) -> (Vec<ReadOnlyWaiter>, bool, Option<String>) 
                         });
                     }
                 }
-                (waiters, true, None)
+                (waiters, true, detail)
             }
+            Ok((_, true)) => (
+                waiters,
+                true,
+                Some(format!(
+                    "waiting directory exceeds {READ_ONLY_MAX_DIR_ENTRIES} entries"
+                )),
+            ),
             Err(error) => (waiters, true, Some(format!("waiting: {error}"))),
         },
         Ok(None) => (waiters, false, None),
