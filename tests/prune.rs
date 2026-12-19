@@ -22,7 +22,8 @@ use ferric::slots;
 /// The fake real cargo: `metadata` answers from `$PWD`, a build creates
 /// `target/debug/deps` and logs `start` and `end` with the worktree's name,
 /// and sleeps `SLEEP`. With `LINGER` (a pid file), it leaves a child that
-/// outlives it: cwd `/`, executable `/bin/sleep`, and a target file open.
+/// outlives it with a target file open. It waits for EOF with `LINGER_GO`
+/// and sleeps otherwise. Its working directory is `/`.
 /// Its survivors ignore SIGHUP: a stopped holder makes the kernel send
 /// SIGHUP to the whole build group once the shim's exit orphans it.
 const CARGO: &str = r#"target=${CARGO_TARGET_DIR:-"$PWD/target"}
@@ -34,7 +35,11 @@ echo "start $name" >> "$LOG"
 mkdir -p "$target/debug/deps" "$target/debug/incremental"
 if [ -n "$LINGER" ]; then
   T="$PWD/target"; touch "$T/debug/held"
-  (cd / && trap '' HUP && exec sleep 30 3<"$T/debug/held") &
+  if [ -n "$LINGER_GO" ]; then
+    (cd / && trap '' HUP && exec cat <"$LINGER_GO.pipe" 3<"$T/debug/held") &
+  else
+    (cd / && trap '' HUP && exec sleep 30 3<"$T/debug/held") &
+  fi
   echo $! > "$LINGER"
   if [ -n "$LINGER_GO" ]; then
     until [ -f "$LINGER_GO" ]; do sleep 0.05; done
@@ -8667,15 +8672,31 @@ struct ListedLinger {
     run: Supervised,
     survivor: ferric::procinfo::Ident,
     holder: ferric::procinfo::Ident,
-    stop_survivor: common::KillPids,
+    release_survivor: fs::File,
+    _stop_survivor: common::KillPids,
     _stop_holder: common::KillPids,
     trace: PathBuf,
 }
 
 fn listed_linger(lab: &Lab, fault: &str, keep_leader: bool) -> ListedLinger {
+    use std::os::unix::fs::OpenOptionsExt as _;
     let root = &lab.sb.root;
     let trace = root.join("trace");
     let pidfile = root.join("survivor.pid");
+    let pipe = root.join("cargo.go.pipe");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let release_survivor = fs::File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(pipe)
+        .unwrap();
     let cargo = root.join("home/bin/cargo");
     let mut cmd = if keep_leader {
         let mut shell = lab.sb.command("/bin/sh");
@@ -8704,13 +8725,18 @@ fn listed_linger(lab: &Lab, fault: &str, keep_leader: bool) -> ListedLinger {
             return false;
         };
         survivor = (before.pgid == run.pgid
-            && ferric::procinfo::exe(pid).is_some_and(|path| path.ends_with("sleep"))
+            && ferric::procinfo::exe(pid).is_some_and(|path| path.ends_with("cat"))
             && common::found(pid) == Some(before))
         .then_some(before);
         survivor.is_some()
     }));
     let survivor = survivor.unwrap();
     let stop_survivor = common::KillPids::of(vec![survivor]);
+    let build = common::found(survivor.ppid).unwrap();
+    assert_eq!(build.pgid, run.pgid);
+    let holder = common::holder_of(build.ppid).expect("the build's holder");
+    assert_eq!(holder.pgid, run.pgid);
+    let stop_holder = common::KillPids::of(vec![holder]);
     go(root, "cargo");
     assert!(reached(root, "linger.before-send"));
     let event = fs::read_to_string(lab.sb.home().events_path())
@@ -8721,12 +8747,11 @@ fn listed_linger(lab: &Lab, fault: &str, keep_leader: bool) -> ListedLinger {
         .unwrap();
     let listed = event["survivors"].as_array().unwrap();
     assert!(listed.contains(&serde_json::Value::from(pid)), "{event}");
-    let holder_pid = i32::try_from(event["holder"].as_i64().unwrap()).unwrap();
-    let holder = common::holder(holder_pid).unwrap();
-    assert_eq!(holder.pgid, run.pgid);
+    assert_eq!(event["holder"], holder.pid);
     let shim = common::read_pid(&root.join("linger.before-send.reached"));
     assert_eq!(Some(holder.ppid), shim);
-    let stop_holder = common::KillPids::of(vec![holder]);
+    let current = common::found(holder.pid).unwrap();
+    assert_eq!(ferric::tree::key(&current), ferric::tree::key(&holder));
     go(root, "linger.before-send");
     if keep_leader {
         let done = root.join("shim.done");
@@ -8741,7 +8766,8 @@ fn listed_linger(lab: &Lab, fault: &str, keep_leader: bool) -> ListedLinger {
         run,
         survivor,
         holder,
-        stop_survivor,
+        release_survivor,
+        _stop_survivor: stop_survivor,
         _stop_holder: stop_holder,
         trace,
     }
@@ -8769,7 +8795,7 @@ fn an_inspection_error_keeps_the_lingering_lease() {
     let lab = lab(1);
     let linger = listed_linger(&lab, "holder-inspect-error", false);
     let holder = linger.holder;
-    drop(linger.stop_survivor);
+    drop(linger.release_survivor);
     assert!(common::wait_until(Duration::from_secs(10), || matches!(
         status(linger.survivor.pid, linger.survivor.start),
         Status::Gone | Status::Mismatch | Status::Zombie
@@ -9218,12 +9244,17 @@ fn a_new_leader_of_the_group_number_ends_the_group_watch() {
     let mut linger = listed_linger(&lab, "holder-leader-skew", true);
     let holder = linger.holder.pid;
     assert!(traced(&linger.trace, holder, "holder.linger-group-reused"));
+    assert!(traced(
+        &linger.trace,
+        holder,
+        "holder.linger-listed-after-reuse"
+    ));
     assert!(matches!(
         ferric::procinfo::status(linger.survivor.pid, linger.survivor.start),
         ferric::procinfo::Status::Running
     ));
     expect_held(&lab);
-    drop(linger.stop_survivor);
+    drop(linger.release_survivor);
     assert!(traced(&linger.trace, holder, "holder.linger-done"));
     expect_release(&lab);
     assert!(linger.run.exited().is_none(), "the shell exited early");
