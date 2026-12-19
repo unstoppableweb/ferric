@@ -1104,12 +1104,67 @@ fn a_hard_linked_ledger_owner_is_never_written_through() {
 
 #[test]
 fn a_stale_temporary_file_in_the_pool_is_removed() {
+    use std::os::unix::fs::FileTypeExt as _;
+
     // Temporary files in the pool root are made only inside an exclusive
     // ledger section: one left by a crash is removed by the next.
     let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
-    let stale = sb.pool(Pool::Build).join(".tmp.1.deadbeef");
-    fs::write(&stale, "left by a crash").unwrap();
+    let canary = canary(&sb);
+    let build = sb.pool(Pool::Build);
+    let dirs = [build.clone(), build.join("nest")];
+    for dir in &dirs {
+        fs::write(dir.join(".tmp.1.deadbeef"), "stale").unwrap();
+        plant(&dir.join(".tmp.link"), &canary);
+        fs::hard_link(&canary, dir.join(".tmp.hard")).unwrap();
+        fs::create_dir(dir.join(".tmp.dir")).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.join(".tmp.pipe"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     let mut run = sb.cargo(&["build"], &[]);
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
-    assert!(!stale.exists(), "a stale temporary file stayed in the pool");
+    for dir in &dirs {
+        let stale = dir.join(".tmp.1.deadbeef");
+        assert!(!stale.try_exists().unwrap(), "stale temp");
+        assert_eq!(fs::read_link(dir.join(".tmp.link")).unwrap(), canary);
+        assert!(unchanged(&dir.join(".tmp.hard")), "hard link missing");
+        assert!(dir.join(".tmp.dir").is_dir());
+        let pipe = dir.join(".tmp.pipe").symlink_metadata().unwrap();
+        assert!(pipe.file_type().is_fifo());
+    }
+    assert!(unchanged(&canary));
+}
+
+#[test]
+fn pool_cleanup_keeps_a_replacement_at_the_temporary_name() {
+    let sb = Sandbox::new(1, "exit 0");
+    let build = sb.pool(Pool::Build);
+    let temp = build.join(".tmp.1.deadbeef");
+    let original = build.join("original");
+    fs::write(&temp, "original").unwrap();
+    let root = sb.root.display();
+    let spec = format!("slots.temp-opened:{root},ledger.acquired:{root}");
+    let mut cmd = sb.command(common::FERRIC);
+    cmd.args(["slots", "--resize", "build", "1"])
+        .env("FERRIC_TEST_PAUSE", spec);
+    let mut resize = common::Supervised::spawn(cmd);
+    wait_for_record_pause(&sb.root, "slots.temp-opened");
+    let ledger = fs::File::open(build.join("ledger.lock")).unwrap();
+    assert!(matches!(
+        ledger.try_lock_shared(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    fs::rename(&temp, &original).unwrap();
+    fs::write(&temp, "replacement").unwrap();
+    fs::write(sb.root.join("slots.temp-opened.go"), "").unwrap();
+    wait_for_record_pause(&sb.root, "ledger.acquired");
+    let kept = fs::read_to_string(&temp).ok();
+    fs::write(sb.root.join("ledger.acquired.go"), "").unwrap();
+    assert_eq!(resize.wait(), Some(0), "{}", resize.stderr());
+    assert_eq!(kept.as_deref(), Some("replacement"), "replacement missing");
+    assert_eq!(fs::read_to_string(original).unwrap(), "original");
 }
