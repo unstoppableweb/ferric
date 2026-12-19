@@ -1031,7 +1031,7 @@ impl Dir {
             return Ok(None);
         };
         #[cfg(debug_assertions)]
-        if std::env::var_os("FERRIC_TEST_TRACE_READ").as_deref() == Some(name) {
+        if std::env::var_os(crate::fault::TRACE_READ_ENV).as_deref() == Some(name) {
             crate::fault::trace("fsat.read-text");
         }
         let mut text = String::new();

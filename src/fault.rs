@@ -71,6 +71,7 @@ pub const PAUSE_ENV: &str = "FERRIC_TEST_PAUSE";
 
 /// The variable naming the trace file.
 pub const TRACE_ENV: &str = "FERRIC_TEST_TRACE";
+pub const TRACE_READ_ENV: &str = "FERRIC_TEST_TRACE_READ";
 
 /// A pause point for the contract tests (debug builds only): if
 /// `FERRIC_TEST_PAUSE` names `point`, the first process to reach it
