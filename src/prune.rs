@@ -5355,6 +5355,7 @@ fn remove_claim_dir_in(
 }
 
 fn sync_cleanup_parent(p: &crate::fsat::Dir) -> io::Result<()> {
+    crate::fault::trace("prune.claim-cleanup-sync");
     if crate::fault::active("claim-cleanup-sync-error") {
         Err(io::Error::other("injected cleanup parent sync error"))
     } else {

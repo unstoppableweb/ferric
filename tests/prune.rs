@@ -5564,6 +5564,55 @@ fn trim_claim_errors_report_each_retained_copy_once() {
 }
 
 #[test]
+fn trim_recovery_reports_two_claimed_copies_and_one_aside() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let lab = lab(1);
+    let target = cleanup_copies(&lab, true, 3);
+    let original = pending_of(&lab, &target).unwrap();
+    let ferric::target::Pending::Trimming { items, .. } = &original else {
+        panic!("expected trimming record");
+    };
+    for (index, (_, aside)) in items.iter().enumerate() {
+        fs::write(aside, vec![42; (index + 1) * 16384]).unwrap();
+    }
+    let point = "prune.claim-recorded";
+    let (mut pruner, pauses) =
+        pause_record_update(&lab, "live", point, "procscan-skip-uninspectable");
+    let record = pending_of(&lab, &target).unwrap();
+    let ferric::target::Pending::Claiming { previous, claims } = &record else {
+        panic!("expected claiming record");
+    };
+    assert_eq!(previous.as_ref(), &original);
+    assert_eq!(claims.len(), 3);
+    let third = claims[2].claimed.parent().unwrap();
+    fs::rename(third, lab.sb.root.join("third-claim")).unwrap();
+    fs::create_dir(third).unwrap();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_eq!(pending_of(&lab, &target).as_ref(), Some(&record));
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report["leftovers"][0]["outcome"];
+    assert_eq!(outcome["result"], "failed");
+    let error = outcome["error"].as_str().unwrap();
+    assert!(error.starts_with("the aside copy or claim directory changed"));
+    let paths = [&claims[0].claimed, &claims[1].claimed, &claims[2].aside];
+    let sizes = paths.map(|path| fs::metadata(path).unwrap().blocks() * 512);
+    let total: u64 = sizes.iter().sum();
+    let count = format!("3 trim asides stay aside with their record ({total} bytes)");
+    assert_eq!(error.matches(&count).count(), 1, "partial claim: {error}");
+    assert_eq!(events(&lab, "prune.action"), 3);
+    for ((path, bytes), claim) in paths.into_iter().zip(sizes).zip(claims) {
+        assert_eq!(ferric::target::ids(path), Some(claim.ids));
+        let event = trim_item_event(&lab, path);
+        assert_eq!(event["action"], "finish");
+        assert_eq!(event["result"]["result"], "skipped");
+        assert_eq!(event["bytes"], 0);
+        assert_eq!(event["aside_bytes"], bytes);
+    }
+}
+
+#[test]
 fn trim_recovery_restores_trimming_record_for_retained_copy() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -5763,9 +5812,11 @@ fn pause_record_update(lab: &Lab, state: &str, point: &str, faults: &str) -> (Su
     let pauses = lab.sb.root.join("pauses-record");
     fs::create_dir(&pauses).unwrap();
     let spec = format!("{point}:{}", pauses.display());
+    let trace = pauses.join("trace");
     let env = [
         ("FERRIC_TEST_PAUSE", spec.as_str()),
         ("FERRIC_TEST_FAULT", faults),
+        ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
     ];
     let pruner = prune_cli(lab, state, &["--apply"], &env);
     assert!(reached(&pauses, point), "{}", prune_out(lab));
@@ -7697,6 +7748,33 @@ fn whole_target_clear_unreadable_uses_claim_wording_and_forget_refuses() {
     assert!(ferric::target::forget(&lab.sb.home(), &t1).unwrap());
 }
 
+fn assert_one_cleanup_sync(pauses: &Path) {
+    let trace = fs::read_to_string(pauses.join("trace")).unwrap();
+    let attempts = trace.matches(" prune.claim-cleanup-sync\n").count();
+    assert_eq!(attempts, 1, "cleanup sync count: {trace}");
+}
+
+#[test]
+fn claim_staging_failure_syncs_the_cleanup_parent_once() {
+    for (trim, recovery) in [(false, false), (false, true), (true, false), (true, true)] {
+        let lab = lab(1);
+        let target = cleanup_copies(&lab, trim && recovery, 1);
+        if !trim && recovery {
+            whole_target_recovery_record(&lab);
+        }
+        let point = "prune.before-claim-dir-remove";
+        let faults = "procscan-skip-uninspectable,claim-stage-sync-error";
+        let state = if recovery || trim { "live" } else { "surplus" };
+        let (mut pruner, pauses) = pause_record_update(&lab, state, point, faults);
+        let record = pending_of(&lab, &target);
+        go(&pauses, point);
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        assert!(prune_out(&lab).contains("injected staging sync error"));
+        assert_eq!(pending_of(&lab, &target), record);
+        assert_one_cleanup_sync(&pauses);
+    }
+}
+
 #[test]
 fn claim_cleanup_sync_failure_keeps_the_record_and_counts_the_copy() {
     use std::os::unix::fs::MetadataExt as _;
@@ -7744,6 +7822,7 @@ fn claim_cleanup_sync_failure_keeps_the_record_and_counts_the_copy() {
         let note = "copy removed; claim directory cleanup failed";
         assert_eq!(error.matches(note).count(), 1, "{error}");
         assert_eq!(error.matches("parent sync failed").count(), 1, "{error}");
+        assert_one_cleanup_sync(&pauses);
         if !trim {
             let prefix = format!("{note}: {}:", dir.display());
             assert!(error.starts_with(&prefix), "{error}");
