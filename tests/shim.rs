@@ -2189,6 +2189,8 @@ while [ ! -e "$HOME/go" ]; do sleep 0.02; done"#,
 
 #[test]
 fn check_slot_probes_waiter_temps_without_removing_them() {
+    use std::os::unix::fs::MetadataExt as _;
+
     for kind in Pool::ALL {
         let sb = Sandbox::new(3, "exit 0");
         let path = sb.pool(kind).join("waiting");
@@ -2197,24 +2199,40 @@ fn check_slot_probes_waiter_temps_without_removing_them() {
         file.try_lock().unwrap();
         assert!(!sb.enable_check_slot(), "locked temp in {kind:?}");
         file.unlock().unwrap();
-        fs::set_permissions(path.join(&name), fs::Permissions::from_mode(0o000)).unwrap();
+        let temp = path.join(&name);
+        let inode = file.metadata().unwrap().ino();
+        file.set_permissions(fs::Permissions::from_mode(0o000))
+            .unwrap();
         assert!(!sb.enable_check_slot(), "unreadable temp");
-        fs::set_permissions(path.join(&name), fs::Permissions::from_mode(0o600)).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o444))
+            .unwrap();
+        assert!(!sb.enable_check_slot(), "read-only temp in {kind:?}");
+        assert_eq!(temp.symlink_metadata().unwrap().ino(), inode);
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let other = sb.root.join("other");
+        fs::hard_link(&temp, &other).unwrap();
+        assert!(!sb.enable_check_slot(), "hard-linked temp");
+        assert_eq!(temp.symlink_metadata().unwrap().ino(), inode);
+        assert_eq!(other.symlink_metadata().unwrap().ino(), inode);
+        fs::remove_file(other).unwrap();
         let bad = path.join(".tmp.03.0123456789abcdef");
         fs::write(&bad, "").unwrap();
         assert!(!sb.enable_check_slot(), "noncanonical temp");
         fs::remove_file(bad).unwrap();
         let link = path.join(".tmp.3.0123456789abcdef");
-        std::os::unix::fs::symlink(path.join(&name), &link).unwrap();
+        std::os::unix::fs::symlink(&temp, &link).unwrap();
         assert!(!sb.enable_check_slot(), "linked temp");
         fs::remove_file(link).unwrap();
         assert!(sb.enable_check_slot(), "idle temp in {kind:?}");
-        assert!(path.join(name).is_file());
+        assert_eq!(temp.symlink_metadata().unwrap().ino(), inode);
     }
 }
 
 #[test]
 fn check_slot_refuses_waiter_publication_in_progress() {
+    use std::fs::TryLockError::WouldBlock;
+
     let sb = Sandbox::new(
         1,
         r#"[ "$1" = build ] || exit 1
@@ -2237,13 +2255,24 @@ while [ ! -f "$HOME/go" ]; do sleep 0.02; done"#,
         ledger.try_lock().unwrap()
     });
     at_pause(&sb.root, "acquire.queued", || ledger.unlock().unwrap());
+    let assert_shared = |point: &str| {
+        let probe = root
+            .open_file("ledger.lock".as_ref(), libc::O_RDWR)
+            .unwrap();
+        let busy = matches!(probe.try_lock(), Err(WouldBlock));
+        assert!(busy, "expected shared ledger at {point}");
+        probe.try_lock_shared().unwrap();
+        probe.unlock().unwrap();
+    };
     let mut refused = [false; 2];
     at_pause(&sb.root, "waiter.created", || {
         fs::write(sb.root.join("go"), "").unwrap();
         assert_eq!(first.wait(), Some(0));
+        assert_shared("waiter.created");
         refused[0] = !sb.enable_check_slot();
     });
     at_pause(&sb.root, "waiter.before-rename", || {
+        assert_shared("waiter.before-rename");
         refused[1] = !sb.enable_check_slot();
     });
     assert_eq!(second.wait(), Some(0));
@@ -2295,8 +2324,14 @@ fn check_slot_uses_the_existing_ledger_only() {
 }
 
 #[test]
-fn check_slot_bounds_preflight_before_root_cleanup() {
+fn check_slot_bounds_preflight_without_root_cleanup() {
     let sb = Sandbox::new(3, "exit 0");
+    let cold = sb.pool(Pool::Cold);
+    let (_, name) = ferric::fsat::Dir::open_last(&cold)
+        .unwrap()
+        .create_temp()
+        .unwrap();
+    let earlier = cold.join(name);
     let build = sb.pool(Pool::Build);
     let root = ferric::fsat::Dir::open_last(&build).unwrap();
     let owner = fs::read(build.join("ledger.owner")).unwrap();
@@ -2306,6 +2341,7 @@ fn check_slot_bounds_preflight_before_root_cleanup() {
     }
     let (_, extra) = root.create_temp().unwrap();
     assert!(!sb.enable_check_slot(), "root overflow");
+    assert!(earlier.is_file(), "cold temp lost on build refusal");
     assert!(build.join(&sentinel).exists());
     assert_eq!(fs::read(build.join("ledger.owner")).unwrap(), owner);
     root.unlink(&extra).unwrap();
@@ -2315,7 +2351,8 @@ fn check_slot_bounds_preflight_before_root_cleanup() {
     root.write_atomic("capacity".as_ref(), b"3", false).unwrap();
     assert!(build.join(&sentinel).exists());
     assert!(sb.enable_check_slot(), "exact root limit");
-    assert!(!build.join(sentinel).exists());
+    assert!(earlier.is_file());
+    assert!(build.join(sentinel).is_file());
 }
 
 #[test]

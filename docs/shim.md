@@ -125,7 +125,9 @@ A record alone is not sufficient. It can remain after prune removes the donor or
 
 ### The slot ledger
 
-Each pool stores its state in files. ferric changes them only during a short exclusive section on the pool's `ledger.lock`. In that section, ferric can:
+Each pool stores its state in files. To change slot ownership or
+capacity, ferric briefly takes the pool's `ledger.lock` in exclusive
+mode. In that section, ferric can:
 
 - Take a slot and publish its owner.
 - Decide nesting and publish a claim.
@@ -134,6 +136,11 @@ Each pool stores its state in files. ferric changes them only during a short exc
 - Resize the pool.
 
 In the section, ferric tries locks without blocking. It prints nothing and starts nothing. Each ledger wait lasts at most 10 s. ferric reports a process that is stuck holding the ledger once. The waiting build keeps its place as it would for a busy slot. A seeded build still stops waiting when it uses its seed budget.
+
+To publish a slot waiter, ferric holds the ledger in shared mode
+from temporary file creation through rename. If the ledger is busy,
+ferric retries publication the next time it has to wait for a slot.
+The free-space queue has no ledger.
 
 Records have a fixed size and a checksum. ferric writes each record in one write. After a crash, a damaged record reads as unknown, not empty.
 ferric treats an unreadable held record as unknown. It also treats a record as unknown if it names a build ancestor but ferric cannot verify the holder. An identity read can fail temporarily. ferric retries an unknown result up to three times over about 1 s. Each retry starts a fresh section, reads the records, and verifies the holders again. The wait between retries is outside the ledger.

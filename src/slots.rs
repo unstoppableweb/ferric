@@ -872,19 +872,18 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
         return Err(invalid());
     }
     let mut present = 0;
-    let mut stale = Vec::new();
     let nest = pool.child_owned(OsStr::new("nest"))?;
     for (area, dir) in [("pool", pool), ("nest", &nest)] {
         let (entries, overflow) = dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES)?;
         if overflow {
             return Err(invalid());
         }
-        for (name, ino) in entries {
+        for (name, _) in entries {
             let text = name.to_str().ok_or_else(invalid)?;
             match (area, text) {
                 ("pool", "format" | "capacity" | "high_water" | "nest" | "waiting")
                 | ("pool", "ledger.lock" | "ledger.owner") => continue,
-                ("pool", _) if canonical_temp(text) => stale.push((name.clone(), ino)),
+                ("pool", _) if canonical_temp(text) => {}
                 ("pool", _) => {
                     let slot = canonical_slot(text)
                         .filter(|slot| *slot < READ_ONLY_MAX_SLOTS)
@@ -902,17 +901,7 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
     if present != high {
         return Err(invalid());
     }
-    require_idle_waiters(pool)?;
-    for (name, ino) in stale {
-        if !pool
-            .stat(&name)?
-            .is_some_and(|stat| stat.is_file && stat.ids.1 == ino)
-        {
-            return Err(invalid());
-        }
-        pool.unlink(&name)?;
-    }
-    Ok(())
+    require_idle_waiters(pool)
 }
 
 fn resize(dir: &Path, capacity: usize) -> io::Result<()> {
