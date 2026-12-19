@@ -173,19 +173,37 @@ pub fn checks(home: &Home, cfg: &Config) -> Vec<Check> {
     }
 
     let bin_dir = home.bin_dir();
-    match path_entries.iter().position(|entry| entry == &bin_dir) {
-        Some(index) if index > 0 => push(
+    let bin_metadata = fs::metadata(&bin_dir).ok().filter(fs::Metadata::is_dir);
+    let bin_index = path_entries.iter().position(|entry| {
+        let dir = if entry.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            entry.as_path()
+        };
+        dir == bin_dir
+            || bin_metadata.as_ref().is_some_and(|bin| {
+                fs::metadata(dir).is_ok_and(|metadata| same_file(bin, &metadata))
+            })
+    });
+    let shadowed = bin_index.is_some_and(|index| {
+        path_entries[..index]
+            .iter()
+            .any(|dir| fs::metadata(dir.join("cargo")).is_ok_and(executable_file))
+    });
+    if shadowed {
+        push(
             &mut checks,
             "path-order",
             "warn",
-            "ferric's bin directory is on PATH, but is not first",
-        ),
-        _ => push(
+            "an executable cargo precedes ferric's bin directory on PATH",
+        );
+    } else {
+        push(
             &mut checks,
             "path-order",
             "ok",
-            "ferric bin is first or absent",
-        ),
+            "ferric bin is absent or no executable cargo precedes it",
+        );
     }
 
     match crate::hints::load(cfg) {
