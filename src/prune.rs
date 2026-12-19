@@ -131,6 +131,8 @@ pub struct Item {
     /// It is the identity of the entry that was measured (`bytes`).
     #[serde(skip)]
     ids: Option<(u64, u64)>,
+    #[serde(skip)]
+    measurement_complete: bool,
     /// The allocated bytes of the largest file under it (a sweep candidate,
     /// from the descriptor walk): the planner checks it against a batch.
     #[serde(skip)]
@@ -163,6 +165,7 @@ impl Item {
             bytes,
             files: None,
             ids: measured.map(|m| m.ids),
+            measurement_complete: measured.is_some_and(|m| !m.skipped),
             largest: 0,
             path,
             kind,
@@ -178,6 +181,7 @@ impl Item {
             bytes: measure.bytes,
             files: Some(measure.files),
             ids: Some(measure.ids),
+            measurement_complete: !measure.skipped,
             largest: measure.largest,
             path,
             kind: ItemKind::SweepEntry,
@@ -5046,7 +5050,8 @@ fn clear_pending(
             }
         }
         None => Some(format!(
-            "the worktree or claim absence could not be confirmed. {CLAIM_HOLD_NOTE}"
+            "the worktree or claim absence could not be confirmed. {}",
+            claim_note(pending)
         )),
     };
     note.map_or(Outcome::Done { bytes }, |error| Outcome::Partial {
@@ -6331,13 +6336,20 @@ fn roll_back(
 
 /// A trim aside that stays aside with its record is reported as an event
 /// (`prune.action`, result `skipped`, with its bytes in `aside_bytes`).
-fn report_kept_aside(home: &Home, target: &Path, path: &Path, bytes: Option<u64>, reason: &str) {
+fn report_kept_aside(
+    home: &Home,
+    target: &Path,
+    action: &str,
+    path: &Path,
+    bytes: Option<u64>,
+    reason: &str,
+) {
     crate::events::emit(
         home,
         "prune.action",
         serde_json::json!({
             "target": target.display().to_string(),
-            "action": "finish",
+            "action": action,
             "path": path.display().to_string(),
             "bytes": 0,
             "aside_bytes": bytes,
@@ -6350,7 +6362,7 @@ fn report_kept_aside(home: &Home, target: &Path, path: &Path, bytes: Option<u64>
 /// (read together, from one walk). `None`: it was not measured.
 type MeasuredPath = (PathBuf, Option<((u64, u64), u64)>);
 
-/// The trim asides that stay aside with their record in one recovery: how
+/// The trim asides that stay aside with their record in one pass: how
 /// many, their bytes, and what to report. The events are written only after
 /// the locks are let go.
 #[derive(Default)]
@@ -6375,9 +6387,45 @@ impl KeptAsides {
             .push((path.to_owned(), bytes, reason.to_owned()));
     }
 
-    fn emit(&self, home: &Home, target: &Path) {
+    fn claim_failed(
+        &mut self,
+        specs: &[ClaimSpec<'_>],
+        moved: &[(PathBuf, (u64, u64))],
+        size_of: impl Fn(usize) -> Option<u64>,
+    ) {
+        for (position, ClaimSpec(dir, aside, recorded, _)) in specs.iter().enumerate() {
+            let (path, now) = match moved.get(position) {
+                Some((path, ids)) => {
+                    let now = path
+                        .parent()
+                        .and_then(|parent| open_verified_parent(parent, *ids).ok())
+                        .and_then(|claim| claim.ids(OsStr::new(CLAIM_ENTRY)).ok().flatten());
+                    (path.as_path(), now)
+                }
+                None => (
+                    *aside,
+                    aside
+                        .file_name()
+                        .and_then(|name| dir.ids(name).ok().flatten()),
+                ),
+            };
+            let bytes = if let Some((ids, _)) = now
+                && ids == *recorded
+                && aside
+                    .parent()
+                    .is_some_and(|parent| parent_still(parent, dir))
+            {
+                size_of(position)
+            } else {
+                None
+            };
+            self.add(path, bytes, "the removal claim could not be completed");
+        }
+    }
+
+    fn emit(&self, home: &Home, target: &Path, action: &str) {
         for (path, bytes, reason) in &self.events {
-            report_kept_aside(home, target, path, *bytes, reason);
+            report_kept_aside(home, target, action, path, *bytes, reason);
         }
     }
 }
@@ -6913,7 +6961,23 @@ fn trim(
                 .iter()
                 .map(|(i, p, ids)| ClaimSpec(&renamed[*i].dir, p, *ids, false))
                 .collect();
-            match claim_copies(home, entry, None, &cleared, &specs, |_| {}) {
+            let report_prior = |mut message: String| {
+                for (item, reason) in &refused {
+                    let result = Outcome::Skipped {
+                        reason: reason.clone(),
+                    };
+                    emit_action(home, plan, "trim", &item.path, 0, &result);
+                }
+                for (item, error, bytes) in &failures {
+                    emit_trim_failure(home, plan, item, error, *bytes);
+                    message.push_str(&format!("; {}: {error}", item.path.display()));
+                }
+                message
+            };
+            let mut moved = Vec::new();
+            match claim_copies(home, entry, None, &cleared, &specs, |claim| {
+                moved.push((claim.claimed.clone(), claim.claim_ids));
+            }) {
                 Ok((claimed_rec, copies)) => {
                     let check: Vec<_> = asides
                         .iter()
@@ -6933,14 +6997,7 @@ fn trim(
                                 format!("{reason}; claimed copy: {}", copy.path.display()),
                             );
                         }
-                        for (item, why) in &refused {
-                            skipped(&item.path, why.clone());
-                        }
-                        let mut reason = held_claim_message(reason, &copies);
-                        for (item, error, bytes) in &failures {
-                            emit_trim_failure(home, plan, item, error, *bytes);
-                            reason.push_str(&format!("; {}: {error}", item.path.display()));
-                        }
+                        let reason = report_prior(held_claim_message(reason, &copies));
                         return Outcome::Skipped { reason };
                     }
                     active_record = claimed_rec;
@@ -6949,7 +7006,15 @@ fn trim(
                     }
                 }
                 Err(error) => {
-                    drop((cargo_locks, overlap, kache, lease));
+                    let mut kept = KeptAsides::default();
+                    kept.claim_failed(&specs, &moved, |position| {
+                        let item = renamed[asides[position].0].item;
+                        item.measurement_complete.then_some(item.bytes)
+                    });
+                    drop((cargo_locks, overlap, kache, lease, trim_removal));
+                    crate::fault::pause("prune.before-held-actions");
+                    kept.emit(home, &plan.target, "trim");
+                    let error = report_prior(recovery_notes(&[error], 0, &kept).join("; "));
                     return Outcome::Failed { error };
                 }
             }
@@ -6964,6 +7029,7 @@ fn trim(
     let mut replaced = false;
     // Items whose delete started but failed: part of each may be gone.
     let mut maybe_freed = 0u64;
+    let mut partial_removal = false;
     // Items the day's cap stopped (or never started): they stay aside under
     // the record, for a pass on a later day; the bytes freed before it.
     let mut deferred: Vec<(&Item, u64)> = Vec::new();
@@ -7036,6 +7102,7 @@ fn trim(
             }
             Some(Err(error)) => {
                 let bytes = claimed.as_ref().map_or(m.item.bytes, |_| progress.bytes);
+                partial_removal = true;
                 maybe_freed += bytes;
                 failures.push((m.item, format!("delete the aside: {error}"), bytes));
             }
@@ -7177,7 +7244,7 @@ fn trim(
     let outcome = trim_outcome(
         items.len(),
         bytes,
-        done.len() + cleanup_errors.len(),
+        partial_removal || !done.is_empty() || !cleanup_errors.is_empty(),
         (!deferred.is_empty()).then(|| (deferred.len(), pacer.stop_reason())),
         &failures
             .iter()
@@ -7217,15 +7284,14 @@ fn emit_trim_failure(home: &Home, plan: &Plan, item: &Item, error: &str, bytes: 
     );
 }
 
-/// The outcome of the delete step of a trim: the items that were deleted
-/// (`done`), the ones that wait for the day's cap (`deferred`: how many and
-/// why), the ones whose delete started and failed (`failures`), and the ones
-/// that the lookup refused before any delete started (`refused`). A refused
-/// item frees no bytes; it stays aside with the record.
+/// The outcome of a trim: whether any item was deleted in whole or in part
+/// (`removed`), how many wait for the day's cap and why (`deferred`), the
+/// failures and the items refused before deletion. A refused item frees no
+/// bytes; it stays aside with the record.
 fn trim_outcome(
     items: usize,
     bytes: u64,
-    done: usize,
+    removed: bool,
     deferred: Option<(usize, String)>,
     failures: &[(&Path, &str)],
     refused: &[(&Path, &str)],
@@ -7254,7 +7320,7 @@ fn trim_outcome(
         );
         // Nothing was deleted and nothing failed after it started: the copies
         // stay aside with the record.
-        if waiting.is_none() && done == 0 {
+        if waiting.is_none() && !removed {
             return Outcome::Skipped { reason: stay };
         }
         // The day's cap stop stays in the outcome, with the refused items.
@@ -7270,8 +7336,7 @@ fn trim_outcome(
     let also = waiting
         .as_ref()
         .map_or_else(String::new, |waiting| format!("; {waiting}"));
-    // A completed removal or a positive byte count records progress.
-    if done > 0 || bytes > 0 {
+    if removed || bytes > 0 {
         Outcome::Partial {
             bytes,
             error: format!(
@@ -7999,7 +8064,7 @@ fn finish_one(
                     kept.add(path, size_of(path, *recorded), &why);
                 }
                 drop((trim_removal, kache, lease));
-                kept.emit(home, &entry.target);
+                kept.emit(home, &entry.target, "finish");
                 return Outcome::Skipped {
                     reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
                         .concat()
@@ -8026,7 +8091,7 @@ fn finish_one(
                         kept.add(path, size_of(path, *recorded), &why);
                     }
                     drop((trim_removal, kache, lease));
-                    kept.emit(home, &entry.target);
+                    kept.emit(home, &entry.target, "finish");
                     return Outcome::Skipped {
                         reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
                             .concat()
@@ -8042,7 +8107,7 @@ fn finish_one(
                         );
                     }
                     drop((trim_removal, kache, lease));
-                    kept.emit(home, &entry.target);
+                    kept.emit(home, &entry.target, "finish");
                     return Outcome::Skipped {
                         reason: [
                             vec![format!("processes can't be scanned: {error}")],
@@ -8101,7 +8166,7 @@ fn finish_one(
                     kept.add(path, bytes, PARENT_CHANGED);
                 }
                 drop((trim_removal, kache, lease));
-                kept.emit(home, &entry.target);
+                kept.emit(home, &entry.target, "finish");
                 return Outcome::Skipped {
                     reason: [
                         vec![PARENT_CHANGED.to_owned()],
@@ -8246,7 +8311,7 @@ fn finish_one(
                     kept.add(path, size_of(path, *recorded), &why);
                 }
                 drop((trim_removal, kache, lease));
-                kept.emit(home, &entry.target);
+                kept.emit(home, &entry.target, "finish");
                 return Outcome::Skipped {
                     reason: [vec![why], recovery_notes(&errors, unmatched, &kept)]
                         .concat()
@@ -8292,7 +8357,7 @@ fn finish_one(
                             }
                             let head = held_claim_message(reason, &copies);
                             drop((cargo_locks, trim_removal, kache, lease));
-                            kept.emit(home, &entry.target);
+                            kept.emit(home, &entry.target, "finish");
                             let mut notes = vec![head];
                             notes.extend(recovery_notes(&errors, unmatched, &kept));
                             return Outcome::Skipped {
@@ -8305,34 +8370,12 @@ fn finish_one(
                         rec
                     }
                     Err(error) => {
-                        for (position, &index) in claim_indices.iter().enumerate() {
-                            let (dir, name, recorded, aside) = &found[index];
-                            let (path, now) = match moved.get(position) {
-                                Some((path, ids)) => {
-                                    let now = path
-                                        .parent()
-                                        .and_then(|parent| open_verified_parent(parent, *ids).ok())
-                                        .and_then(|claim| {
-                                            claim.ids(OsStr::new(CLAIM_ENTRY)).ok().flatten()
-                                        });
-                                    (path.as_path(), now)
-                                }
-                                None => (*aside, dir.ids(name).ok().flatten()),
-                            };
-                            let bytes = if let Some((ids, _)) = now
-                                && ids == *recorded
-                                && aside
-                                    .parent()
-                                    .is_some_and(|parent| parent_still(parent, dir))
-                            {
-                                size_of(aside, ids)
-                            } else {
-                                None
-                            };
-                            kept.add(path, bytes, "the removal claim could not be completed");
-                        }
+                        kept.claim_failed(&specs, &moved, |position| {
+                            let (_, _, recorded, aside) = &found[claim_indices[position]];
+                            size_of(aside, *recorded)
+                        });
                         drop((cargo_locks, trim_removal, kache, lease));
-                        kept.emit(home, &entry.target);
+                        kept.emit(home, &entry.target, "finish");
                         let mut notes = vec![error];
                         notes.extend(recovery_notes(&errors, unmatched, &kept));
                         return Outcome::Failed {
@@ -8632,7 +8675,7 @@ fn finish_one(
             };
             drop(trim_removal);
             for (path, bytes, reason) in kept_events {
-                report_kept_aside(home, &entry.target, &path, bytes, &reason);
+                report_kept_aside(home, &entry.target, "finish", &path, bytes, &reason);
             }
             for (path, result) in actions {
                 crate::events::emit(
@@ -9034,7 +9077,14 @@ mod tests {
     #[test]
     fn a_trim_reports_the_day_cap_stop_with_a_refused_item() {
         let refused = [(Path::new("/t/a"), "the aside isn't the renamed entry")];
-        let outcome = trim_outcome(2, 0, 0, Some((1, "the day cap".to_owned())), &[], &refused);
+        let outcome = trim_outcome(
+            2,
+            0,
+            false,
+            Some((1, "the day cap".to_owned())),
+            &[],
+            &refused,
+        );
         assert!(
             matches!(&outcome, Outcome::Deferred { reason, .. }
                 if reason.contains("the day cap") && reason.contains("/t/a")),
@@ -9045,7 +9095,7 @@ mod tests {
     #[test]
     fn a_trim_reports_partial_for_a_removed_empty_item_and_a_kept_item() {
         let refused = [(Path::new("/t/a"), "the aside isn't the renamed entry")];
-        let outcome = trim_outcome(2, 0, 1, None, &[], &refused);
+        let outcome = trim_outcome(2, 0, true, None, &[], &refused);
         assert!(
             matches!(&outcome, Outcome::Partial { bytes: 0, .. }),
             "{outcome:?}"
@@ -9055,7 +9105,14 @@ mod tests {
     #[test]
     fn a_trim_keeps_the_day_cap_reason_when_a_removal_fails() {
         let failed = [(Path::new("/t/a"), "delete the aside: an error")];
-        let outcome = trim_outcome(2, 5, 0, Some((1, "the day cap".to_owned())), &failed, &[]);
+        let outcome = trim_outcome(
+            2,
+            5,
+            false,
+            Some((1, "the day cap".to_owned())),
+            &failed,
+            &[],
+        );
         assert!(
             matches!(&outcome, Outcome::Partial { error, .. } if error.contains("the day cap")),
             "{outcome:?}"
@@ -9065,7 +9122,7 @@ mod tests {
     #[test]
     fn a_trim_reports_only_refused_items_as_a_skip() {
         let refused = [(Path::new("/t/a"), "the aside isn't the renamed entry")];
-        let outcome = trim_outcome(1, 0, 0, None, &[], &refused);
+        let outcome = trim_outcome(1, 0, false, None, &[], &refused);
         assert!(
             matches!(&outcome, Outcome::Skipped { reason } if reason.contains("1 of 1 items stay aside")),
             "{outcome:?}"
@@ -9075,7 +9132,7 @@ mod tests {
     #[test]
     fn a_trim_reports_a_refused_item_next_to_a_deleted_one_as_partial() {
         let refused = [(Path::new("/t/a"), "the aside isn't the renamed entry")];
-        let outcome = trim_outcome(2, 10, 1, None, &[], &refused);
+        let outcome = trim_outcome(2, 10, true, None, &[], &refused);
         assert!(
             matches!(&outcome, Outcome::Partial { bytes: 10, error } if error.contains("1 of 2 items not trimmed")),
             "{outcome:?}"
