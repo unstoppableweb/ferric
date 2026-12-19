@@ -8442,8 +8442,12 @@ fn finish_one(
             let sync_failure = (errors.is_empty() && deferred == 0)
                 .then(sync_parents)
                 .flatten();
-            if matches!(resolution, Some(ClaimResolution::Replaced)) {
-                errors.push(REPLACED_RECORD.to_owned());
+            match resolution {
+                Some(ClaimResolution::Replaced) => errors.push(REPLACED_RECORD.to_owned()),
+                Some(ClaimResolution::Cleared) => {
+                    errors.push(ClearFailure::Unconfirmed.note(&active_record));
+                }
+                None => {}
             }
             let outcome = if errors.is_empty() && deferred > 0 {
                 Outcome::Deferred {
@@ -8465,8 +8469,6 @@ fn finish_one(
                 } else {
                     Outcome::Failed { error: note }
                 }
-            } else if errors.is_empty() && resolution.is_some() {
-                Outcome::Done { bytes: freed }
             } else if errors.is_empty() {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-record-clear");

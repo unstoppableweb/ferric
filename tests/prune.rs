@@ -5706,63 +5706,94 @@ fn unchanged_registration(lab: &Lab, target: &Path) -> impl FnOnce() {
     }
 }
 
-fn check_trim_cleanup_after_clear(recovery: bool) {
+enum CleanupClear {
+    Apply,
+    Recovery,
+    MissingRegistration,
+    MissingRegistry,
+}
+
+fn check_trim_cleanup_after_clear(case: CleanupClear) {
     let lab = lab(1);
     lab.build(0);
     let target = lab.target(0);
-    let outcomes = if recovery {
-        one_copy_record(&lab);
-        "leftovers"
+    let recovery = !matches!(case, CleanupClear::Apply);
+    let (outcomes, item) = if recovery {
+        ("leftovers", one_copy_record(&lab).1)
     } else {
-        fs::write(target.join("debug/deps/gone.dsym.tar"), b"copy").unwrap();
-        "results"
+        let item = target.join("debug/deps/gone.dsym.tar");
+        fs::write(&item, b"copy").unwrap();
+        ("results", item)
     };
+    let bytes = prune::walk_allocated(&item);
+    assert!(bytes > 0);
     let point = "prune.before-trim-cleanup-lease";
     let (mut first, pauses, dir) = pause_trim_cleanup(&lab, point);
     let ids = ferric::target::ids(&dir).unwrap();
-    let entry = || ferric::target::entry(&lab.sb.home(), &lab.id(&target)).unwrap();
-    let mut cleared = entry();
-    cleared.pending = None;
-    cleared.state = "active".to_owned();
-    write_entry(
-        &lab.sb.home(),
-        &lab.id(&target),
-        &serde_json::to_vec(&cleared).unwrap(),
-    );
-    let unchanged = unchanged_registration(&lab, &target);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let (parent, name) = match case {
+        CleanupClear::MissingRegistry => (home.root().to_owned(), "targets".to_owned()),
+        _ => (home.targets_dir(), format!("{id}.json")),
+    };
+    let parent = ferric::fsat::Dir::open_last(&parent).unwrap();
+    let cleared = match case {
+        CleanupClear::MissingRegistration | CleanupClear::MissingRegistry => {
+            parent.rename_new(name.as_ref(), "saved".as_ref()).unwrap();
+            None
+        }
+        CleanupClear::Apply | CleanupClear::Recovery => {
+            let mut entry = ferric::target::entry(&home, &id).unwrap();
+            entry.pending = None;
+            entry.state = "active".to_owned();
+            write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+            Some((entry, unchanged_registration(&lab, &target)))
+        }
+    };
     go(&pauses, point);
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
-    assert_eq!(entry(), cleared);
-    unchanged();
-    assert_eq!(
-        ferric::target::ids(&dir),
-        Some(ids),
-        "directory after clear"
-    );
+    if let Some((entry, unchanged)) = cleared {
+        assert_eq!(ferric::target::entry(&home, &id).unwrap(), entry);
+        unchanged();
+    } else {
+        assert_eq!(parent.ids(name.as_ref()).unwrap(), None);
+    }
+    assert_eq!(ferric::target::ids(&dir), Some(ids));
     assert!(fs::read_dir(dir).unwrap().next().is_none());
     let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
     let outcome = &report[outcomes][0]["outcome"];
-    if recovery {
-        assert_eq!(outcome["result"], "done", "copy removal result: {outcome}");
+    let note = "the record update could not be confirmed. \
+                Unpaced recovery checks the trim claim and leaves surviving copies in place; \
+                do not delete or move its paths by hand";
+    let prefix = if recovery {
+        ""
     } else {
-        assert_eq!(outcome["result"], "partial", "{outcome}");
-        assert_eq!(
-            outcome["error"],
-            "the copies were deleted, but the record update could not be confirmed. \
-             Unpaced recovery checks the trim claim and leaves surviving copies in place; \
-             do not delete or move its paths by hand"
-        );
-    }
+        "the copies were deleted, but "
+    };
+    assert_eq!(outcome["result"], "partial", "claim cleanup: {outcome}");
+    assert_eq!(outcome["bytes"], bytes);
+    assert_eq!(trim_item_event(&lab, &item)["bytes"], bytes);
+    assert_eq!(outcome["error"], format!("{prefix}{note}"));
 }
 
 #[test]
 fn trim_cleanup_leaves_the_empty_directory_when_recovery_clears_the_claim() {
-    check_trim_cleanup_after_clear(false);
+    check_trim_cleanup_after_clear(CleanupClear::Apply);
 }
 
 #[test]
 fn trim_cleanup_reports_the_removed_copy_when_another_pruner_clears_the_claim() {
-    check_trim_cleanup_after_clear(true);
+    check_trim_cleanup_after_clear(CleanupClear::Recovery);
+}
+
+#[test]
+fn trim_recovery_reports_a_missing_registration_during_cleanup() {
+    check_trim_cleanup_after_clear(CleanupClear::MissingRegistration);
+}
+
+#[test]
+fn trim_recovery_reports_a_missing_registry_during_cleanup() {
+    check_trim_cleanup_after_clear(CleanupClear::MissingRegistry);
 }
 
 #[test]
@@ -6315,7 +6346,27 @@ fn trim_cleanup_checks_the_registration_again_between_copies() {
         }
         match case {
             "changed" => assert!(report.contains("record is pending"), "{report}"),
-            "missing" => assert_eq!(result, "done"),
+            "missing" => {
+                let outcome = &json["leftovers"][0]["outcome"];
+                assert_eq!(result, "partial", "two-copy cleanup: {outcome}");
+                assert_eq!(
+                    outcome["error"],
+                    "the record update could not be confirmed. \
+                     Unpaced recovery checks the trim claim and leaves surviving copies in place; \
+                     do not delete or move its paths by hand"
+                );
+                let Some(ferric::target::Pending::Claiming { claims, .. }) = &entry.pending else {
+                    unreachable!();
+                };
+                let mut bytes = 0;
+                for claim in claims {
+                    let event = trim_item_event(&lab, &claim.aside);
+                    let freed = event["bytes"].as_u64().unwrap();
+                    assert!(freed > 0);
+                    bytes += freed;
+                }
+                assert_eq!(outcome["bytes"], bytes);
+            }
             "stat" | "read" => {
                 let event = trim_item_event(&lab, &aside);
                 assert_eq!(event["action"], "finish");
