@@ -1801,12 +1801,22 @@ fn a_stopped_ledger_holder_is_named_and_waited_out() {
 #[cfg(debug_assertions)]
 #[test]
 fn the_same_ledger_holder_is_named_once_across_nesting_and_acquisition() {
+    check_ledger_notice(["nest.before-decide", "acquire.queued"]);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn acquisition_names_the_ledger_holder_on_retry() {
+    check_ledger_notice(["acquire.queued"]);
+}
+
+#[cfg(debug_assertions)]
+fn check_ledger_notice<const N: usize>(points: [&str; N]) {
     let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
     let slot = sb.hold_build_slot();
     let pool = sb.pool(Pool::Build);
     let trace = sb.root.join("waiter.trace");
     fs::write(&trace, "").unwrap();
-    let points = ["nest.before-decide", "acquire.queued"];
     let pauses = points
         .map(|point| format!("{point}:{}", sb.root.display()))
         .join(",");
@@ -1846,22 +1856,20 @@ fn the_same_ledger_holder_is_named_once_across_nesting_and_acquisition() {
     assert_eq!(sb.log_lines(), vec!["ran"]);
     let stderr = run.stderr();
     let holder = format!("by process {} (start ", std::process::id());
-    assert!(
-        stderr.contains(&holder),
-        "the holder was not named: {stderr}"
-    );
     assert_eq!(
         stderr.matches("still waiting").count(),
         1,
-        "expected one ledger notice across nesting and acquisition:\n{stderr}"
+        "expected one ledger notice for {points:?}:\n{stderr}"
     );
-    let (before_slot, _) = stderr
+    let (before_slot, acquisition) = stderr
         .split_once("waiting for a build slot")
         .expect("the build did not report the slot wait");
-    assert!(
-        before_slot.contains(&holder),
-        "expected the ledger notice before the slot wait:\n{stderr}"
-    );
+    let notice = if points.contains(&"nest.before-decide") {
+        before_slot
+    } else {
+        acquisition
+    };
+    assert_eq!(notice.matches(&holder).count(), 1, "{points:?}: {stderr}");
 }
 
 #[test]
