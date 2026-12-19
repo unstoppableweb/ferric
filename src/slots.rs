@@ -2068,6 +2068,8 @@ fn probe_lock_file(dir: &Dir, name: &OsStr) -> Option<FileProbe> {
             });
         }
     };
+    #[cfg(debug_assertions)]
+    crate::fault::trace(&format!("census.probe {name:?}"));
     Some(match try_probe(&file, false) {
         Ok(true) => {
             let _ = file.unlock();

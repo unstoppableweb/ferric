@@ -72,6 +72,11 @@ fn child_process() {
     let entry = Entry::current("child-test", "test");
 
     match mode.as_str() {
+        #[cfg(debug_assertions)]
+        "publish" => {
+            let _waiter = slots::wait_record(&dir, &entry).unwrap();
+            ferric::fault::pause("waiter.published");
+        }
         "census" => {
             use ferric::lease::ProbeState::Free;
 
@@ -1515,12 +1520,13 @@ fn census_reports_missing_registered_lease() {
     assert!(leases.stat(OsStr::new(&name)).unwrap().is_none());
 }
 
-fn incomplete_pool(home: &Path, pool: &str) -> serde_json::Value {
-    let pools = census_json(
-        Command::new(ferric_bin())
-            .env("FERRIC_HOME", home)
-            .args(["slots", "--read-only"]),
-    );
+fn pool_report(home: &Path, pool: &str, trace: Option<&Path>) -> serde_json::Value {
+    let mut command = Command::new(ferric_bin());
+    command.env("FERRIC_HOME", home);
+    if let Some(path) = trace {
+        command.env(ferric::fault::TRACE_ENV, path);
+    }
+    let pools = census_json(command.args(["slots", "--read-only"]));
     pools
         .as_array()
         .unwrap()
@@ -1531,7 +1537,7 @@ fn incomplete_pool(home: &Path, pool: &str) -> serde_json::Value {
 }
 
 fn check_build_pool(home: &Path, reason: &str) {
-    assert_unknown(&incomplete_pool(home, "build"), reason);
+    assert_unknown(&pool_report(home, "build", None), reason);
 }
 
 #[test]
@@ -1599,7 +1605,7 @@ fn check_invalid_record(
 ) {
     dir.write_atomic(name, b"preserve", false).unwrap();
     let before = dir.stat(name).unwrap().unwrap();
-    let report = incomplete_pool(home, pool);
+    let report = pool_report(home, pool, None);
     assert_eq!(
         report["state"], "unknown",
         "incomplete census: {pool} {name:?}"
@@ -1634,7 +1640,7 @@ fn census_checks_waiter_names_and_publication_temps() {
     for pool in ["build", "space"] {
         let temp = TempDir::new().unwrap();
         let (path, waiting) = census_queue(temp.path(), pool);
-        let held = slots::wait_record(&path, &Entry::current(pool, "test")).unwrap();
+        let _held = slots::wait_record(&path, &Entry::current(pool, "test")).unwrap();
         let check = |name, reason| {
             check_invalid_record(temp.path(), pool, &waiting, name, "waiters", reason)
         };
@@ -1658,15 +1664,73 @@ fn census_checks_waiter_names_and_publication_temps() {
             OsStr::new(".tmp.1.0123456789abcdef"),
             "waiter publication temporary present",
         );
-        drop(held);
-        let (file, name) = waiting.create_temp().unwrap();
-        let before = waiting.stat(&name).unwrap().unwrap();
-        let report = incomplete_pool(temp.path(), pool);
-        assert_unknown(&report, "waiter publication temporary present");
-        assert!(report["waiters"].as_array().unwrap().is_empty());
-        assert_eq!(waiting.stat(&name).unwrap(), Some(before));
-        file.try_lock().unwrap();
     }
+}
+
+#[cfg(debug_assertions)]
+fn check_waiter_publication(pool: &str) {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let (path, waiting) = census_queue(home, pool);
+    let trace = home.join("census.trace");
+    let mut writer = child_command("publish", &path)
+        .env(
+            ferric::fault::PAUSE_ENV,
+            format!("waiter.created:{0},waiter.published:{0}", home.display()),
+        )
+        .spawn()
+        .unwrap();
+    let pid = writer.id().to_string();
+    wait_for(Duration::from_secs(5), || {
+        home.join("waiter.created.reached").exists()
+    });
+    let names = waiting.names().unwrap();
+    assert_eq!(names.len(), 1);
+    let temporary = &names[0];
+    let before = waiting.stat(temporary).unwrap().unwrap();
+    let pending = pool_report(home, pool, Some(&trace));
+    let after = waiting.stat(temporary).unwrap();
+    write_marker(&home.join("waiter.created.go"), "");
+    wait_for(Duration::from_secs(5), || {
+        home.join("waiter.published.reached").exists()
+    });
+    let published = waiting.stat(OsStr::new(&pid)).unwrap();
+    let ready = pool_report(home, pool, Some(&trace));
+    write_marker(&home.join("waiter.published.go"), "");
+    assert!(writer.wait().unwrap().success());
+
+    assert_eq!(pending["state"], "unknown");
+    assert_eq!(pending["detail"], "waiter publication temporary present");
+    assert!(pending["waiters"].as_array().unwrap().is_empty());
+    assert_eq!(after, Some(before));
+    let trace = fs::read_to_string(trace).unwrap();
+    let probes = |name: &OsStr| {
+        let marker = format!(" census.probe {name:?}");
+        trace.lines().filter(|line| line.ends_with(&marker)).count()
+    };
+    assert_eq!(probes(temporary), 0, "temporary lock attempts: {pool}");
+    assert_eq!(
+        probes(OsStr::new(&pid)),
+        1,
+        "published lock attempt: {pool}"
+    );
+    assert_eq!(published.unwrap().ids, before.ids);
+    assert_eq!(ready["state"], "busy");
+    assert_eq!(ready["waiters"][0]["state"], "busy");
+    assert_eq!(ready["waiters"][0]["name"], pid);
+    assert_eq!(ready["waiters"][0]["record"]["pid"], writer.id());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_does_not_lock_a_build_waiter_before_publication() {
+    check_waiter_publication("build");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_does_not_lock_a_space_waiter_before_publication() {
+    check_waiter_publication("space");
 }
 
 #[test]
