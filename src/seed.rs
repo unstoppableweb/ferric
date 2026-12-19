@@ -601,6 +601,12 @@ fn var(env: &[(OsString, OsString)], name: &str) -> Option<OsString> {
         .filter(|v| !v.is_empty())
 }
 
+pub(crate) fn cargo_home(cwd: &Path, env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    var(env, "CARGO_HOME")
+        .map(|home| cwd.join(home))
+        .or_else(|| var(env, "HOME").map(|home| PathBuf::from(home).join(".cargo")))
+}
+
 /// The cargo config files that apply from `origin` (where cargo's config
 /// search starts) for a cargo invoked in `cwd`, nearest first, each with
 /// its `.cargo` directory: one per ancestor's `.cargo`, then
@@ -617,9 +623,7 @@ pub(crate) fn cargo_configs(
     // A relative `CARGO_HOME` is the process's: relative to where cargo was
     // invoked (`cwd`), never to where its config search starts (`origin`,
     // which `-C` or `install --path` moves).
-    let cargo_home = var(env, "CARGO_HOME")
-        .map(|h| cwd.join(h))
-        .or_else(|| var(env, "HOME").map(|h| PathBuf::from(h).join(".cargo")));
+    let cargo_home = cargo_home(cwd, env);
     let mut dirs: Vec<PathBuf> = if local {
         origin.ancestors().map(|d| d.join(".cargo")).collect()
     } else {

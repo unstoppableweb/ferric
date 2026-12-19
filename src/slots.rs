@@ -67,6 +67,8 @@ use crate::lease::ProbeState;
 /// The default pool format.
 pub const FORMAT: &str = "2";
 const CHECK_SLOT: usize = 3;
+const READ_ONLY_MAX_SLOTS: usize = 1024;
+const READ_ONLY_MAX_DIR_ENTRIES: u64 = 2048;
 
 /// The size of a record on disk.
 const RECORD: usize = 4096;
@@ -774,14 +776,70 @@ pub fn ensure_pool(dir: &Path, capacity: usize) -> io::Result<()> {
 
 pub(crate) fn enable_check_slot(home: &crate::home::Home) -> io::Result<()> {
     use crate::home::Pool;
-    if Pool::ALL
+    if [Pool::Cold, Pool::Seed]
         .iter()
         .any(|&pool| read_only(&home.pool_dir(pool)).state != ProbeState::Free)
         || read_only_wait_queue(&home.slots_dir().join("space")).state != ProbeState::Free
     {
         return Err(io::Error::other("drain all pools and wait queues first"));
     }
-    resize(&home.pool_dir(Pool::Build), CHECK_SLOT + 1, true)
+    let build = home.pool_dir(Pool::Build);
+    pool(&build)?.open_file(OsStr::new("ledger.lock"), libc::O_RDWR)?;
+    resize(&build, CHECK_SLOT + 1, true)
+}
+
+fn require_idle_build(pool: &Dir) -> io::Result<()> {
+    let invalid = || io::Error::other("need an idle Build pool of 1 to 4 slots");
+    let number = |name: &str| {
+        pool.read_text(OsStr::new(name))?
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .ok_or_else(invalid)
+    };
+    let format = number("format")?;
+    let capacity = number("capacity")?;
+    let high = number("high_water")?;
+    if !matches!(format, 2 | 3)
+        || !(1..=4).contains(&capacity)
+        || !(capacity..=READ_ONLY_MAX_SLOTS).contains(&high)
+    {
+        return Err(invalid());
+    }
+    let mut present = 0;
+    let nest = pool.child_owned(OsStr::new("nest"))?;
+    let waiting = pool.child_owned(OsStr::new("waiting"))?;
+    for (kind, dir) in [("build", pool), ("nest", &nest), ("waiting", &waiting)] {
+        let (entries, overflow) = dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES)?;
+        if overflow {
+            return Err(invalid());
+        }
+        for (name, _) in entries {
+            let text = name.to_str().ok_or_else(invalid)?;
+            match (kind, text) {
+                ("build", "format" | "capacity" | "high_water" | "nest" | "waiting")
+                | ("build", "ledger.lock" | "ledger.owner") => continue,
+                ("build", _) => {
+                    let slot = canonical_slot(text)
+                        .filter(|slot| *slot < READ_ONLY_MAX_SLOTS)
+                        .ok_or_else(invalid)?;
+                    present += usize::from(slot < high);
+                }
+                ("nest", _)
+                    if canonical_claim(text)
+                        .is_some_and(|(slot, _, _)| slot < READ_ONLY_MAX_SLOTS) => {}
+                ("waiting", _) if text.parse::<u32>().is_ok_and(|pid| pid.to_string() == text) => {}
+                _ => return Err(invalid()),
+            }
+            let file = dir.open_file(&name, libc::O_RDWR)?;
+            if !try_probe(&file, true)? {
+                return Err(invalid());
+            }
+            file.unlock()?;
+        }
+    }
+    if present != high {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 fn resize(dir: &Path, capacity: usize, enable: bool) -> io::Result<()> {
@@ -796,7 +854,7 @@ fn resize(dir: &Path, capacity: usize, enable: bool) -> io::Result<()> {
     let pool = Dir::open(&parent.canonicalize()?)?.make_child(name)?;
     // Setup and resize refuse the same filesystems admission does.
     check_filesystem(dir)?;
-    let ledger = Ledger::exclusive(dir)?;
+    let _ledger = Ledger::exclusive(dir)?;
     let reserved = check_format(dir)?.is_some();
     if (reserved || enable) && capacity > CHECK_SLOT + 1 {
         return Err(io::Error::other(
@@ -804,14 +862,7 @@ fn resize(dir: &Path, capacity: usize, enable: bool) -> io::Result<()> {
         ));
     }
     if enable {
-        let report = snapshot(dir, Duration::ZERO, Some(&ledger));
-        if report.state != ProbeState::Free
-            || !matches!(report.capacity, Some(1..=4))
-            || sub(&pool, "waiting")?.is_none()
-            || sub(&pool, "nest")?.is_none()
-        {
-            return Err(io::Error::other("need an idle Build pool of 1 to 4 slots"));
-        }
+        require_idle_build(&pool)?;
         pool.write_atomic(OsStr::new("format"), b"3", true)?;
     }
     pool.make_child(OsStr::new("waiting"))?;
@@ -2023,10 +2074,6 @@ pub fn read_only(dir: &Path) -> ReadOnlyPool {
 /// `ledger.lock` when it exists.
 #[must_use]
 pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
-    snapshot(dir, wait, None)
-}
-
-fn snapshot(dir: &Path, wait: Duration, exclusive: Option<&Ledger>) -> ReadOnlyPool {
     let pool_name = dir
         .file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
@@ -2055,15 +2102,11 @@ fn snapshot(dir: &Path, wait: Duration, exclusive: Option<&Ledger>) -> ReadOnlyP
         Err(error) => return empty(ProbeState::Unknown, ProbeState::Unknown, error.to_string()),
     };
 
-    let (ledger_state, ledger_guard, ledger_err) = if exclusive.is_some() {
-        (ProbeState::Free, None, None)
-    } else {
-        shared_ledger_readonly(&pool_dir, wait)
-    };
+    let (ledger_state, ledger_guard, ledger_err) = shared_ledger_readonly(&pool_dir, wait);
     if let Some(detail) = ledger_err {
         return empty(ProbeState::Unknown, ledger_state, detail);
     }
-    if exclusive.is_none() && ledger_guard.is_none() {
+    if ledger_guard.is_none() {
         return match pool_dir.visit_limited(1, &mut |_, _| Ok(())) {
             Ok((0, false)) => empty(
                 ProbeState::NoRecord,
@@ -2144,9 +2187,6 @@ fn snapshot(dir: &Path, wait: Duration, exclusive: Option<&Ledger>) -> ReadOnlyP
             None
         }
     };
-
-    const READ_ONLY_MAX_SLOTS: usize = 1024;
-    const READ_ONLY_MAX_DIR_ENTRIES: u64 = 2048;
 
     let mut max_bound = 0usize;
     let mut index_overflow = false;

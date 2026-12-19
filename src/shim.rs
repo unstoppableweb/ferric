@@ -135,12 +135,16 @@ fn check_request(args: &[OsString], cargo: &Path, env: &[(OsString, OsString)]) 
         }
     }
     let command = command?;
-    if command == "clippy"
-        && (std::env::var_os("CARGO_ALIAS_CLIPPY").is_some() || !resolve::clippy_proxy(cargo)?)
-    {
-        return None;
-    }
     let cwd = std::env::current_dir().ok()?;
+    let home = seed::cargo_home(&cwd, env)?;
+    if command == "clippy" {
+        let (_, path) = env.iter().find(|(key, _)| key == "PATH")?;
+        if env.iter().any(|(key, _)| key == "CARGO_ALIAS_CLIPPY")
+            || !resolve::clippy_proxy(cargo, &home, path)?
+        {
+            return None;
+        }
+    }
     for (_, table) in seed::cargo_configs(&cwd, &cwd, env, true)? {
         if table.contains_key("include")
             || table.get("alias").is_some_and(|aliases| {
@@ -795,6 +799,11 @@ pub fn run_with(
                     }
                     Err(error) => space_unknown(&home, floor, &error),
                 }
+            }
+            if seed_state.check_only && check_request(&args, &real, &env).is_none() {
+                drop(std::mem::take(&mut locks));
+                seed_state.check_only = false;
+                continue;
             }
             if let Some((layout, checked)) = &checked_target {
                 report.target = Some(layout.target.clone());

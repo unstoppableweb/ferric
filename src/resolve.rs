@@ -116,16 +116,12 @@ fn executable(_metadata: &std::fs::Metadata) -> bool {
     true
 }
 
-pub(crate) fn clippy_proxy(cargo: &Path) -> Option<bool> {
+pub(crate) fn clippy_proxy(cargo: &Path, home: &Path, path: &OsStr) -> Option<bool> {
     let metadata = cargo.metadata().ok()?;
-    let home = std::env::var_os("CARGO_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cargo")))?;
     if !same_file(&metadata, &home.join("bin/cargo-clippy")) {
         return None;
     }
-    for dir in std::env::split_paths(&std::env::var_os("PATH")?) {
+    for dir in std::env::split_paths(path) {
         let path = dir.join("cargo-clippy");
         if path.try_exists().ok()? {
             return Some(same_file(&metadata, &path));
