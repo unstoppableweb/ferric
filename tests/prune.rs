@@ -2222,9 +2222,10 @@ fn finish_leftovers_after_the_lock(lab: &Lab) -> Outcome {
     let mut tries = 0;
     loop {
         let mut done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
-        let outcome = done.remove(0).1;
+        let (target, outcome) = done.remove(0);
         let held = matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock"));
         if !held || tries >= 100 {
+            assert_trim_removal_released(&home, &lab.id(&target), &outcome, "finish_leftovers");
             return outcome;
         }
         tries += 1;
@@ -2269,6 +2270,7 @@ fn trim_recovery_leaves_the_copies_while_a_cargo_holds_a_lock() {
             .unwrap();
         lock.lock().unwrap();
         let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+        assert_trim_removal_released(&home, &id, &done[0].1, "finish_leftovers");
         let reason = match &done[0].1 {
             Outcome::Skipped { reason } => reason.clone(),
             other => panic!("{case}: {other:?}"),
@@ -2278,6 +2280,7 @@ fn trim_recovery_leaves_the_copies_while_a_cargo_holds_a_lock() {
         assert!(aside.join("nested/data").is_file(), "{case}");
         assert_eq!(pending_of(&lab, &target), Some(pending), "{case}");
         // With the lock let go, the next pass deletes the copy.
+        lock.unlock().unwrap();
         drop(lock);
         let outcome = finish_leftovers_after_the_lock(&lab);
         assert!(
@@ -4167,6 +4170,7 @@ fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_no_copy_is_left
         .unwrap();
     lock.lock().unwrap();
     let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    assert_trim_removal_released(&home, &id, &done[0].1, "finish_leftovers");
     assert!(
         matches!(&done[0].1, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
         "{:?}",
@@ -4174,6 +4178,7 @@ fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_no_copy_is_left
     );
     assert_eq!(pending_of(&lab, &target), Some(pending));
     // With the lock let go, the next pass clears the record.
+    lock.unlock().unwrap();
     drop(lock);
     let outcome = finish_leftovers_after_the_lock(&lab);
     assert!(matches!(&outcome, Outcome::Done { .. }), "{outcome:?}");
@@ -4273,6 +4278,7 @@ fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_the_parent_is_g
         .unwrap();
     lock.lock().unwrap();
     let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
+    assert_trim_removal_released(&home, &id, &done[0].1, "finish_leftovers");
     assert!(
         matches!(&done[0].1, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
         "{:?}",
@@ -4280,6 +4286,7 @@ fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_the_parent_is_g
     );
     assert_eq!(pending_of(&lab, &target), Some(pending));
     // With the lock let go, the next pass clears the record.
+    lock.unlock().unwrap();
     drop(lock);
     let outcome = finish_leftovers_after_the_lock(&lab);
     assert!(matches!(&outcome, Outcome::Done { .. }), "{outcome:?}");
@@ -4804,13 +4811,14 @@ fn check_busy_recovery(lab: &Lab, target: &Path, message: &str) {
     let id = lab.id(target);
     let unchanged = unchanged_registration(lab, target);
     let pending = pending_of(lab, target).unwrap();
-    let _lock = ferric::lease::try_trim_removal(&home, &id)
+    let lock = ferric::lease::try_trim_removal(&home, &id)
         .unwrap()
         .unwrap();
     let result = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
     assert_eq!(result[0].1, trim_busy(), "{message}");
     assert_eq!(pending_of(lab, target), Some(pending));
     unchanged();
+    lock.unlock().unwrap();
 }
 
 fn check_recovery_clear(lab: &Lab, target: &Path, trimming: bool) {
@@ -9165,11 +9173,11 @@ fn sweep_apply(lab: &Lab, cfg: &Config, plan: &prune::Plan) -> Outcome {
     };
     let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, ferric::events::now_ms, |_| {});
     let outcome = prune::apply_paced(&home, cfg, None, plan, &idle, &mut pacer);
-    assert_trim_removal_released(&home, &plan.id, &outcome);
+    assert_trim_removal_released(&home, &plan.id, &outcome, "sweep_apply");
     outcome
 }
 
-fn assert_trim_removal_released(home: &ferric::home::Home, id: &str, outcome: &Outcome) {
+fn assert_trim_removal_released(home: &ferric::home::Home, id: &str, outcome: &Outcome, op: &str) {
     // A child can hold a copy of the lock descriptor between fork and exec.
     const BOUND: Duration = Duration::from_secs(2);
     const STEP: Duration = Duration::from_millis(20);
@@ -9185,7 +9193,7 @@ fn assert_trim_removal_released(home: &ferric::home::Home, id: &str, outcome: &O
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         assert!(
             !remaining.is_zero(),
-            "sweep_apply: trim lock held at {BOUND:?}; target {id}; path {}; outcome {outcome:?}",
+            "{op}: trim lock held at {BOUND:?}; target {id}; path {}; outcome {outcome:?}",
             home.leases_dir().join(format!("{id}.trim")).display()
         );
         std::thread::sleep(STEP.min(remaining));
