@@ -5039,15 +5039,9 @@ fn clear_pending(
                 Some(ClearFailure::ParentSyncFailed.note(pending))
             } else {
                 crate::fault::pause("prune.before-clear-record");
-                let refused = std::cell::Cell::new(false);
-                match clear_record(home, id, |p| {
-                    let ok = p == pending && absent_in_recorded().is_some();
-                    refused.set(p == pending && !ok);
-                    ok
+                match clear_record(home, id, |record| {
+                    record == pending && absent_in_recorded().is_some()
                 }) {
-                    Ok(None) if refused.get() => {
-                        Some("the worktree or claim absence could not be confirmed".to_owned())
-                    }
                     Ok(note) => note,
                     Err(e) => Some(e.note(pending)),
                 }
@@ -5077,6 +5071,7 @@ fn claim_note(pending: &Pending) -> &'static str {
 }
 
 enum ClearFailure {
+    Unconfirmed,
     LeaseUnavailable,
     LeaseBusy,
     RegistrationUnreadable,
@@ -5093,6 +5088,7 @@ impl ClearFailure {
             "checks it again"
         };
         let note = match self {
+            Self::Unconfirmed => format!("the record update could not be confirmed. {CLEAR_DOC}"),
             Self::LeaseUnavailable => format!(
                 "the lease could not be taken, so a record may remain; recovery {recovery}. \
                  {CLEAR_DOC}"
@@ -5162,9 +5158,9 @@ fn update_bound_record(
     let _lease = crate::lease::try_exclusive_briefly(home, id)
         .map_err(|_| ClearFailure::LeaseUnavailable)?
         .ok_or(ClearFailure::LeaseBusy)?;
-    let before = match target::stored(home, id) {
-        Ok(target::Stored::Entry(entry)) => *entry,
-        Ok(target::Stored::Absent) => return Ok(None),
+    let (before, before_raw) = match target::stored(home, id) {
+        Ok(target::Stored::Entry(entry, raw)) => (*entry, raw),
+        Ok(target::Stored::Absent) => return Err(ClearFailure::Unconfirmed),
         Ok(target::Stored::Unreadable(_)) => return Err(ClearFailure::RegistrationUnreadable),
         Err(_) => {
             return Ok(Some(format!(
@@ -5172,7 +5168,6 @@ fn update_bound_record(
             )));
         }
     };
-    let before_raw = target::read_registry(home, id);
     let mut entry = before.clone();
     let mut matches = |pending: &Pending| matches(&before, pending);
     if entry.pending.as_ref().is_some_and(&mut matches) {
@@ -5218,8 +5213,7 @@ fn update_bound_record(
         for attempt in 0..RECORD_TRIES {
             if attempt > 0 {
                 let raw = target::read_registry(home, id);
-                if raw.is_none()
-                    || raw != before_raw
+                if raw.as_deref() != Some(before_raw.as_slice())
                     || !before.pending.as_ref().is_some_and(&mut matches)
                 {
                     landed = Some(if let Some(err) = saw_new.take() {
@@ -5253,10 +5247,13 @@ fn update_bound_record(
                 }
             }
         }
-        let landed = landed.unwrap_or(match (saw_new, last) {
+        let landed = landed.unwrap_or_else(|| match (saw_new, last) {
             (Some(error), _) => Landed::NotDurable(error),
             (None, Some(failed)) => Landed::Missed(failed.observed, failed.error),
-            (None, None) => Landed::Durable,
+            (None, None) => Landed::Missed(
+                target::Observed::Unreadable("the record write did not run".to_owned()),
+                io::Error::other("no record write was attempted"),
+            ),
         });
         return Ok(match landed {
             Landed::Durable => None,
@@ -5290,7 +5287,7 @@ fn update_bound_record(
             }
         });
     }
-    Ok(None)
+    Err(ClearFailure::Unconfirmed)
 }
 
 const CLAIM_ENTRY: &str = "copy";
@@ -7677,8 +7674,12 @@ fn finish_one(
                     bound
                 });
                 return match result {
-                    Ok(None) if refused.get() => Outcome::Skipped {
-                        reason: "the aside's absence could not be confirmed".to_owned(),
+                    Err(ClearFailure::Unconfirmed) => Outcome::Skipped {
+                        reason: if refused.get() {
+                            "the aside's absence could not be confirmed".to_owned()
+                        } else {
+                            ClearFailure::Unconfirmed.note(pending)
+                        },
                     },
                     Ok(None) => Outcome::Done { bytes: 0 },
                     Ok(Some(error)) => Outcome::Failed { error },
@@ -8441,8 +8442,12 @@ fn finish_one(
             let sync_failure = (errors.is_empty() && deferred == 0)
                 .then(sync_parents)
                 .flatten();
-            if matches!(resolution, Some(ClaimResolution::Replaced)) {
-                errors.push(REPLACED_RECORD.to_owned());
+            match resolution {
+                Some(ClaimResolution::Replaced) => errors.push(REPLACED_RECORD.to_owned()),
+                Some(ClaimResolution::Cleared) => {
+                    errors.push(ClearFailure::Unconfirmed.note(&active_record));
+                }
+                None => {}
             }
             let outcome = if errors.is_empty() && deferred > 0 {
                 Outcome::Deferred {
@@ -8464,8 +8469,6 @@ fn finish_one(
                 } else {
                     Outcome::Failed { error: note }
                 }
-            } else if errors.is_empty() && resolution.is_some() {
-                Outcome::Done { bytes: freed }
             } else if errors.is_empty() {
                 // A test pause point.
                 crate::fault::pause("prune.recovery-record-clear");
@@ -8519,7 +8522,12 @@ fn finish_one(
                         .chain(absent_asides.iter().copied())
                         .collect();
                     if let Some(retained) = retained_trimming(items, ids, &skip_asides) {
-                        let note = if let Some(failed) = sync_parents() {
+                        let sync_error = if crate::fault::active("retained-parent-sync-error") {
+                            Some(io::Error::other("injected parent sync error"))
+                        } else {
+                            sync_parents()
+                        };
+                        let note = if let Some(failed) = sync_error {
                             Some(format!("a directory could not be synced: {failed}"))
                         } else {
                             let (refused, changed) =
@@ -8595,7 +8603,7 @@ fn finish_one(
             } = previous.as_ref()
             else {
                 return Outcome::Skipped {
-                    reason: "a removal claim stays for a person to reconcile".to_owned(),
+                    reason: CLAIM_HOLD_NOTE.to_owned(),
                 };
             };
             let mut work = Work::new(locked_work_limit());
@@ -8629,7 +8637,10 @@ fn finish_one(
             };
             match update_bound_record(home, &entry.id, matches, next) {
                 Ok(None) => Outcome::Skipped {
-                    reason: refused.unwrap_or_else(|| message.to_owned()),
+                    reason: message.to_owned(),
+                },
+                Err(ClearFailure::Unconfirmed) => Outcome::Skipped {
+                    reason: refused.unwrap_or_else(|| ClearFailure::Unconfirmed.note(pending)),
                 },
                 Ok(Some(error)) => Outcome::Failed { error },
                 Err(failure) => Outcome::Failed {

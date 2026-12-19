@@ -304,7 +304,7 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     let id = target_id(&layout.target);
     let (registration_absent, shared) = match stored(home, &id) {
         Ok(Stored::Absent) => (true, None),
-        Ok(Stored::Entry(entry)) if entry.worktree != layout.worktree => {
+        Ok(Stored::Entry(entry, _)) if entry.worktree != layout.worktree => {
             (false, Some(entry.worktree))
         }
         _ => (false, None),
@@ -386,7 +386,7 @@ pub enum Record {
 pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, bool) {
     match stored(home, id) {
         Ok(Stored::Absent) => (0, true),
-        Ok(Stored::Entry(entry)) => (entry.generation, false),
+        Ok(Stored::Entry(entry, _)) => (entry.generation, false),
         Ok(Stored::Unreadable(_)) | Err(_) => (0, false),
     }
 }
@@ -485,7 +485,7 @@ pub fn record(
         return match stored(home, &checked.id)? {
             Stored::Absent if matches!(mode, RecordMode::CreateOnly) => Ok(Record::Deferred(mode)),
             Stored::Absent => Ok(Record::Kept),
-            Stored::Entry(entry) => {
+            Stored::Entry(entry, _) => {
                 bump_use_stamp(home, &checked.id)?;
                 let deferred = if keeps_registration(&mode, &entry) {
                     RecordMode::MarkerOnly
@@ -551,11 +551,11 @@ pub fn record(
                 mode = RecordMode::CreateOnly;
                 None
             }
-            Stored::Entry(entry) if keeps_registration(&mode, &entry) => {
+            Stored::Entry(entry, _) if keeps_registration(&mode, &entry) => {
                 bump_use_stamp(home, &checked.id)?;
                 return Ok(Record::Kept);
             }
-            Stored::Entry(entry) => Some(*entry),
+            Stored::Entry(entry, _) => Some(*entry),
             Stored::Unreadable(why) => return keep_unreadable(home, &checked.id, why),
         };
         let first_seen_ms = previous
@@ -616,7 +616,7 @@ pub fn record(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 crate::fault::pause("target.record-before-conflict-read");
                 match stored(home, &checked.id)? {
-                    Stored::Entry(_) => {
+                    Stored::Entry(_, _) => {
                         bump_use_stamp(home, &checked.id)?;
                         return Ok(Record::Kept);
                     }
@@ -1063,8 +1063,8 @@ pub(crate) fn registry(home: &Home) -> io::Result<crate::fsat::Dir> {
 pub(crate) enum Stored {
     /// No entry (the registry or the file does not exist).
     Absent,
-    /// A readable entry.
-    Entry(Box<Entry>),
+    /// The decoded entry and its original bytes.
+    Entry(Box<Entry>, Vec<u8>),
     /// A file is there, but it can't be read or decoded: a fixed reason (no
     /// system error text, no value from the record).
     Unreadable(&'static str),
@@ -1095,7 +1095,7 @@ pub(crate) fn stored(home: &Home, id: &str) -> io::Result<Stored> {
     Ok(match dir.read_text(name) {
         Ok(None) => Stored::Absent,
         Ok(Some(text)) => match serde_json::from_str::<Entry>(&text) {
-            Ok(entry) => Stored::Entry(Box::new(entry)),
+            Ok(entry) => Stored::Entry(Box::new(entry), text.into_bytes()),
             Err(_) => Stored::Unreadable("the record can't be decoded"),
         },
         Err(_) => Stored::Unreadable("the record can't be read"),
