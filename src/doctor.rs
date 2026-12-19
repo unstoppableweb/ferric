@@ -51,10 +51,12 @@ pub fn checks(home: &Home, cfg: &Config) -> Vec<Check> {
         (Pool::Cold, slots::capacity(&home.pool_dir(Pool::Cold))),
         (Pool::Seed, slots::capacity(&home.pool_dir(Pool::Seed))),
     ];
-    let pools_ok = capacities
-        .iter()
-        .all(|(_, capacity)| capacity.as_ref().is_ok_and(|capacity| *capacity > 0));
-    let pools_detail = capacities
+    let policy = slots::check_format(&home.pool_dir(Pool::Build));
+    let pools_ok = policy.is_ok()
+        && capacities
+            .iter()
+            .all(|(_, capacity)| capacity.as_ref().is_ok_and(|capacity| *capacity > 0));
+    let mut pools_detail = capacities
         .iter()
         .map(|(pool, capacity)| {
             let value = match capacity {
@@ -66,6 +68,11 @@ pub fn checks(home: &Home, cfg: &Config) -> Vec<Check> {
         })
         .collect::<Vec<_>>()
         .join(" ");
+    match policy {
+        Ok(Some(index)) => pools_detail.push_str(&format!(" check_slot={index}")),
+        Err(error) => pools_detail.push_str(&format!(" {error}")),
+        Ok(None) => {}
+    }
     push(
         &mut checks,
         "pools",

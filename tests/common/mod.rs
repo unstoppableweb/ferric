@@ -258,6 +258,12 @@ impl Sandbox {
         Home::at(self.root.join("home"))
     }
 
+    pub fn enable_check_slot(&self) -> bool {
+        let mut setup = self.command(FERRIC);
+        setup.args(["setup", "--check-slot"]);
+        setup.output().unwrap().status.success()
+    }
+
     pub fn log(&self) -> PathBuf {
         self.root.join("log")
     }

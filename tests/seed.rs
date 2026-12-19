@@ -519,6 +519,18 @@ fn a_held_seed_ledger_cannot_stretch_the_seed_wait_past_the_budget() {
 }
 
 #[test]
+fn check_slot_keeps_the_check_lanes_cold_limit() {
+    let repo = repo(1, "");
+    assert!(repo.sb.enable_check_slot());
+    assert_eq!(repo.build(0, &[]).wait(), Some(0));
+    let _seed = hold(&repo.sb, Pool::Seed);
+    assert!(repo.cold_run(0, &["check"], &[]).0);
+    fs::create_dir_all(repo.target(0).join("check/debug/.fingerprint")).unwrap();
+    let _cold = hold(&repo.sb, Pool::Cold);
+    assert_eq!(repo.cargo(0, &["check"], &[]).wait(), Some(0));
+}
+
+#[test]
 fn a_new_check_lane_holds_cold_and_never_waits_on_seed() {
     // With Kache on, `cargo check` builds into `T/check` (Kache's own lane).
     // T is built, T/check is new: the check is classed by T/check, so it
