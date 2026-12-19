@@ -2188,6 +2188,340 @@ while [ ! -e "$HOME/go" ]; do sleep 0.02; done"#,
 }
 
 #[test]
+fn check_slot_probes_waiter_temps_without_removing_them() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    for kind in Pool::ALL {
+        let sb = Sandbox::new(3, "exit 0");
+        let path = sb.pool(kind).join("waiting");
+        let waiting = ferric::fsat::Dir::open_last(&path).unwrap();
+        let (file, name) = waiting.create_temp().unwrap();
+        file.try_lock().unwrap();
+        assert!(!sb.enable_check_slot(), "locked temp in {kind:?}");
+        file.unlock().unwrap();
+        let temp = path.join(&name);
+        let inode = file.metadata().unwrap().ino();
+        file.set_permissions(fs::Permissions::from_mode(0o000))
+            .unwrap();
+        assert!(!sb.enable_check_slot(), "unreadable temp");
+        file.set_permissions(fs::Permissions::from_mode(0o444))
+            .unwrap();
+        assert!(!sb.enable_check_slot(), "read-only temp in {kind:?}");
+        assert_eq!(temp.symlink_metadata().unwrap().ino(), inode);
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let other = sb.root.join("other");
+        fs::hard_link(&temp, &other).unwrap();
+        assert!(!sb.enable_check_slot(), "hard-linked temp");
+        assert_eq!(temp.symlink_metadata().unwrap().ino(), inode);
+        assert_eq!(other.symlink_metadata().unwrap().ino(), inode);
+        fs::remove_file(other).unwrap();
+        let bad = path.join(".tmp.03.0123456789abcdef");
+        fs::write(&bad, "").unwrap();
+        assert!(!sb.enable_check_slot(), "noncanonical temp");
+        fs::remove_file(bad).unwrap();
+        let link = path.join(".tmp.3.0123456789abcdef");
+        std::os::unix::fs::symlink(&temp, &link).unwrap();
+        assert!(!sb.enable_check_slot(), "linked temp");
+        fs::remove_file(link).unwrap();
+        assert!(sb.enable_check_slot(), "idle temp in {kind:?}");
+        assert_eq!(temp.symlink_metadata().unwrap().ino(), inode);
+    }
+}
+
+#[test]
+fn check_slot_refuses_waiter_publication_in_progress() {
+    use std::fs::TryLockError::WouldBlock;
+
+    let sb = Sandbox::new(
+        1,
+        r#"[ "$1" = build ] || exit 1
+touch "$HOME/ready"
+while [ ! -f "$HOME/go" ]; do sleep 0.02; done"#,
+    );
+    let mut first = sb.cargo(&["build"], &[]);
+    let ready = sb.root.join("ready");
+    assert!(wait_until(Duration::from_secs(10), || ready.exists()));
+    let pause = format!(
+        "waiter.before-ledger:{0},acquire.queued:{0},waiter.created:{0},waiter.before-rename:{0}",
+        sb.root.display()
+    );
+    let mut second = sb.cargo(&["build"], &[("FERRIC_TEST_PAUSE", &pause)]);
+    let root = ferric::fsat::Dir::open_last(&sb.pool(Pool::Build)).unwrap();
+    let ledger = root
+        .open_file("ledger.lock".as_ref(), libc::O_RDWR)
+        .unwrap();
+    at_pause(&sb.root, "waiter.before-ledger", || {
+        ledger.try_lock().unwrap()
+    });
+    at_pause(&sb.root, "acquire.queued", || ledger.unlock().unwrap());
+    let assert_shared = |point: &str| {
+        let probe = root
+            .open_file("ledger.lock".as_ref(), libc::O_RDWR)
+            .unwrap();
+        let busy = matches!(probe.try_lock(), Err(WouldBlock));
+        assert!(busy, "expected shared ledger at {point}");
+        probe.try_lock_shared().unwrap();
+        probe.unlock().unwrap();
+    };
+    let mut refused = [false; 2];
+    at_pause(&sb.root, "waiter.created", || {
+        fs::write(sb.root.join("go"), "").unwrap();
+        assert_eq!(first.wait(), Some(0));
+        assert_shared("waiter.created");
+        refused[0] = !sb.enable_check_slot();
+    });
+    at_pause(&sb.root, "waiter.before-rename", || {
+        assert_shared("waiter.before-rename");
+        refused[1] = !sb.enable_check_slot();
+    });
+    assert_eq!(second.wait(), Some(0));
+    assert_eq!(refused, [true, true], "waiter publication in progress");
+    assert_eq!(
+        second.stderr().matches("waiting for a build slot").count(),
+        1
+    );
+    assert!(sb.enable_check_slot());
+}
+
+#[test]
+fn check_slot_uses_the_existing_ledger_only() {
+    let sb = Sandbox::new(3, "exit 0");
+    let path = sb.pool(Pool::Cold).join("ledger.lock");
+    let mut setup = sb
+        .command(FERRIC)
+        .args(["setup", "--check-slot"])
+        .env(
+            "FERRIC_TEST_PAUSE",
+            format!("enable.before-validation:{}", sb.root.display()),
+        )
+        .spawn()
+        .unwrap();
+    at_pause(&sb.root, "enable.before-validation", || {
+        let ledger = fs::File::open(&path).unwrap();
+        assert!(matches!(
+            ledger.try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    });
+    assert!(setup.wait().unwrap().success());
+    let sb = Sandbox::new(3, "exit 0");
+    let path = sb.pool(Pool::Cold).join("ledger.lock");
+    let point = "enable.before-ledger";
+    let mut setup = sb
+        .command(FERRIC)
+        .args(["setup", "--check-slot"])
+        .env(
+            "FERRIC_TEST_PAUSE",
+            format!("{point}:{}", sb.root.display()),
+        )
+        .spawn()
+        .unwrap();
+    at_pause(&sb.root, point, || fs::remove_file(&path).unwrap());
+    assert!(!setup.wait().unwrap().success(), "missing ledger");
+    assert!(!path.try_exists().unwrap(), "ledger must remain absent");
+    assert_eq!(slots::capacity(&sb.pool(Pool::Build)).unwrap(), 3);
+}
+
+#[test]
+fn check_slot_bounds_preflight_without_root_cleanup() {
+    let sb = Sandbox::new(3, "exit 0");
+    let cold = sb.pool(Pool::Cold);
+    let (_, name) = ferric::fsat::Dir::open_last(&cold)
+        .unwrap()
+        .create_temp()
+        .unwrap();
+    let earlier = cold.join(name);
+    let build = sb.pool(Pool::Build);
+    let root = ferric::fsat::Dir::open_last(&build).unwrap();
+    let owner = fs::read(build.join("ledger.owner")).unwrap();
+    let (_, sentinel) = root.create_temp().unwrap();
+    for index in root.names().unwrap().len()..2048 {
+        fs::write(build.join(format!(".tmp.1.{index:016x}")), "").unwrap();
+    }
+    let (_, extra) = root.create_temp().unwrap();
+    assert!(!sb.enable_check_slot(), "root overflow");
+    assert!(earlier.is_file(), "cold temp lost on build refusal");
+    assert!(build.join(&sentinel).exists());
+    assert_eq!(fs::read(build.join("ledger.owner")).unwrap(), owner);
+    root.unlink(&extra).unwrap();
+    root.write_atomic("capacity".as_ref(), format!("{:64}", 3).as_bytes(), false)
+        .unwrap();
+    assert!(!sb.enable_check_slot(), "oversized capacity");
+    root.write_atomic("capacity".as_ref(), b"3", false).unwrap();
+    assert!(build.join(&sentinel).exists());
+    assert!(sb.enable_check_slot(), "exact root limit");
+    assert!(earlier.is_file());
+    assert!(build.join(sentinel).is_file());
+}
+
+#[test]
+fn check_slot_bounds_each_queue_and_the_claim_directory() {
+    let sb = Sandbox::new(3, "exit 0");
+    let space = sb.home().slots_dir().join("space");
+    let waiter = slots::wait_record(&space, &slots::Entry::current("space", "check")).unwrap();
+    assert!(!sb.enable_check_slot(), "published space waiter");
+    drop(waiter);
+    let build = sb.pool(Pool::Build);
+    for path in [
+        space.join("waiting"),
+        build.join("waiting"),
+        build.join("nest"),
+    ] {
+        let (_, sentinel) = ferric::fsat::Dir::open_last(&build)
+            .unwrap()
+            .create_temp()
+            .unwrap();
+        let dir = ferric::fsat::Dir::open_last(&path).unwrap();
+        let name = |index| {
+            if path.ends_with("nest") {
+                format!("0-1-{index}")
+            } else {
+                format!("{index}")
+            }
+        };
+        for index in 1..=2049 {
+            fs::write(path.join(name(index)), "").unwrap();
+        }
+        assert!(!sb.enable_check_slot(), "queue overflow: {path:?}");
+        assert!(build.join(&sentinel).exists());
+        dir.unlink(name(2049).as_ref()).unwrap();
+        assert!(sb.enable_check_slot(), "exact queue limit: {path:?}");
+    }
+    assert!(!space.join("ledger.lock").exists());
+}
+
+#[test]
+fn check_slot_bounds_config_across_directories_and_follows_dotfiles() {
+    let sb = Sandbox::new(3, "exit 0");
+    let cwd = sb.root.join("ws");
+    let local = cwd.join(".cargo");
+    let home = sb.root.join("dotfiles");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&home).unwrap();
+    let env = [("CARGO_HOME".into(), home.clone().into_os_string())];
+    let compiler = || ferric::seed::cargo_rustc(&cwd, &env);
+    let config = "[build]\nrustc='proxy'\n";
+    fs::write(sb.root.join("config"), config).unwrap();
+    std::os::unix::fs::symlink("../config", home.join("config.toml")).unwrap();
+    let remaining = (1 << 20) - config.len();
+    fs::write(local.join("config.toml"), "invalid").unwrap();
+    fs::write(local.join("config"), " ".repeat(remaining)).unwrap();
+    assert_eq!(compiler(), Some("proxy".into()));
+    fs::write(local.join("config"), " ".repeat(remaining + 1)).unwrap();
+    assert_eq!(compiler(), None, "combined config limit");
+    fs::rename(&local, cwd.join("saved")).unwrap();
+    fs::write(&local, "").unwrap();
+    assert_eq!(compiler(), None, "invalid config parent");
+}
+
+#[test]
+fn check_slot_rejects_config_growth_and_includes() {
+    for grow in [false, true] {
+        let sb = Sandbox::new(3, "exit 0");
+        assert!(sb.enable_check_slot());
+        let dir = sb.root.join("ws/.cargo");
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("config.toml");
+        let text = if grow { "" } else { "include = ['extra.toml']" };
+        fs::write(&config, text).unwrap();
+        fs::write(dir.join("extra.toml"), "").unwrap();
+        let point = "space.before-recheck";
+        let pause = format!("config.before-read:{0},{point}:{0}", sb.root.display());
+        let mut check = sb.cargo(
+            &["check"],
+            &[
+                ("FERRIC_TEST_PAUSE", &pause),
+                ("CARGO_TARGET_DIR", "target"),
+            ],
+        );
+        at_pause(&sb.root, "config.before-read", || {
+            if grow {
+                fs::write(config, " ".repeat((1 << 20) + 1)).unwrap();
+            }
+        });
+        at_pause(&sb.root, point, || {
+            let report = slots::usage(&sb.pool(Pool::Build)).unwrap();
+            assert!(report.held[0].slot < 3, "config must use a general slot");
+        });
+        assert_eq!(check.wait(), Some(0));
+    }
+}
+
+#[test]
+fn check_slot_releases_the_lease_when_config_becomes_a_fifo() {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let sb = Sandbox::new(
+        3,
+        r#"case "$1" in
+build) echo build >> "$LOG"
+    while [ ! -e "$HOME/go" ]; do sleep 0.02; done ;;
+check) echo check >> "$LOG" ;;
+*) exit 1 ;;
+esac"#,
+    );
+    assert!(sb.enable_check_slot());
+    let mut builds = Vec::new();
+    for _ in 0..3 {
+        let mut cmd = sb.command(sb.home().shim_path());
+        cmd.current_dir(&sb.root).arg("build");
+        builds.push(common::Supervised::spawn(cmd));
+    }
+    assert!(wait_until(Duration::from_secs(10), || sb.log_lines().len() == 3));
+    fs::create_dir(sb.root.join("ws/.git")).unwrap();
+    let id = ferric::target::target_id(&sb.root.join("ws/target"));
+    let point = "space.before-recheck";
+    let pause = format!("{point}:{0},acquire.queued:{0}", sb.root.display());
+    let env = [
+        ("FERRIC_TEST_PAUSE", pause.as_str()),
+        ("CARGO_TARGET_DIR", "target"),
+    ];
+    let mut check = sb.cargo(&["check"], &env);
+    let config = sb.root.join(".cargo/config");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    at_pause(&sb.root, point, || {
+        assert!(
+            ferric::lease::try_exclusive(&sb.home(), &id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&config)
+                .status()
+                .unwrap()
+                .success()
+        );
+    });
+    let reached = sb.root.join("acquire.queued.reached");
+    let queued = wait_until(Duration::from_secs(8), || {
+        reached.exists() || check.exited().is_some()
+    }) && reached.exists();
+    if !queued {
+        let pipe = sb.root.join("blocked-config");
+        fs::rename(&config, &pipe).unwrap();
+        let mut rescue = fs::File::options();
+        rescue.read(true).write(true).custom_flags(libc::O_NONBLOCK);
+        drop(rescue.open(pipe).unwrap());
+    }
+    let free = ferric::lease::try_exclusive(&sb.home(), &id)
+        .unwrap()
+        .is_some();
+    let report = slots::read_only(&sb.pool(Pool::Build));
+    fs::write(sb.root.join("acquire.queued.go"), "").unwrap();
+    fs::write(sb.root.join("go"), "").unwrap();
+    for build in &mut builds {
+        assert_eq!(build.wait(), Some(0));
+    }
+    assert_eq!(check.wait(), Some(0), "{}", check.stderr());
+    assert!(queued, "FIFO must send the check to the general queue");
+    assert!(free);
+    assert_eq!(report.slots[3].state, ferric::lease::ProbeState::Free);
+    assert_eq!(sb.log_lines(), ["build", "build", "build", "check"]);
+}
+
+#[test]
 fn check_slot_probes_retained_files_on_enable() {
     let sb = Sandbox::new(4, "exit 0");
     let pool = sb.pool(Pool::Build);

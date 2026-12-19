@@ -620,6 +620,9 @@ pub(crate) fn cargo_configs(
     env: &[(OsString, OsString)],
     local: bool,
 ) -> Option<Vec<(PathBuf, toml::Table)>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     // A relative `CARGO_HOME` is the process's: relative to where cargo was
     // invoked (`cwd`), never to where its config search starts (`origin`,
     // which `-C` or `install --path` moves).
@@ -635,16 +638,30 @@ pub(crate) fn cargo_configs(
         dirs.push(home);
     }
     let mut configs = Vec::new();
+    let mut remaining = 1_usize << 20;
     for dir in dirs {
-        let text = ["config", "config.toml"]
-            .iter()
-            .find_map(|name| match std::fs::read_to_string(dir.join(name)) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                read => Some(read),
-            });
-        let Some(text) = text else { continue };
-        let table: toml::Table = toml::from_str(&text.ok()?).ok()?;
-        configs.push((dir, table));
+        for name in ["config", "config.toml"] {
+            let file = match std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(dir.join(name))
+            {
+                Ok(file) => file,
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => continue,
+                Err(_) => return None,
+            };
+            if !file.metadata().ok()?.is_file() {
+                return None;
+            }
+            crate::fault::pause("config.before-read");
+            let mut text = String::new();
+            file.take(remaining as u64 + 1)
+                .read_to_string(&mut text)
+                .ok()?;
+            remaining = remaining.checked_sub(text.len())?;
+            configs.push((dir, toml::from_str(&text).ok()?));
+            break;
+        }
     }
     Some(configs)
 }
