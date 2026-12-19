@@ -173,8 +173,10 @@ This is admission policy, not a sandbox. Only literal `check` and
 `clippy` qualify. Clippy needs the same proxy as Cargo in both
 Cargo home and PATH. Allowed options are `+toolchain`, quiet or
 up to two verbose flags, color, locked, offline, frozen and `--lib`.
-Only Clippy accepts `-- -D warnings`. Aliases, included or unreadable
-config, other flags and uncertain resolution use general slots.
+Only Clippy accepts `-- -D warnings`. Aliases, other flags and uncertain
+resolution use general slots. So do includes, unreadable Cargo config,
+nonregular files and config files that exceed 1 MiB in total.
+Links to regular config files work.
 
 If an older ferric still runs during an upgrade, ferric reads pids from its plain JSON records from before the ledger. A record with no build ancestor is not a match. The build waits for that slot as usual. A record with an ancestor pid is unknown because ferric cannot verify its holder. An unreadable record is also unknown.
 ferric does not count claims from older nested builds. A pool can briefly admit one extra build under a lender. ferric refuses a pool with a newer `format` marker than it supports. It never rewrites it.

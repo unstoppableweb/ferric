@@ -772,24 +772,75 @@ fn canonical_claim(name: &str) -> Option<(usize, u32, u64)> {
 ///
 /// The directory or files cannot be created, or the ledger can't be taken.
 pub fn ensure_pool(dir: &Path, capacity: usize) -> io::Result<()> {
-    resize(dir, capacity, false)
+    resize(dir, capacity)
 }
 
 pub(crate) fn enable_check_slot(home: &crate::home::Home) -> io::Result<()> {
-    for kind in [Pool::Cold, Pool::Seed] {
+    for kind in Pool::ALL {
+        if kind == Pool::Build {
+            require_idle_waiters(&census_pool(&home.slots_dir().join("space"))?)?;
+        }
         let dir = home.pool_dir(kind);
         let pool = pool(&dir)?;
-        pool.open_file(OsStr::new("ledger.lock"), libc::O_RDWR)?;
         check_filesystem(&dir)?;
-        let _ledger = Ledger::exclusive_within(&dir, Duration::ZERO)?;
+        crate::fault::pause("enable.before-ledger");
+        let _ledger = existing_ledger(&pool, true)?;
+        crate::fault::pause("enable.before-validation");
         require_idle_pool(&pool, kind)?;
+        if kind == Pool::Build {
+            pool.write_atomic(OsStr::new("format"), b"3", true)?;
+            for slot in 0..=CHECK_SLOT {
+                pool.open_file(&slot_name(slot), libc::O_RDWR | libc::O_CREAT)?;
+            }
+            write_capacity(&pool, CHECK_SLOT + 1, CHECK_SLOT + 1)?;
+        }
     }
-    if read_only_wait_queue(&home.slots_dir().join("space")).state != ProbeState::Free {
+    Ok(())
+}
+
+fn canonical_pid(text: &str) -> bool {
+    text.parse::<u32>()
+        .is_ok_and(|pid| pid > 0 && pid.to_string() == text)
+}
+
+fn canonical_temp(text: &str) -> bool {
+    let Some((pid, suffix)) = text
+        .strip_prefix(".tmp.")
+        .and_then(|name| name.split_once('.'))
+    else {
+        return false;
+    };
+    canonical_pid(pid)
+        && suffix.len() == 16
+        && suffix
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn require_unlocked(dir: &Dir, name: &OsStr) -> io::Result<()> {
+    let file = dir.open_file(name, libc::O_RDWR)?;
+    if !try_probe(&file, true)? {
         return Err(io::Error::other("drain all pools and wait queues first"));
     }
-    let build = home.pool_dir(Pool::Build);
-    pool(&build)?.open_file(OsStr::new("ledger.lock"), libc::O_RDWR)?;
-    resize(&build, CHECK_SLOT + 1, true)
+    file.unlock()
+}
+
+fn require_idle_waiters(pool: &Dir) -> io::Result<()> {
+    let waiting = pool.child_owned(OsStr::new("waiting"))?;
+    let (entries, overflow) = waiting.entries_limited(READ_ONLY_MAX_DIR_ENTRIES)?;
+    if overflow {
+        return Err(io::Error::other("too many waiter files"));
+    }
+    for (name, _) in entries {
+        if !name
+            .to_str()
+            .is_some_and(|text| canonical_pid(text) || canonical_temp(text))
+        {
+            return Err(io::Error::other("unknown waiter file"));
+        }
+        require_unlocked(&waiting, &name)?;
+    }
+    Ok(())
 }
 
 fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
@@ -803,9 +854,13 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
         ))
     };
     let number = |name: &str| {
-        pool.read_text(OsStr::new(name))?
-            .and_then(|text| text.trim().parse::<usize>().ok())
-            .ok_or_else(invalid)
+        let file = pool.open_file(OsStr::new(name), libc::O_RDONLY)?;
+        let mut text = String::new();
+        file.take(33).read_to_string(&mut text)?;
+        if text.len() > 32 {
+            return Err(invalid());
+        }
+        text.trim().parse::<usize>().map_err(|_| invalid())
     };
     let format = number("format")?;
     let capacity = number("capacity")?;
@@ -817,18 +872,19 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
         return Err(invalid());
     }
     let mut present = 0;
+    let mut stale = Vec::new();
     let nest = pool.child_owned(OsStr::new("nest"))?;
-    let waiting = pool.child_owned(OsStr::new("waiting"))?;
-    for (area, dir) in [("pool", pool), ("nest", &nest), ("waiting", &waiting)] {
+    for (area, dir) in [("pool", pool), ("nest", &nest)] {
         let (entries, overflow) = dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES)?;
         if overflow {
             return Err(invalid());
         }
-        for (name, _) in entries {
+        for (name, ino) in entries {
             let text = name.to_str().ok_or_else(invalid)?;
             match (area, text) {
                 ("pool", "format" | "capacity" | "high_water" | "nest" | "waiting")
                 | ("pool", "ledger.lock" | "ledger.owner") => continue,
+                ("pool", _) if canonical_temp(text) => stale.push((name.clone(), ino)),
                 ("pool", _) => {
                     let slot = canonical_slot(text)
                         .filter(|slot| *slot < READ_ONLY_MAX_SLOTS)
@@ -838,23 +894,28 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
                 ("nest", _)
                     if canonical_claim(text)
                         .is_some_and(|(slot, _, _)| slot < READ_ONLY_MAX_SLOTS) => {}
-                ("waiting", _) if text.parse::<u32>().is_ok_and(|pid| pid.to_string() == text) => {}
                 _ => return Err(invalid()),
             }
-            let file = dir.open_file(&name, libc::O_RDWR)?;
-            if !try_probe(&file, true)? {
-                return Err(invalid());
-            }
-            file.unlock()?;
+            require_unlocked(dir, &name)?;
         }
     }
     if present != high {
         return Err(invalid());
     }
+    require_idle_waiters(pool)?;
+    for (name, ino) in stale {
+        if !pool
+            .stat(&name)?
+            .is_some_and(|stat| stat.is_file && stat.ids.1 == ino)
+        {
+            return Err(invalid());
+        }
+        pool.unlink(&name)?;
+    }
     Ok(())
 }
 
-fn resize(dir: &Path, capacity: usize, enable: bool) -> io::Result<()> {
+fn resize(dir: &Path, capacity: usize) -> io::Result<()> {
     // Only the pool's own directories: its parent must already exist, so a
     // stray `FERRIC_HOME` never gets created along with its ancestors.
     let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
@@ -868,14 +929,10 @@ fn resize(dir: &Path, capacity: usize, enable: bool) -> io::Result<()> {
     check_filesystem(dir)?;
     let _ledger = Ledger::exclusive(dir)?;
     let reserved = check_format(dir)?.is_some();
-    if (reserved || enable) && capacity > CHECK_SLOT + 1 {
+    if reserved && capacity > CHECK_SLOT + 1 {
         return Err(io::Error::other(
             "the check pool supports at most four slots",
         ));
-    }
-    if enable {
-        require_idle_pool(&pool, Pool::Build)?;
-        pool.write_atomic(OsStr::new("format"), b"3", true)?;
     }
     pool.make_child(OsStr::new("waiting"))?;
     pool.make_child(OsStr::new("nest"))?;
@@ -899,11 +956,9 @@ fn resize(dir: &Path, capacity: usize, enable: bool) -> io::Result<()> {
             break;
         }
     }
-    write_number(dir, "high_water", high.max(capacity))?;
-    crate::fault::pause("resize.between-highwater-and-capacity");
-    write_number(dir, "capacity", capacity)?;
-    if !reserved && !enable {
-        write_text(dir, "format", FORMAT)?;
+    write_capacity(&pool, high.max(capacity), capacity)?;
+    if !reserved {
+        pool.write_atomic(OsStr::new("format"), FORMAT.as_bytes(), false)?;
     }
     Ok(())
 }
@@ -943,13 +998,14 @@ pub(crate) fn check_format(dir: &Path) -> io::Result<Option<usize>> {
     Ok((found == 3).then_some(CHECK_SLOT))
 }
 
-/// Writes `value` to `dir/name` atomically (temp file + rename).
-fn write_number(dir: &Path, name: &str, value: usize) -> io::Result<()> {
-    write_text(dir, name, &value.to_string())
-}
-
-fn write_text(dir: &Path, name: &str, value: &str) -> io::Result<()> {
-    pool(dir)?.write_atomic(OsStr::new(name), value.as_bytes(), false)
+fn write_capacity(pool: &Dir, high: usize, capacity: usize) -> io::Result<()> {
+    pool.write_atomic(OsStr::new("high_water"), high.to_string().as_bytes(), false)?;
+    crate::fault::pause("resize.between-highwater-and-capacity");
+    pool.write_atomic(
+        OsStr::new("capacity"),
+        capacity.to_string().as_bytes(),
+        false,
+    )
 }
 
 /// The pool's capacity, read from `dir/capacity`.
@@ -1531,8 +1587,10 @@ pub fn acquire_blocking(
         }
         if !notified {
             on_wait(capacity(dir)?);
-            waiter = wait_record(dir, entry).ok();
             notified = true;
+        }
+        if waiter.is_none() {
+            waiter = wait_record(dir, entry).ok();
         }
         let pause = deadline.map_or(Duration::from_millis(200), |limit| {
             Duration::from_millis(200).min(limit.saturating_duration_since(Instant::now()))
@@ -1560,17 +1618,25 @@ impl Drop for Waiter {
 }
 
 /// Records `entry` as waiting in `dir/waiting/<pid>` until the [`Waiter`]
-/// is dropped (locked as `.<pid>` before the rename, as fleet does). Waiter
-/// records are for display only; no admission decision reads them.
+/// is dropped. Slot waiters hold the ledger shared from temporary file
+/// creation through publication. The space queue has no ledger.
 ///
 /// # Errors
 ///
 /// The record cannot be created.
 pub fn wait_record(dir: &Path, entry: &Entry) -> io::Result<Waiter> {
-    let waiting = pool(dir)?.make_child(OsStr::new("waiting"))?;
+    let pool = pool(dir)?;
+    let _ledger = if dir.ends_with("space") {
+        None
+    } else {
+        crate::fault::pause("waiter.before-ledger");
+        Some(existing_ledger(&pool, false)?)
+    };
+    let waiting = pool.make_child(OsStr::new("waiting"))?;
     // A new file (`O_EXCL`), never one already there: a planted entry
     // can't carry the record anywhere else.
     let (file, temporary) = waiting.create_temp()?;
+    crate::fault::pause("waiter.created");
     if !try_probe(&file, true)? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
@@ -1578,7 +1644,10 @@ pub fn wait_record(dir: &Path, entry: &Entry) -> io::Result<Waiter> {
         ));
     }
     let name = std::ffi::OsString::from(entry.pid.to_string());
-    let result = write_record(&file, entry).and_then(|()| waiting.rename(&temporary, &name));
+    let result = write_record(&file, entry).and_then(|()| {
+        crate::fault::pause("waiter.before-rename");
+        waiting.rename(&temporary, &name)
+    });
     if let Err(error) = result {
         let _ = waiting.unlink(&temporary);
         return Err(error);
@@ -1994,23 +2063,40 @@ fn probe_lock_file(dir: &Dir, name: &OsStr) -> Option<FileProbe> {
     })
 }
 
-/// Non-tracing shared ledger guard for the read-only census: releases the
+/// Ledger guard without housekeeping or publication: releases the
 /// lock, closes the file, and then restores the signal mask.
-struct ReadOnlyLedger {
+struct ExistingLedger {
     file: File,
     _mask: JobControlMask,
 }
 
-impl Drop for ReadOnlyLedger {
+impl Drop for ExistingLedger {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
 }
 
+fn existing_ledger(pool: &Dir, exclusive: bool) -> io::Result<ExistingLedger> {
+    let mask = block_job_control_guard()?;
+    let flags = if exclusive {
+        libc::O_RDWR
+    } else {
+        libc::O_RDONLY
+    };
+    let file = pool.open_file(OsStr::new("ledger.lock"), flags)?;
+    if !try_probe(&file, exclusive)? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "pool ledger is busy",
+        ));
+    }
+    Ok(ExistingLedger { file, _mask: mask })
+}
+
 fn shared_ledger_readonly(
     pool_dir: &Dir,
     wait: Duration,
-) -> (ProbeState, Option<ReadOnlyLedger>, Option<String>) {
+) -> (ProbeState, Option<ExistingLedger>, Option<String>) {
     let mask = match block_job_control_guard() {
         Ok(mask) => mask,
         Err(error) => {
@@ -2038,7 +2124,7 @@ fn shared_ledger_readonly(
             Ok(()) => {
                 return (
                     ProbeState::Free,
-                    Some(ReadOnlyLedger { file, _mask: mask }),
+                    Some(ExistingLedger { file, _mask: mask }),
                     None,
                 );
             }

@@ -1931,6 +1931,7 @@ fn acquire(
         let entry = slots::Entry::current(pool.name(), command);
         let nest = (pool == Pool::Build).then_some((ancestry, cap));
         let mut waiter = None;
+        let mut notified = false;
         // A seeded build waits for `seed` holding nothing, within the rest
         // of the admission's seed budget.
         // A pre-warm's `seed` wait counts too: it holds `cold` meanwhile.
@@ -2037,7 +2038,7 @@ fn acquire(
                             pool.name()
                         )));
                     }
-                    if waiter.is_none() {
+                    if !notified {
                         say(format_args!(
                             "waiting for a {} slot ({capacity} in use)",
                             pool.name()
@@ -2047,7 +2048,14 @@ fn acquire(
                             "slot.wait",
                             serde_json::json!({ "pool": pool.name(), "capacity": capacity, "command": command, "class": class.name() }),
                         );
-                        waiter = Some(slots::wait_record(&dir, &entry).ok());
+                        notified = true;
+                    }
+                    if waiter.is_none() {
+                        let started = std::time::Instant::now();
+                        waiter = slots::wait_record(&dir, &entry).ok();
+                        if budgeted {
+                            seed.budget.charge(started);
+                        }
                         // Debug builds only: the build is queued, past its
                         // nesting decision, inside this loop.
                         crate::fault::pause("acquire.queued");
