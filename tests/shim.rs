@@ -2207,6 +2207,32 @@ fn check_slot_probes_retained_files_on_enable() {
 }
 
 #[test]
+fn check_slot_probes_active_and_surplus_cold_and_seed_slots() {
+    for kind in [Pool::Cold, Pool::Seed] {
+        let sb = Sandbox::new(3, "exit 0");
+        let pool = sb.pool(kind);
+        slots::ensure_pool(&pool, 2).unwrap();
+        slots::ensure_pool(&pool, 1).unwrap();
+        let dir = ferric::fsat::Dir::open_last(&pool).unwrap();
+        let build = sb.pool(Pool::Build);
+        for name in ["slot-0", "slot-1"] {
+            let file = dir.open_file(name.as_ref(), libc::O_RDWR).unwrap();
+            file.try_lock().unwrap();
+            assert!(!sb.enable_check_slot(), "{kind:?} holds {name}");
+            assert_eq!(slots::usage(&build).unwrap().check_slot, None);
+            file.unlock().unwrap();
+        }
+        assert!(sb.enable_check_slot(), "idle {kind:?} surplus slot");
+        assert_eq!(slots::usage(&build).unwrap().check_slot, Some(3));
+        assert_eq!(slots::capacity(&pool).unwrap(), 1);
+        assert_eq!(
+            slots::read_only(&pool).state,
+            ferric::lease::ProbeState::Unknown
+        );
+    }
+}
+
+#[test]
 fn check_slot_resumes_with_the_marker_and_three_slots() {
     let sb = Sandbox::new(3, "exit 0");
     let pool = sb.pool(Pool::Build);

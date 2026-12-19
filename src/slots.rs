@@ -62,6 +62,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::fsat::Dir;
+use crate::home::Pool;
 use crate::lease::ProbeState;
 
 /// The default pool format.
@@ -775,12 +776,15 @@ pub fn ensure_pool(dir: &Path, capacity: usize) -> io::Result<()> {
 }
 
 pub(crate) fn enable_check_slot(home: &crate::home::Home) -> io::Result<()> {
-    use crate::home::Pool;
-    if [Pool::Cold, Pool::Seed]
-        .iter()
-        .any(|&pool| read_only(&home.pool_dir(pool)).state != ProbeState::Free)
-        || read_only_wait_queue(&home.slots_dir().join("space")).state != ProbeState::Free
-    {
+    for kind in [Pool::Cold, Pool::Seed] {
+        let dir = home.pool_dir(kind);
+        let pool = pool(&dir)?;
+        pool.open_file(OsStr::new("ledger.lock"), libc::O_RDWR)?;
+        check_filesystem(&dir)?;
+        let _ledger = Ledger::exclusive_within(&dir, Duration::ZERO)?;
+        require_idle_pool(&pool, kind)?;
+    }
+    if read_only_wait_queue(&home.slots_dir().join("space")).state != ProbeState::Free {
         return Err(io::Error::other("drain all pools and wait queues first"));
     }
     let build = home.pool_dir(Pool::Build);
@@ -788,8 +792,16 @@ pub(crate) fn enable_check_slot(home: &crate::home::Home) -> io::Result<()> {
     resize(&build, CHECK_SLOT + 1, true)
 }
 
-fn require_idle_build(pool: &Dir) -> io::Result<()> {
-    let invalid = || io::Error::other("need an idle Build pool of 1 to 4 slots");
+fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
+    let (max_format, max_capacity) = match kind {
+        Pool::Build => (3, CHECK_SLOT + 1),
+        Pool::Cold | Pool::Seed => (2, READ_ONLY_MAX_SLOTS),
+    };
+    let invalid = || {
+        io::Error::other(format!(
+            "need an idle {kind:?} pool of 1 to {max_capacity} slots"
+        ))
+    };
     let number = |name: &str| {
         pool.read_text(OsStr::new(name))?
             .and_then(|text| text.trim().parse::<usize>().ok())
@@ -798,8 +810,8 @@ fn require_idle_build(pool: &Dir) -> io::Result<()> {
     let format = number("format")?;
     let capacity = number("capacity")?;
     let high = number("high_water")?;
-    if !matches!(format, 2 | 3)
-        || !(1..=4).contains(&capacity)
+    if !(2..=max_format).contains(&format)
+        || !(1..=max_capacity).contains(&capacity)
         || !(capacity..=READ_ONLY_MAX_SLOTS).contains(&high)
     {
         return Err(invalid());
@@ -807,17 +819,17 @@ fn require_idle_build(pool: &Dir) -> io::Result<()> {
     let mut present = 0;
     let nest = pool.child_owned(OsStr::new("nest"))?;
     let waiting = pool.child_owned(OsStr::new("waiting"))?;
-    for (kind, dir) in [("build", pool), ("nest", &nest), ("waiting", &waiting)] {
+    for (area, dir) in [("pool", pool), ("nest", &nest), ("waiting", &waiting)] {
         let (entries, overflow) = dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES)?;
         if overflow {
             return Err(invalid());
         }
         for (name, _) in entries {
             let text = name.to_str().ok_or_else(invalid)?;
-            match (kind, text) {
-                ("build", "format" | "capacity" | "high_water" | "nest" | "waiting")
-                | ("build", "ledger.lock" | "ledger.owner") => continue,
-                ("build", _) => {
+            match (area, text) {
+                ("pool", "format" | "capacity" | "high_water" | "nest" | "waiting")
+                | ("pool", "ledger.lock" | "ledger.owner") => continue,
+                ("pool", _) => {
                     let slot = canonical_slot(text)
                         .filter(|slot| *slot < READ_ONLY_MAX_SLOTS)
                         .ok_or_else(invalid)?;
@@ -862,7 +874,7 @@ fn resize(dir: &Path, capacity: usize, enable: bool) -> io::Result<()> {
         ));
     }
     if enable {
-        require_idle_build(&pool)?;
+        require_idle_pool(&pool, Pool::Build)?;
         pool.write_atomic(OsStr::new("format"), b"3", true)?;
     }
     pool.make_child(OsStr::new("waiting"))?;
