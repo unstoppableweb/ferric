@@ -1670,19 +1670,25 @@ pub fn wait_record(dir: &Path, entry: &Entry) -> io::Result<Waiter> {
     // can't carry the record anywhere else.
     let (file, temporary) = waiting.create_temp()?;
     crate::fault::pause("waiter.created");
-    if !try_probe(&file, true)? {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "waiter record is already locked",
-        ));
-    }
     let name = std::ffi::OsString::from(entry.pid.to_string());
-    let result = write_record(&file, entry).and_then(|()| {
+    let result = try_probe(&file, true).and_then(|locked| {
+        if !locked {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "waiter record is already locked",
+            ));
+        }
+        write_record(&file, entry)?;
         crate::fault::pause("waiter.before-rename");
         waiting.rename(&temporary, &name)
     });
     if let Err(error) = result {
-        let _ = waiting.unlink(&temporary);
+        if let Ok(created) = crate::fsat::file_stat(&file)
+            && let Ok(Some(current)) = waiting.stat(&temporary)
+            && current.ids == created.ids
+        {
+            let _ = waiting.unlink(&temporary);
+        }
         return Err(error);
     }
     Ok(Waiter {
@@ -2042,9 +2048,9 @@ struct FileProbe {
 }
 
 /// Probes one existing lock file read-only with a shared non-blocking `flock`.
-/// Returns `None` when the file is absent (`NotFound`). Masks job-control stops
-/// before opening so the file closes before the signal mask is restored.
-fn probe_lock_file(dir: &Dir, name: &OsStr) -> Option<FileProbe> {
+/// Returns `None` if absent or the listed inode cannot be confirmed. Masks
+/// job-control stops so the file closes before the signal mask is restored.
+fn probe_lock_file(dir: &Dir, name: &OsStr, listed: Option<u64>) -> Option<FileProbe> {
     let _mask = match block_job_control_guard() {
         Ok(mask) => mask,
         Err(error) => {
@@ -2068,6 +2074,11 @@ fn probe_lock_file(dir: &Dir, name: &OsStr) -> Option<FileProbe> {
             });
         }
     };
+    if let Some(ino) = listed
+        && crate::fsat::file_stat(&file).ok()?.ids.1 != ino
+    {
+        return None;
+    }
     #[cfg(debug_assertions)]
     crate::fault::trace(&format!("census.probe {name:?}"));
     Some(match try_probe(&file, false) {
@@ -2391,12 +2402,13 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
     }
     for slot in 0..bound {
         let draining = capacity.is_some_and(|cap| slot >= cap);
-        let probed = probe_lock_file(&pool_dir, &slot_name(slot)).unwrap_or_else(|| FileProbe {
-            state: ProbeState::NoRecord,
-            record_state: None,
-            record: None,
-            detail: Some("slot file does not exist".to_owned()),
-        });
+        let probed =
+            probe_lock_file(&pool_dir, &slot_name(slot), None).unwrap_or_else(|| FileProbe {
+                state: ProbeState::NoRecord,
+                record_state: None,
+                record: None,
+                detail: Some("slot file does not exist".to_owned()),
+            });
         slots.push(ReadOnlySlot {
             slot,
             state: probed.state,
@@ -2410,10 +2422,9 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
     let mut claims = Vec::new();
     match sub(&pool_dir, "nest") {
         Ok(Some(nest_dir)) => match nest_dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES) {
-            Ok((entries, false)) => {
-                let mut names: Vec<_> = entries.into_iter().map(|(n, _)| n).collect();
-                names.sort();
-                for name in names {
+            Ok((mut entries, false)) => {
+                entries.sort();
+                for (name, ino) in entries {
                     let Some((slot, _, _)) = name
                         .to_str()
                         .and_then(canonical_claim)
@@ -2423,7 +2434,7 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
                         continue;
                     };
                     crate::fault::pause("census.nest-probe");
-                    if let Some(probed) = probe_lock_file(&nest_dir, &name) {
+                    if let Some(probed) = probe_lock_file(&nest_dir, &name, Some(ino)) {
                         claims.push(ReadOnlyClaim {
                             slot,
                             name: name.to_string_lossy().into_owned(),
@@ -2431,6 +2442,10 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
                             record_state: probed.record_state,
                             record: probed.record,
                             detail: probed.detail,
+                        });
+                    } else {
+                        unknown_detail.get_or_insert_with(|| {
+                            "claim changed or vanished during probe".to_owned()
                         });
                     }
                 }
@@ -2525,7 +2540,7 @@ fn probe_waiters(pool_dir: &Dir) -> (Vec<ReadOnlyWaiter>, bool, Option<String>) 
             Ok((mut entries, false)) => {
                 let mut detail = None;
                 entries.sort();
-                for (name, _) in entries {
+                for (name, ino) in entries {
                     if !name.to_str().is_some_and(canonical_pid) {
                         let reason = if name.to_str().is_some_and(canonical_temp) {
                             "waiter publication temporary present"
@@ -2535,13 +2550,18 @@ fn probe_waiters(pool_dir: &Dir) -> (Vec<ReadOnlyWaiter>, bool, Option<String>) 
                         detail.get_or_insert_with(|| reason.to_owned());
                         continue;
                     }
-                    if let Some(probed) = probe_lock_file(&waiting_dir, &name) {
+                    crate::fault::pause("census.waiter-probe");
+                    if let Some(probed) = probe_lock_file(&waiting_dir, &name, Some(ino)) {
                         waiters.push(ReadOnlyWaiter {
                             name: name.to_string_lossy().into_owned(),
                             state: probed.state,
                             record_state: probed.record_state,
                             record: probed.record,
                             detail: probed.detail,
+                        });
+                    } else {
+                        detail.get_or_insert_with(|| {
+                            "waiter changed or vanished during probe".to_owned()
                         });
                     }
                 }

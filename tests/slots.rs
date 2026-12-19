@@ -77,6 +77,11 @@ fn child_process() {
             let _waiter = slots::wait_record(&dir, &entry).unwrap();
             ferric::fault::pause("waiter.published");
         }
+        #[cfg(debug_assertions)]
+        "blocked-publish" => {
+            let error = slots::wait_record(&dir, &entry).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        }
         "census" => {
             use ferric::lease::ProbeState::Free;
 
@@ -1668,6 +1673,140 @@ fn census_checks_waiter_names_and_publication_temps() {
 }
 
 #[cfg(debug_assertions)]
+fn check_changed_record(pool: &str, kind: &str, replace: bool) {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let (path, waiting) = census_queue(home, pool);
+    let (dir, name, point, rows) = match kind {
+        "claim" => (
+            ferric::fsat::Dir::open_last(&path.join("nest")).unwrap(),
+            OsStr::new("0-123-0"),
+            "census.nest-probe",
+            "claims",
+        ),
+        "waiter" => (waiting, OsStr::new("123"), "census.waiter-probe", "waiters"),
+        _ => unreachable!(),
+    };
+    let held = dir.open_file(name, libc::O_CREAT | libc::O_RDWR).unwrap();
+    held.try_lock().unwrap();
+    let original = ferric::fsat::file_stat(&held).unwrap();
+    let other = if kind == "claim" { "0-234-0" } else { "234" };
+    dir.write_atomic(OsStr::new(other), b"", false).unwrap();
+    let trace = home.join("census.trace");
+    let census = Command::new(ferric_bin())
+        .env("FERRIC_HOME", home)
+        .env(
+            ferric::fault::PAUSE_ENV,
+            format!("{point}:{}", home.display()),
+        )
+        .env(ferric::fault::TRACE_ENV, &trace)
+        .args(["slots", "--read-only", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        home.join(format!("{point}.reached")).exists()
+    });
+    let saved = OsStr::new("saved");
+    dir.rename(name, saved).unwrap();
+    if replace {
+        dir.write_atomic(name, b"replacement", false).unwrap();
+    }
+    let after = dir.stat(name).unwrap();
+    assert_eq!(after.is_some(), replace);
+    if let Some(current) = &after {
+        assert_ne!(current.ids.1, original.ids.1);
+    }
+    write_marker(&home.join(format!("{point}.go")), "");
+    let output = census.wait_with_output().unwrap();
+    let pools: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let report = pools.iter().find(|row| row["pool"] == pool).unwrap();
+    assert_eq!(
+        report["state"], "unknown",
+        "listed {kind} race: {pool} replace={replace}"
+    );
+    assert_eq!(output.status.code(), Some(89));
+    assert_eq!(
+        report["detail"],
+        format!("{kind} changed or vanished during probe")
+    );
+    assert_eq!(report[rows].as_array().unwrap().len(), 1);
+    assert_eq!(report[rows][0]["name"], other);
+    assert_eq!(report[rows][0]["state"], "free");
+    assert_eq!(dir.stat(saved).unwrap().unwrap().ids, original.ids);
+    assert_eq!(dir.stat(name).unwrap(), after);
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(trace.contains(&format!(" census.probe {other:?}\n")));
+    assert!(!trace.contains(&format!(" census.probe {name:?}\n")));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_rejects_a_vanished_claim() {
+    check_changed_record("build", "claim", false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_rejects_a_replaced_claim() {
+    check_changed_record("build", "claim", true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_rejects_a_vanished_waiter() {
+    for pool in ["build", "space"] {
+        check_changed_record(pool, "waiter", false);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_rejects_a_replaced_waiter() {
+    for pool in ["build", "space"] {
+        check_changed_record(pool, "waiter", true);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_blocked_waiter_removes_only_its_own_temporary() {
+    for replace in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let (path, waiting) = census_queue(home, "build");
+        let mut writer = child_command("blocked-publish", &path)
+            .env(
+                ferric::fault::PAUSE_ENV,
+                format!("waiter.created:{}", home.display()),
+            )
+            .spawn()
+            .unwrap();
+        wait_for(Duration::from_secs(5), || {
+            home.join("waiter.created.reached").exists()
+        });
+        let temporary = waiting.names().unwrap().pop().unwrap();
+        let lock = waiting.open_existing(&temporary, false).unwrap().unwrap();
+        lock.try_lock_shared().unwrap();
+        let expected = if replace {
+            waiting
+                .write_atomic(&temporary, b"replacement", false)
+                .unwrap();
+            Some(waiting.stat(&temporary).unwrap().unwrap())
+        } else {
+            None
+        };
+        write_marker(&home.join("waiter.created.go"), "");
+        assert!(writer.wait().unwrap().success());
+        assert_eq!(
+            waiting.stat(&temporary).unwrap(),
+            expected,
+            "blocked waiter cleanup: replace={replace}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
 fn check_waiter_publication(pool: &str) {
     let temp = TempDir::new().unwrap();
     let home = temp.path();
@@ -1955,6 +2094,10 @@ fn census_reads_linked_slots_below_a_search_only_ancestor() {
     assert!(setup.status.success(), "{setup:?}");
     let enable = run(&home, &["setup", "--check-slot"]);
     assert!(!enable.status.success(), "enable still checks ancestors");
+    assert!(
+        String::from_utf8_lossy(&enable.stderr).contains("Permission denied"),
+        "{enable:?}"
+    );
     let output = run(&home, &["slots", "--read-only", "--json"]);
     assert_eq!(
         output.status.code(),

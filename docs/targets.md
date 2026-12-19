@@ -33,6 +33,11 @@ Read `state` for the summary, `exact_state` for the requested path alone, and `o
 
 The lease report returns `unknown` if a registered target in the report has no lease file or a lease file name is not valid UTF-8. The slot report returns `unknown` if a pool lacks `high_water` or a slot index is too large. Both reports return `unknown` if ferric cannot read `FERRIC_HOME` or resolve a symlink to it.
 
+If an ancestor of `FERRIC_HOME` allows search but not reading, the slot
+report checks the resolved home itself, while the lease report opens each
+ancestor for reading. With a readable pool elsewhere, the slot report can
+return `free` while the lease report returns `unknown`.
+
 A build can still hold the original lock if someone replaces the lease file.
 If both the lease file and its target registration disappear, the report
 cannot distinguish that loss from a target that was never registered.
