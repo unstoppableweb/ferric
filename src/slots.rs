@@ -878,6 +878,8 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
         if overflow {
             return Err(invalid());
         }
+        let count = entries.len();
+        let mut missing = [true; CHECK_SLOT + 1];
         for (name, _) in entries {
             let text = name.to_str().ok_or_else(invalid)?;
             match (area, text) {
@@ -889,6 +891,9 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
                         .filter(|slot| *slot < READ_ONLY_MAX_SLOTS)
                         .ok_or_else(invalid)?;
                     present += usize::from(slot < high);
+                    if slot <= CHECK_SLOT {
+                        missing[slot] = false;
+                    }
                 }
                 ("nest", _)
                     if canonical_claim(text)
@@ -896,6 +901,12 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
                 _ => return Err(invalid()),
             }
             require_unlocked(dir, &name)?;
+        }
+        if kind == Pool::Build && area == "pool" {
+            let added = missing.into_iter().filter(|&absent| absent).count();
+            if (count + added) as u64 > READ_ONLY_MAX_DIR_ENTRIES {
+                return Err(invalid());
+            }
         }
     }
     if present != high {
@@ -1069,10 +1080,32 @@ fn remove_stale_temps(nest: &Path) {
     }
 }
 
-fn remove_stale_temps_in(nest: &Dir) {
-    for name in nest.names().unwrap_or_default() {
-        if name.to_str().is_some_and(|n| n.starts_with(".tmp.")) {
-            let _ = nest.unlink(&name);
+fn remove_stale_temps_in(dir: &Dir) {
+    for (name, inode) in dir.entries().unwrap_or_default() {
+        if !name.to_str().is_some_and(|text| text.starts_with(".tmp.")) {
+            continue;
+        }
+        let Ok(Some(listed)) = dir.stat(&name) else {
+            continue;
+        };
+        if !listed.is_file || listed.ids.1 != inode {
+            continue;
+        }
+        let Ok(file) = dir.open_file(&name, libc::O_RDWR) else {
+            continue;
+        };
+        let Ok(opened) = crate::fsat::file_stat(&file) else {
+            continue;
+        };
+        if opened.ids != listed.ids {
+            continue;
+        }
+        crate::fault::pause("slots.temp-opened");
+        if let Ok(Some(current)) = dir.stat(&name)
+            && current.is_file
+            && current.ids == opened.ids
+        {
+            let _ = dir.unlink(&name);
         }
     }
 }

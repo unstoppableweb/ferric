@@ -2336,6 +2336,7 @@ fn check_slot_bounds_preflight_without_root_cleanup() {
     let root = ferric::fsat::Dir::open_last(&build).unwrap();
     let owner = fs::read(build.join("ledger.owner")).unwrap();
     let (_, sentinel) = root.create_temp().unwrap();
+    let (_, spare) = root.create_temp().unwrap();
     for index in root.names().unwrap().len()..2048 {
         fs::write(build.join(format!(".tmp.1.{index:016x}")), "").unwrap();
     }
@@ -2345,14 +2346,50 @@ fn check_slot_bounds_preflight_without_root_cleanup() {
     assert!(build.join(&sentinel).exists());
     assert_eq!(fs::read(build.join("ledger.owner")).unwrap(), owner);
     root.unlink(&extra).unwrap();
+    assert!(!sb.enable_check_slot(), "no room for slot 3");
+    assert!(!build.join("slot-3").try_exists().unwrap());
+    assert_eq!(fs::read(build.join("format")).unwrap(), b"2");
+    assert_eq!(fs::read(build.join("high_water")).unwrap(), b"3");
+    assert_eq!(fs::read(build.join("capacity")).unwrap(), b"3");
+    assert_eq!(fs::read(build.join("ledger.owner")).unwrap(), owner);
+    assert!(build.join(&sentinel).is_file());
+    root.unlink(&spare).unwrap();
     root.write_atomic("capacity".as_ref(), format!("{:64}", 3).as_bytes(), false)
         .unwrap();
     assert!(!sb.enable_check_slot(), "oversized capacity");
     root.write_atomic("capacity".as_ref(), b"3", false).unwrap();
     assert!(build.join(&sentinel).exists());
-    assert!(sb.enable_check_slot(), "exact root limit");
+    assert!(sb.enable_check_slot(), "one free entry");
+    assert_eq!(root.names().unwrap().len(), 2048);
+    assert!(sb.enable_check_slot(), "repeat at the root limit");
+    assert_eq!(root.names().unwrap().len(), 2048);
+    let report = slots::read_only(&build);
+    assert_eq!(report.state, ferric::lease::ProbeState::Free);
+    assert_eq!((report.capacity, report.check_slot), (Some(4), Some(3)));
     assert!(earlier.is_file());
     assert!(build.join(sentinel).is_file());
+}
+
+#[test]
+fn check_slot_counts_only_missing_build_slots() {
+    let sb = Sandbox::new(1, "exit 0");
+    let build = sb.pool(Pool::Build);
+    let root = ferric::fsat::Dir::open_last(&build).unwrap();
+    let (_, spare) = root.create_temp().unwrap();
+    for index in root.names().unwrap().len()..2046 {
+        fs::write(build.join(format!(".tmp.1.{index:016x}")), "").unwrap();
+    }
+    assert!(!sb.enable_check_slot(), "three slots need three entries");
+    assert_eq!(root.names().unwrap().len(), 2046);
+    root.write_atomic("slot-3".as_ref(), b"", false).unwrap();
+    assert!(!sb.enable_check_slot(), "two slots need two entries");
+    root.unlink(&spare).unwrap();
+    assert!(sb.enable_check_slot(), "slot 3 already exists");
+    assert_eq!(root.names().unwrap().len(), 2048);
+    assert_eq!(
+        slots::read_only(&build).state,
+        ferric::lease::ProbeState::Free
+    );
 }
 
 #[test]
