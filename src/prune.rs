@@ -5045,7 +5045,9 @@ fn clear_pending(
                 }
             }
         }
-        None => Some("the worktree or claim absence could not be confirmed".to_owned()),
+        None => Some(format!(
+            "the worktree or claim absence could not be confirmed. {CLAIM_HOLD_NOTE}"
+        )),
     };
     note.map_or(Outcome::Done { bytes }, |error| Outcome::Partial {
         bytes,
@@ -8350,7 +8352,7 @@ fn finish_one(
             // the clear too.
             let mut removed_names: Vec<usize> = Vec::new();
             let mut resolution = None;
-            let mut cleanup_failed = false;
+            let mut partial_removal = false;
             let mut cleanup = ClaimCleanup::default();
             let alternate =
                 crate::fault::active("trim-equal-record").then(|| active_record.clone());
@@ -8409,7 +8411,6 @@ fn finish_one(
                         }
                     }
                     Some(Err(error)) if progress.removed => {
-                        cleanup_failed = true;
                         freed += progress.bytes;
                         let error =
                             format!("copy removed; claim directory cleanup failed: {error}");
@@ -8457,6 +8458,7 @@ fn finish_one(
                         }
                     }
                 };
+                partial_removal |= matches!(result, Outcome::Partial { .. });
                 actions.push((*path, result));
             }
             let held = std::cell::Cell::new(None);
@@ -8482,8 +8484,7 @@ fn finish_one(
             }
             // No failure of its own: only copies that stay aside.
             let only_kept = errors.is_empty() && unmatched == 0;
-            // A completed removal or a positive byte count records progress.
-            let removed_any = cleanup_failed || freed > 0 || !removed_names.is_empty();
+            let removed_any = partial_removal || freed > 0 || !removed_names.is_empty();
             let mut errors = recovery_notes(&errors, unmatched, &kept);
             let sync_parents = || {
                 found
@@ -9413,19 +9414,45 @@ mod tests {
         use super::{Config, Entry, Home, Pacer, finish_one, target};
 
         let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let home = Home::at(root.join("home"));
+        let base = tmp.path().canonicalize().unwrap();
+        let home = Home::at(base.join("home"));
         fs::create_dir_all(home.kache_store()).unwrap();
         fs::create_dir(home.targets_dir()).unwrap();
+        let root = base.join("worktree");
+        let aside = root.join(".target.ferric-removing-1-1");
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(aside.join("payload"), b"keep").unwrap();
+        let parent_ids = target::ids(&root).unwrap();
+        let ids = target::ids(&aside).unwrap();
+        let parent = Dir::open(&root).unwrap();
+        let name = ".ferric-claim-0123456789abcdef";
+        let claim = parent.make_new_child(name.as_ref(), 0o700).unwrap();
+        let claim_ids = claim.self_stat().unwrap().ids;
+        let copy = root.join(name).join(super::CLAIM_ENTRY);
+        parent
+            .rename_new_into(
+                aside.file_name().unwrap(),
+                &claim,
+                super::CLAIM_ENTRY.as_ref(),
+            )
+            .unwrap();
         let pending = Pending::Claiming {
             previous: Box::new(Pending::Deleting {
-                aside: root.join(".target.ferric-removing-1-1"),
-                dev: 1,
-                ino: 2,
+                aside: aside.clone(),
+                dev: ids.0,
+                ino: ids.1,
                 generation: 1,
-                parent_ids: target::ids(&root),
+                parent_ids: Some(parent_ids),
             }),
-            claims: Vec::new(),
+            claims: vec![target::RemovalClaim {
+                aside: aside.clone(),
+                claimed: copy.clone(),
+                ids,
+                parent_ids,
+                claim_ids,
+                copy_rm: Some(".ferric-rm-1111111111111111".into()),
+                dir_rm: Some(".ferric-rm-2222222222222222".into()),
+            }],
         };
         let path = root.join("target");
         let entry = Entry {
@@ -9444,14 +9471,18 @@ mod tests {
             last_command: "build".to_owned(),
             kache: false,
             rustc: None,
-            dev: 1,
-            ino: 2,
+            dev: ids.0,
+            ino: ids.1,
             state: "deleting".to_owned(),
             generation: 1,
             pending: Some(pending.clone()),
         };
         let registry = home.targets_dir().join(format!("{}.json", entry.id));
         target::write_atomic_json(&registry, &entry).unwrap();
+        let records = target::registry(&home).unwrap();
+        let filename = registry.file_name().unwrap();
+        let registration = records.open_existing(filename, false).unwrap().unwrap();
+        let before = target::read_registry(&home, &entry.id).unwrap();
         let outcome = finish_one(
             &home,
             &Config::default(),
@@ -9464,7 +9495,18 @@ mod tests {
             panic!("{outcome:?}");
         };
         assert_eq!(reason, super::CLAIM_HOLD_NOTE);
+        let ids_before = crate::fsat::file_stat(&registration).unwrap().ids;
+        assert_eq!(records.ids(filename).unwrap(), Some((ids_before, false)));
+        assert_eq!(target::read_registry(&home, &entry.id), Some(before));
         assert_eq!(target::entry(&home, &entry.id).as_ref(), Some(&entry));
+        assert_eq!(target::ids(&entry.worktree), Some(parent_ids));
+        assert_eq!(target::ids(copy.parent().unwrap()), Some(claim_ids));
+        assert_eq!(target::ids(&copy), Some(ids));
+        assert!(
+            fs::read(copy.join("payload")).is_ok_and(|data| data == b"keep"),
+            "claim payload"
+        );
+        assert_eq!(parent.ids(aside.file_name().unwrap()).unwrap(), None);
     }
 
     #[test]

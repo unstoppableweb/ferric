@@ -3794,10 +3794,25 @@ fn removed_trim_bytes(dir: &Path, bytes: [u64; 2]) -> u64 {
 
 #[test]
 fn trim_recovery_counts_a_delete_that_failed_after_it_started() {
+    check_failed_trim_recovery(false);
+    check_failed_trim_recovery(true);
+}
+
+fn check_failed_trim_recovery(empty: bool) {
     let lab = lab(1);
     lab.build(0);
     let (target, aside, pending) = one_copy_record(&lab);
-    let bytes = measured_trim_files(&aside.join("nested"));
+    let nested = aside.join("nested");
+    let bytes = if empty {
+        for name in ["data", "other"] {
+            let file = nested.join(name);
+            fs::write(&file, []).unwrap();
+            assert_eq!(prune::walk_allocated(&file), 0);
+        }
+        [0, 0]
+    } else {
+        measured_trim_files(&nested)
+    };
     let mut pruner = prune_cli(
         &lab,
         "live",
@@ -3810,15 +3825,19 @@ fn trim_recovery_counts_a_delete_that_failed_after_it_started() {
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let report = prune_out(&lab);
     assert_claiming(&lab, &target, &pending, &report);
-    assert!(report.contains("\"result\": \"partial\""), "{report}");
-    assert_eq!(events(&lab, "prune.gc"), 1, "{report}");
     let removed = removed_trim_bytes(&claimed_path(&lab, &target).join("nested"), bytes);
     let json: serde_json::Value = serde_json::from_str(&report).unwrap();
-    assert_eq!(
-        json["leftovers"][0]["outcome"]["bytes"], removed,
-        "recovery bytes"
-    );
+    let outcome = &json["leftovers"][0]["outcome"];
+    assert_eq!(outcome["result"], "partial", "unlink progress: {outcome}");
+    assert_eq!(outcome["bytes"], removed, "recovery bytes");
+    let cause = "injected failure after an unlink";
+    assert!(outcome["error"].as_str().unwrap().contains(cause));
+    assert_eq!(events(&lab, "prune.gc"), usize::from(removed > 0));
+    assert_eq!(events(&lab, "prune.action"), 1);
     let action = trim_item_event(&lab, &aside);
+    assert_eq!(action["action"], "finish");
+    assert_eq!(action["result"]["result"], "partial");
+    assert_eq!(action["result"]["error"], cause);
     assert_eq!(action["bytes"], removed);
     assert_eq!(action["result"]["bytes"], removed);
 }
@@ -7750,7 +7769,7 @@ fn whole_target_clear_reads_the_registration_once_before_the_first_write() {
         &[
             ("FERRIC_TEST_PAUSE", &spec),
             ("FERRIC_TEST_TRACE", trace.to_str().unwrap()),
-            ("FERRIC_TEST_TRACE_READ", &name),
+            (ferric::fault::TRACE_READ_ENV, &name),
             (
                 "FERRIC_TEST_FAULT",
                 "procscan-skip-uninspectable,record-w4-unreadable#1",
@@ -8060,42 +8079,53 @@ fn whole_target_post_publish_claim_dir_failure_syncs_parent() {
 
 #[test]
 fn whole_target_delete_refuses_clear_when_private_dir_name_exists() {
-    let lab = lab(1);
-    lab.build(0);
-    let target = lab.target(0);
-    let pauses = lab.sb.root.join("pauses-before-clear");
-    fs::create_dir(&pauses).unwrap();
-    let spec = format!("prune.before-clear-record:{}", pauses.display());
-    let mut pruner = prune_cli(
-        &lab,
-        "surplus",
-        &["--apply"],
-        &[
-            ("FERRIC_TEST_PAUSE", &spec),
-            ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
-        ],
-    );
-    assert!(
-        reached(&pauses, "prune.before-clear-record"),
-        "{}",
-        prune_out(&lab)
-    );
-    let reg = lab
-        .sb
-        .home()
-        .targets_dir()
-        .join(format!("{}.json", lab.id(&target)));
-    let raw: serde_json::Value = serde_json::from_slice(&fs::read(reg).unwrap()).unwrap();
-    let dir_rm = raw["pending"]["claims"][0]["dir_rm"].as_str().unwrap();
-    fs::create_dir(lab.worktrees[0].join(dir_rm)).unwrap();
-    go(&pauses, "prune.before-clear-record");
-    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
-    let report = prune_out(&lab);
-    assert!(report.contains("could not be confirmed"), "{report}");
-    assert!(matches!(
-        pending_of(&lab, &target),
-        Some(ferric::target::Pending::Claiming { .. })
-    ));
+    for point in ["prune.before-clear-pending", "prune.before-clear-record"] {
+        for recovery in [false, true] {
+            let lab = lab(1);
+            lab.build(0);
+            let target = lab.target(0);
+            let payload = target.join("payload");
+            fs::write(&payload, vec![42; 16384]).unwrap();
+            let bytes = prune::walk_allocated(&payload)
+                + prune::walk_allocated(&target.join(ferric::target::MARKER));
+            let (state, section) = if recovery {
+                whole_target_recovery_record(&lab);
+                ("live", "leftovers")
+            } else {
+                ("surplus", "results")
+            };
+            let (mut pruner, pauses) =
+                pause_record_update(&lab, state, point, "procscan-skip-uninspectable");
+            let unchanged = unchanged_registration(&lab, &target);
+            let record = pending_of(&lab, &target);
+            let Some(ferric::target::Pending::Claiming { claims, .. }) = &record else {
+                panic!("expected a removal claim");
+            };
+            let private = lab.worktrees[0].join(claims[0].dir_rm.as_ref().unwrap());
+            fs::create_dir(&private).unwrap();
+            let canary = private.join("canary");
+            fs::write(&canary, b"keep").unwrap();
+            go(&pauses, point);
+            assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+            unchanged();
+            assert_eq!(pending_of(&lab, &target), record);
+            assert_eq!(fs::read(canary).unwrap(), b"keep");
+            let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+            let outcome = &report[section][0]["outcome"];
+            assert_eq!(outcome["result"], "partial");
+            assert_eq!(outcome["bytes"], bytes);
+            let cause = if point == "prune.before-clear-pending" {
+                "the worktree or claim absence could not be confirmed"
+            } else {
+                "the record update could not be confirmed"
+            };
+            let expected = format!(
+                "{cause}. recovery skips the removal claim and \
+                no supported tool resolves it yet; do not delete or move its paths by hand"
+            );
+            assert_eq!(outcome["error"], expected, "claim guidance: {section}");
+        }
+    }
 }
 
 #[test]
