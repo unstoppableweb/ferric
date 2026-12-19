@@ -1093,7 +1093,52 @@ fn whole_target_recovery_checks_the_absent_name_at_clear() {
     let report = prune_out(&lab);
     assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
     assert!(aside.join("debug").is_dir(), "{report}");
-    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    let report: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let outcome = &report["leftovers"][0]["outcome"];
+    assert_eq!(outcome["result"], "skipped");
+    assert_eq!(
+        outcome["reason"],
+        "the aside's absence could not be confirmed"
+    );
+}
+
+const UNCONFIRMED_RECORD: &str = "the record update could not be confirmed. \
+    See \"The record of a trim (W1 to W4)\" in docs/pruning.md.";
+
+#[test]
+fn recovery_skips_the_clear_when_the_registration_is_absent() {
+    for trim in [false, true] {
+        let lab = lab(1);
+        lab.build(0);
+        let (target, copy) = if trim {
+            trim_claim_record(&lab, ".ferric-claim-v2-1111111111111111")
+        } else {
+            let (target, aside, _) = whole_target_recovery_record(&lab);
+            (target, aside)
+        };
+        let (point, reason) = if trim {
+            ("prune.recovery-record-clear", "The trim claim changed.")
+        } else {
+            ("prune.whole-recovery-before-clear", UNCONFIRMED_RECORD)
+        };
+        let saved = lab.sb.root.join("saved-copy");
+        fs::rename(copy, &saved).unwrap();
+        let (mut pruner, pauses) =
+            pause_record_update(&lab, "live", point, "procscan-skip-uninspectable");
+        let registry = ferric::fsat::Dir::open(&lab.sb.home().targets_dir()).unwrap();
+        let name = format!("{}.json", lab.id(&target));
+        registry
+            .rename_new(name.as_ref(), "saved".as_ref())
+            .unwrap();
+        go(&pauses, point);
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+        let outcome = &report["leftovers"][0]["outcome"];
+        assert_eq!(outcome["result"], "skipped", "{report}");
+        assert_eq!(outcome["reason"], reason);
+        assert_eq!(registry.ids(name.as_ref()).unwrap(), None);
+        assert!(saved.is_dir());
+    }
 }
 
 #[test]
@@ -5479,6 +5524,56 @@ fn trim_recovery_restores_trimming_record_for_retained_copy() {
 }
 
 #[test]
+fn trim_recovery_keeps_the_claim_when_the_retained_parent_sync_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside_ok, aside_kept) = two_copy_retained_record(&lab);
+    let kept_ids = ferric::target::ids(&aside_kept).unwrap();
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let mut entry = ferric::target::entry(&home, &id).unwrap();
+    entry.state = "active".to_owned();
+    write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+    let point = "prune.claim-recorded";
+    let faults = "procscan-skip-uninspectable,retained-parent-sync-error";
+    let (mut pruner, pauses) = pause_record_update(&lab, "live", point, faults);
+    let claim = ferric::target::entry(&home, &id).unwrap();
+    assert_eq!(claim.state, "active");
+    assert_claiming(&lab, &target, entry.pending.as_ref().unwrap(), "trim claim");
+    let unchanged = unchanged_registration(&lab, &target);
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    fs::set_permissions(aside_kept.join("inner"), fs::Permissions::from_mode(0o755)).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report["leftovers"][0]["outcome"];
+    assert_eq!(outcome["result"], "partial", "{report}");
+    let error = outcome["error"].as_str().unwrap();
+    let sync = "a directory could not be synced: injected parent sync error";
+    assert_eq!(error.matches(sync).count(), 1, "{error}");
+    assert_eq!(ferric::target::entry(&home, &id).unwrap(), claim);
+    unchanged();
+    assert!(!aside_ok.try_exists().unwrap());
+    assert_eq!(ferric::target::ids(&aside_kept), Some(kept_ids));
+
+    let result = finish_leftovers_after_the_lock(&lab);
+    assert!(
+        matches!(&result, Outcome::Skipped { reason } if reason.contains("Unclaimed asides remain")),
+        "{result:?}"
+    );
+    let retained = ferric::target::entry(&home, &id).unwrap();
+    assert_eq!(retained.state, "active");
+    let Some(ferric::target::Pending::Trimming { items, ids }) = retained.pending else {
+        panic!("expected a trim record");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].1, aside_kept);
+    assert_eq!(ids, [Some(kept_ids)]);
+    assert_eq!(fs::read(aside_kept.join("inner/data")).unwrap(), b"kept");
+}
+
+#[test]
 fn trim_recovery_keeps_claiming_when_retained_restore_fails() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -5575,15 +5670,7 @@ fn pause_trim_cleanup(lab: &Lab, point: &str) -> (Supervised, PathBuf, PathBuf) 
 }
 
 fn pause_cleanup_with(lab: &Lab, point: &str, faults: &str) -> (Supervised, PathBuf, PathBuf) {
-    let pauses = lab.sb.root.join("pauses-trim-cleanup");
-    fs::create_dir(&pauses).unwrap();
-    let spec = format!("{point}:{}", pauses.display());
-    let env = [
-        ("FERRIC_TEST_PAUSE", spec.as_str()),
-        ("FERRIC_TEST_FAULT", faults),
-    ];
-    let pruner = prune_cli(lab, "live", &["--apply"], &env);
-    assert!(reached(&pauses, point), "{}", prune_out(lab));
+    let (pruner, pauses) = pause_record_update(lab, "live", point, faults);
     let copy = claimed_path(lab, &lab.target(0));
     let dir = copy.parent().unwrap().to_path_buf();
     if point == "prune.before-trim-record-update" {
@@ -5592,6 +5679,19 @@ fn pause_cleanup_with(lab: &Lab, point: &str, faults: &str) -> (Supervised, Path
         assert!(fs::read_dir(&dir).unwrap().next().is_none());
     }
     (pruner, pauses, dir)
+}
+
+fn pause_record_update(lab: &Lab, state: &str, point: &str, faults: &str) -> (Supervised, PathBuf) {
+    let pauses = lab.sb.root.join("pauses-record");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("{point}:{}", pauses.display());
+    let env = [
+        ("FERRIC_TEST_PAUSE", spec.as_str()),
+        ("FERRIC_TEST_FAULT", faults),
+    ];
+    let pruner = prune_cli(lab, state, &["--apply"], &env);
+    assert!(reached(&pauses, point), "{}", prune_out(lab));
+    (pruner, pauses)
 }
 
 fn unchanged_registration(lab: &Lab, target: &Path) -> impl FnOnce() {
@@ -5642,7 +5742,17 @@ fn check_trim_cleanup_after_clear(recovery: bool) {
     assert!(fs::read_dir(dir).unwrap().next().is_none());
     let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
     let outcome = &report[outcomes][0]["outcome"];
-    assert_eq!(outcome["result"], "done", "copy removal result: {outcome}");
+    if recovery {
+        assert_eq!(outcome["result"], "done", "copy removal result: {outcome}");
+    } else {
+        assert_eq!(outcome["result"], "partial", "{outcome}");
+        assert_eq!(
+            outcome["error"],
+            "the copies were deleted, but the record update could not be confirmed. \
+             Unpaced recovery checks the trim claim and leaves surviving copies in place; \
+             do not delete or move its paths by hand"
+        );
+    }
 }
 
 #[test]
@@ -7300,6 +7410,81 @@ fn whole_target_clear_retry_reports_not_cleared_when_no_write_lands() {
     assert!(!report.contains("the record was cleared"), "{report}");
     let after: serde_json::Value = serde_json::from_slice(&fs::read(&reg).unwrap()).unwrap();
     assert_eq!(after["generation"].as_u64(), Some(next_gen), "{after}");
+}
+
+#[test]
+fn whole_target_clear_retry_requires_the_same_registration_bytes() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let home = lab.sb.home();
+    let id = lab.id(&target);
+    let point = "prune.w4-after-try";
+    let faults = "procscan-skip-uninspectable,record-w4-before#1";
+    let (mut pruner, pauses) = pause_record_update(&lab, "surplus", point, faults);
+    let registry = ferric::fsat::Dir::open(&home.targets_dir()).unwrap();
+    let name = format!("{id}.json");
+    let read = || registry.read_text(name.as_ref()).unwrap().unwrap();
+    let entry = ferric::target::entry(&home, &id).unwrap();
+    let replacement = format!("{}\n", read());
+    write_entry(&home, &id, replacement.as_bytes());
+    assert_eq!(ferric::target::entry(&home, &id).unwrap(), entry);
+    let unchanged = unchanged_registration(&lab, &target);
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report["results"][0]["outcome"];
+    assert_eq!(outcome["result"], "partial", "W4 retry: {outcome}");
+    assert!(
+        outcome["error"]
+            .as_str()
+            .unwrap()
+            .contains("the record could not be cleared")
+    );
+    assert_eq!(read(), replacement);
+    unchanged();
+}
+
+#[test]
+fn whole_target_clear_requires_the_pending_claim() {
+    let point = "prune.before-clear-record";
+    for case in ["different", "none", "absent"] {
+        let lab = lab(1);
+        lab.build(0);
+        let target = lab.target(0);
+        let home = lab.sb.home();
+        let id = lab.id(&target);
+        let (mut pruner, pauses) =
+            pause_record_update(&lab, "surplus", point, "procscan-skip-uninspectable");
+        let registry = ferric::fsat::Dir::open(&home.targets_dir()).unwrap();
+        let name = format!("{id}.json");
+        let mut entry = ferric::target::entry(&home, &id).unwrap();
+        let Some(ferric::target::Pending::Claiming { previous, .. }) = entry.pending else {
+            panic!("expected a removal claim");
+        };
+        if case == "absent" {
+            registry
+                .rename_new(name.as_ref(), "saved".as_ref())
+                .unwrap();
+        } else {
+            entry.pending = (case == "different").then_some(*previous);
+            write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
+        }
+        let expected = registry.read_text(name.as_ref()).unwrap();
+        go(&pauses, point);
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+        let outcome = &report["results"][0]["outcome"];
+        assert_eq!(outcome["result"], "partial", "{case}: {outcome}");
+        assert_eq!(
+            outcome["error"],
+            "the record update could not be confirmed. recovery skips the removal claim and \
+             no supported tool resolves it yet; do not delete or move its paths by hand"
+        );
+        assert!(outcome["bytes"].as_u64().unwrap() > 0);
+        assert_eq!(trim_item_event(&lab, &target)["bytes"], outcome["bytes"]);
+        assert_eq!(registry.read_text(name.as_ref()).unwrap(), expected);
+    }
 }
 
 #[test]
@@ -16249,7 +16434,7 @@ fn a_sweep_reports_the_clear_step_when_the_registration_is_unreadable() {
 }
 
 #[test]
-fn a_sweep_finishes_when_the_registration_is_already_gone() {
+fn a_sweep_reports_an_absent_registration_at_clear() {
     let lab = lab(1);
     lab.build(0);
     let target = lab.target(0);
@@ -16259,12 +16444,8 @@ fn a_sweep_finishes_when_the_registration_is_already_gone() {
     assert!(ferric::target::forget(&home, &target).unwrap());
     go(&pauses, "fsat.before-open");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
-    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
-    let outcome = &report["results"][0]["outcome"];
-    assert_eq!(outcome["result"], "done", "{report}");
-    assert!(outcome.get("error").is_none(), "{report}");
+    assert_sweep_clear_note(&lab, &target, UNCONFIRMED_RECORD, &prune_out(&lab));
     assert!(!candidates[0].exists());
-    assert!(trim_asides(&target.join("debug/incremental")).is_empty());
     assert!(ferric::target::entry(&home, &lab.id(&target)).is_none());
 }
 
