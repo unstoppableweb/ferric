@@ -5486,6 +5486,84 @@ fn two_copy_retained_record(lab: &Lab) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 #[test]
+fn trim_claim_errors_report_each_retained_copy_once() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    for (point, fault, cause, swap) in [
+        (
+            "prune.before-claim-dir-remove",
+            "claim-stage-sync-error",
+            "sync claim dir: injected staging sync error",
+            false,
+        ),
+        (
+            "prune.claim-renamed",
+            "claim-sync-error",
+            "a directory could not be synced: injected claim sync error",
+            false,
+        ),
+        (
+            "prune.claim-renamed",
+            "claim-sync-error",
+            "the claimed copy changed",
+            true,
+        ),
+    ] {
+        let lab = lab(1);
+        lab.build(0);
+        let (target, aside, kept) = two_copy_retained_record(&lab);
+        let original = pending_of(&lab, &target).unwrap();
+        let bytes: u64 = ["", "nested", "nested/data"]
+            .map(|name| fs::metadata(aside.join(name)).unwrap().blocks() * 512)
+            .into_iter()
+            .sum();
+        let faults = format!("procscan-skip-uninspectable,{fault}");
+        let (mut pruner, pauses) = pause_record_update(&lab, "live", point, &faults);
+        let path = if point == "prune.claim-renamed" {
+            assert_claiming(&lab, &target, &original, point);
+            assert!(!aside.try_exists().unwrap());
+            claimed_path(&lab, &target)
+        } else {
+            assert_eq!(pending_of(&lab, &target).as_ref(), Some(&original));
+            aside
+        };
+        let record = pending_of(&lab, &target);
+        let saved = lab.sb.root.join("saved-copy");
+        if swap {
+            fs::rename(&path, &saved).unwrap();
+            fs::create_dir(&path).unwrap();
+        }
+        go(&pauses, point);
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        fs::set_permissions(kept.join("inner"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(pending_of(&lab, &target), record);
+        assert!(path.is_dir());
+        let copy = if swap { &saved } else { &path };
+        assert_eq!(fs::read(copy.join("nested/data")).unwrap(), b"data");
+        assert_eq!(fs::read(kept.join("inner/data")).unwrap(), b"kept");
+        let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+        let outcome = &report["leftovers"][0]["outcome"];
+        assert_eq!(outcome["result"], "failed", "{outcome}");
+        let error = outcome["error"].as_str().unwrap();
+        assert!(error.starts_with(cause), "{error}");
+        let (total, unknown) = if swap { (0, 2) } else { (bytes, 1) };
+        let count = format!(
+            "2 trim asides stay aside with their record \
+             ({total} bytes, {unknown} not measured)"
+        );
+        assert_eq!(error.matches(&count).count(), 1, "{error}");
+        assert_eq!(events(&lab, "prune.action"), 2);
+        for (item, size) in [(&path, (!swap).then_some(bytes)), (&kept, None)] {
+            let event = trim_item_event(&lab, item);
+            assert_eq!(event["action"], "finish");
+            assert_eq!(event["result"]["result"], "skipped");
+            assert_eq!(event["bytes"], 0);
+            assert_eq!(event.get("aside_bytes"), Some(&serde_json::json!(size)));
+        }
+    }
+}
+
+#[test]
 fn trim_recovery_restores_trimming_record_for_retained_copy() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -7620,6 +7698,60 @@ fn whole_target_clear_unreadable_uses_claim_wording_and_forget_refuses() {
 }
 
 #[test]
+fn claim_cleanup_sync_failure_keeps_the_record_and_counts_the_copy() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    for (trim, recovery) in [(false, false), (false, true), (true, false), (true, true)] {
+        let lab = lab(1);
+        lab.build(0);
+        let target = lab.target(0);
+        let file = if trim && recovery {
+            one_copy_record(&lab).1.join("nested/data")
+        } else if trim {
+            target.join("debug/deps/gone.dsym.tar")
+        } else {
+            target.join("payload")
+        };
+        fs::write(&file, vec![42; 16384]).unwrap();
+        let mut bytes = fs::metadata(file).unwrap().blocks() * 512;
+        if !trim {
+            bytes += fs::metadata(target.join(ferric::target::MARKER))
+                .unwrap()
+                .blocks()
+                * 512;
+            if recovery {
+                whole_target_recovery_record(&lab);
+            }
+        }
+        let point = "prune.before-claim-dir-remove";
+        let faults = "procscan-skip-uninspectable,claim-cleanup-sync-error";
+        let state = if recovery || trim { "live" } else { "surplus" };
+        let (mut pruner, pauses) = pause_record_update(&lab, state, point, faults);
+        let copy = claimed_path(&lab, &target);
+        let dir = copy.parent().unwrap();
+        assert!(fs::read_dir(dir).unwrap().next().is_none());
+        let record = pending_of(&lab, &target);
+        go(&pauses, point);
+        assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+        let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+        let section = if recovery { "leftovers" } else { "results" };
+        let outcome = &report[section][0]["outcome"];
+        assert_eq!(outcome["result"], "partial", "sync result: {outcome}");
+        assert_eq!(outcome["bytes"], bytes);
+        assert_eq!(pending_of(&lab, &target), record);
+        assert!(!dir.try_exists().unwrap());
+        let error = outcome["error"].as_str().unwrap();
+        let note = "copy removed; claim directory cleanup failed";
+        assert_eq!(error.matches(note).count(), 1, "{error}");
+        assert_eq!(error.matches("parent sync failed").count(), 1, "{error}");
+        if !trim {
+            let prefix = format!("{note}: {}:", dir.display());
+            assert!(error.starts_with(&prefix), "{error}");
+        }
+    }
+}
+
+#[test]
 fn whole_target_post_publish_claim_dir_failure_syncs_parent() {
     let lab = lab(1);
     lab.build(0);
@@ -7685,6 +7817,45 @@ fn whole_target_delete_refuses_clear_when_private_dir_name_exists() {
         pending_of(&lab, &target),
         Some(ferric::target::Pending::Claiming { .. })
     ));
+}
+
+#[test]
+fn claim_open_failure_reports_the_unverified_directory() {
+    let lab = lab(1);
+    lab.build(0);
+    let (target, aside, pending) = whole_target_recovery_record(&lab);
+    let ids = ferric::target::ids(&aside).unwrap();
+    let point = "prune.claim-dir-created";
+    let (mut pruner, pauses) =
+        pause_record_update(&lab, "live", point, "procscan-skip-uninspectable");
+    let dir = fs::read_dir(&lab.worktrees[0])
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ferric-claim-")
+        })
+        .unwrap()
+        .path();
+    let saved = lab.sb.root.join("saved-claim");
+    fs::rename(&dir, &saved).unwrap();
+    std::os::unix::fs::symlink(&saved, &dir).unwrap();
+    let cause = ferric::fsat::Dir::open(&dir).unwrap_err();
+    go(&pauses, point);
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    assert_eq!(fs::read_link(&dir).unwrap(), saved);
+    assert!(saved.is_dir());
+    assert_eq!(ferric::target::ids(&aside), Some(ids));
+    assert_eq!(pending_of(&lab, &target), Some(pending));
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    let outcome = &report["leftovers"][0]["outcome"];
+    assert_eq!(outcome["result"], "failed");
+    let error = outcome["error"].as_str().unwrap();
+    let detail = format!("cannot verify claim directory {}: {cause}", dir.display());
+    assert!(error.starts_with(&detail), "{error}");
+    assert!(error.contains("may remain"), "{error}");
 }
 
 #[test]

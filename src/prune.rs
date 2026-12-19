@@ -4805,10 +4805,11 @@ fn delete(
     // is gone), and only then release the locks and delete the copy.
     let previous = entry.pending.clone().expect("delete record");
     let spec = [ClaimSpec(&w, &aside, ids, true)];
-    let (claiming, copies) = match claim_copies(home, entry, Some("deleted"), &previous, &spec) {
-        Ok(claimed) => claimed,
-        Err(error) => return Outcome::Failed { error },
-    };
+    let (claiming, copies) =
+        match claim_copies(home, entry, Some("deleted"), &previous, &spec, |_| {}) {
+            Ok(claimed) => claimed,
+            Err(error) => return Outcome::Failed { error },
+        };
     let copy = &copies[0];
     let ent = OsStr::new(CLAIM_ENTRY);
     let bound = || {
@@ -4883,7 +4884,10 @@ fn delete(
             ),
             Err(error) => Outcome::Partial {
                 bytes: freed,
-                error: format!("delete {}: {error}", copy.path.display()),
+                error: format!(
+                    "copy removed; claim directory cleanup failed: {}: {error}",
+                    plan.worktree.join(&copy.dir_name).display()
+                ),
             },
         },
         Err(error) if crate::fsat::is_refusal(&error) => Outcome::Skipped {
@@ -5337,7 +5341,17 @@ fn remove_claim_dir_in(
     priv_name: Option<&OsStr>,
 ) -> io::Result<()> {
     crate::fault::pause("prune.before-claim-dir-remove");
-    parent.remove_verified_empty_dir(name, expected, priv_name)
+    let removed = parent.remove_verified_empty_dir(name, expected, priv_name);
+    match (removed, sync_cleanup_parent(parent)) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Ok(()), Err(sync)) => Err(io::Error::other(format!(
+            "removed, but the parent sync failed: {sync}"
+        ))),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(sync)) => Err(io::Error::other(format!(
+            "{error}; parent sync failed: {sync}"
+        ))),
+    }
 }
 
 fn sync_cleanup_parent(p: &crate::fsat::Dir) -> io::Result<()> {
@@ -5350,11 +5364,7 @@ fn sync_cleanup_parent(p: &crate::fsat::Dir) -> io::Result<()> {
 
 fn remove_claim_dir(worktree: &Path, copy: &ClaimedCopy) -> io::Result<()> {
     let w = open_verified_parent(worktree, copy.parent_ids)?;
-    let rm = remove_claim_dir_in(&w, &copy.dir_name, copy.claim_ids, Some(&copy.dir_rm));
-    if let (Err(rb), Err(se)) = (&rm, sync_cleanup_parent(&w)) {
-        return Err(io::Error::other(format!("{rb}; parent sync failed: {se}")));
-    }
-    rm
+    remove_claim_dir_in(&w, &copy.dir_name, copy.claim_ids, Some(&copy.dir_rm))
 }
 
 const MARKER_VETO: &str = "a claimed copy holds a ferric target marker or can't be checked";
@@ -5589,22 +5599,9 @@ fn claim_copies(
     state: Option<&str>,
     previous: &Pending,
     specs: &[ClaimSpec<'_>],
+    mut on_move: impl FnMut(&RemovalClaim),
 ) -> Result<(Pending, Vec<ClaimedCopy>), String> {
     let ok = |d: &crate::fsat::Dir, n: &OsStr, ids, dir: bool| matches!(d.ids(n), Ok(Some((now, is_dir))) if now == ids && (!dir || is_dir));
-    fn sync_cleanup(
-        p: &crate::fsat::Dir,
-        n: &OsStr,
-        ids: (u64, u64),
-        priv_rm: Option<&OsStr>,
-    ) -> Result<(), String> {
-        let rm = remove_claim_dir_in(p, n, ids, priv_rm);
-        match (rm, sync_cleanup_parent(p)) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Ok(()), Err(se)) => Err(format!("removed, but the parent sync failed: {se}")),
-            (Err(rb), Ok(())) => Err(rb.to_string()),
-            (Err(rb), Err(se)) => Err(format!("{rb}; parent sync failed: {se}")),
-        }
-    }
     let prefix = if matches!(previous, Pending::Trimming { .. }) {
         TRIM_CLAIM_PREFIX
     } else {
@@ -5627,11 +5624,18 @@ fn claim_copies(
             ".ferric-rm-{}",
             crate::fsat::random_hex().map_err(|e| format!("claim name: {e}"))?
         );
-        let (dir, st) =
-            s.0.make_new_child_stat(&name, 0o700)
-                .map_err(|e| format!("claim dir {}: {e}", pp.join(&name).display()))?;
+        s.0.mkdir_new(&name, 0o700)
+            .map_err(|e| format!("claim dir {}: {e}", pp.join(&name).display()))?;
+        crate::fault::pause("prune.claim-dir-created");
+        let (dir, st) = s.0.child_owned_stat(&name).map_err(|error| {
+            format!(
+                "cannot verify claim directory {}: {error}; \
+                 the new directory may remain",
+                pp.join(&name).display()
+            )
+        })?;
         let cleanup_one = |primary: String| -> String {
-            match sync_cleanup(s.0, &name, st.ids, Some(OsStr::new(&dir_rm))) {
+            match remove_claim_dir_in(s.0, &name, st.ids, Some(OsStr::new(&dir_rm))) {
                 Ok(()) => primary,
                 Err(rb) => format!(
                     "{primary}; cleanup {} (private {dir_rm}): {rb}",
@@ -5667,7 +5671,7 @@ fn claim_copies(
     let cleanup_staged = |mut primary: String, staged: &[(OsString, RemovalClaim, OsString)]| {
         for (s, (name, c, _)) in specs.iter().zip(staged) {
             let priv_rm = c.dir_rm.as_deref().map(OsStr::new);
-            if let Err(rb) = sync_cleanup(s.0, name, c.claim_ids, priv_rm) {
+            if let Err(rb) = remove_claim_dir_in(s.0, name, c.claim_ids, priv_rm) {
                 primary.push_str(&format!(
                     "; cleanup {} (private {}): {rb}",
                     Path::new(name).display(),
@@ -5712,6 +5716,7 @@ fn claim_copies(
         }
         s.0.rename_new_into(an, &dir, ent)
             .map_err(|e| format!("claim {}: {e}", c.aside.display()))?;
+        on_move(c);
     }
     crate::fault::pause("prune.claim-renamed");
     let mut copies = Vec::with_capacity(staged.len());
@@ -6892,7 +6897,7 @@ fn trim(
                 .iter()
                 .map(|(i, p, ids)| ClaimSpec(&renamed[*i].dir, p, *ids, false))
                 .collect();
-            match claim_copies(home, entry, None, &cleared, &specs) {
+            match claim_copies(home, entry, None, &cleared, &specs, |_| {}) {
                 Ok((claimed_rec, copies)) => {
                     let check: Vec<_> = asides
                         .iter()
@@ -7741,7 +7746,8 @@ fn finish_one(
                 };
             }
             let spec = [ClaimSpec(&w, aside, recorded, true)];
-            let (claiming, copies) = match claim_copies(home, &fresh, None, pending, &spec) {
+            let (claiming, copies) = match claim_copies(home, &fresh, None, pending, &spec, |_| {})
+            {
                 Ok(claimed) => claimed,
                 Err(error) => return Outcome::Failed { error },
             };
@@ -7818,7 +7824,10 @@ fn finish_one(
                         ),
                         Err(error) => Outcome::Partial {
                             bytes: freed,
-                            error: format!("delete {}: {error}", claim_copy.path.display()),
+                            error: format!(
+                                "copy removed; claim directory cleanup failed: {}: {error}",
+                                entry.worktree.join(&claim_copy.dir_name).display()
+                            ),
                         },
                     }
                 }
@@ -8248,7 +8257,10 @@ fn finish_one(
                     .iter()
                     .map(|&i| ClaimSpec(&found[i].0, found[i].3, found[i].2, false))
                     .collect();
-                match claim_copies(home, &fresh, None, pending, &specs) {
+                let mut moved = Vec::new();
+                match claim_copies(home, &fresh, None, pending, &specs, |claim| {
+                    moved.push((claim.claimed.clone(), claim.claim_ids));
+                }) {
                     Ok((rec, copies)) => {
                         let check: Vec<_> = claim_indices
                             .iter()
@@ -8280,9 +8292,39 @@ fn finish_one(
                         rec
                     }
                     Err(error) => {
+                        for (position, &index) in claim_indices.iter().enumerate() {
+                            let (dir, name, recorded, aside) = &found[index];
+                            let (path, now) = match moved.get(position) {
+                                Some((path, ids)) => {
+                                    let now = path
+                                        .parent()
+                                        .and_then(|parent| open_verified_parent(parent, *ids).ok())
+                                        .and_then(|claim| {
+                                            claim.ids(OsStr::new(CLAIM_ENTRY)).ok().flatten()
+                                        });
+                                    (path.as_path(), now)
+                                }
+                                None => (*aside, dir.ids(name).ok().flatten()),
+                            };
+                            let bytes = if let Some((ids, _)) = now
+                                && ids == *recorded
+                                && aside
+                                    .parent()
+                                    .is_some_and(|parent| parent_still(parent, dir))
+                            {
+                                size_of(aside, ids)
+                            } else {
+                                None
+                            };
+                            kept.add(path, bytes, "the removal claim could not be completed");
+                        }
                         drop((cargo_locks, trim_removal, kache, lease));
                         kept.emit(home, &entry.target);
-                        return Outcome::Failed { error };
+                        let mut notes = vec![error];
+                        notes.extend(recovery_notes(&errors, unmatched, &kept));
+                        return Outcome::Failed {
+                            error: notes.join("; "),
+                        };
                     }
                 }
             };
