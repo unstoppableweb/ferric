@@ -8605,7 +8605,7 @@ fn a_permission_error_never_clears_a_leftover_record() {
 }
 
 #[test]
-fn ordinary_trim_counts_removed_files_and_runs_gc_once() {
+fn ordinary_trim_reports_partial_progress_and_runs_gc_only_for_freed_bytes() {
     check_ordinary_trim_progress(false);
     check_ordinary_trim_progress(true);
 }
@@ -8639,7 +8639,17 @@ fn check_ordinary_trim_progress(empty: bool) {
             .contains("injected failure after an unlink")
     );
     assert_eq!(events(&lab, "prune.gc"), usize::from(removed > 0));
-    assert_eq!(action["result"]["result"], "failed");
+    assert_eq!(events(&lab, "prune.action"), 1);
+    assert_eq!(action["action"], "trim");
+    assert_eq!(
+        action["result"]["result"], "partial",
+        "live trim progress: {action}"
+    );
+    assert_eq!(
+        action["result"]["error"],
+        "delete the aside: injected failure after an unlink"
+    );
+    assert_eq!(action["result"]["bytes"], removed, "live trim result bytes");
     assert_eq!(action["bytes"], removed);
     let survivor = fs::read_dir(&copy).unwrap().next().unwrap().unwrap().path();
     let contents = fs::read(&survivor).unwrap();

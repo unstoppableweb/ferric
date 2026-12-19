@@ -131,6 +131,8 @@ pub struct Item {
     /// It is the identity of the entry that was measured (`bytes`).
     #[serde(skip)]
     ids: Option<(u64, u64)>,
+    /// Whether measurement succeeded without skipping entries, so a retained
+    /// copy's measured zero can be distinguished from an unknown size.
     #[serde(skip)]
     measurement_complete: bool,
     /// The allocated bytes of the largest file under it (a sweep candidate,
@@ -6577,7 +6579,7 @@ fn trim(
         }
     };
     let mut moves: Vec<TrimMove<'_>> = Vec::new();
-    let mut failures: Vec<(&Item, String, u64)> = Vec::new();
+    let mut failures: Vec<(&Item, String, Option<u64>)> = Vec::new();
     // One rule: in a SWEEP, a candidate that drops out after the selection and
     // before the record leaves the WHOLE target (nothing is recorded or
     // renamed). An ordinary aged trim skips only that item: its eligibility is
@@ -6590,7 +6592,7 @@ fn trim(
                     reason: format!("left alone: {}: {why}", $item.path.display()),
                 };
             }
-            failures.push(($item, why, 0));
+            failures.push(($item, why, None));
             continue;
         }};
     }
@@ -6777,13 +6779,13 @@ fn trim(
             failures.push((
                 m.item,
                 "it isn't the planned entry at the rename".to_owned(),
-                0,
+                None,
             ));
             continue;
         }
         crate::fault::pause("prune.trim-renaming-item");
         match m.dir.rename_new(name, &m.aside) {
-            Err(error) => failures.push((m.item, format!("rename aside: {error}"), 0)),
+            Err(error) => failures.push((m.item, format!("rename aside: {error}"), None)),
             // The rename reaches the disk before anything is deleted.
             Ok(()) => {
                 // None when the read fails or the entry is gone: the verify
@@ -6813,7 +6815,7 @@ fn trim(
                     Ok(()) => renamed.push(m),
                     Err(error) => {
                         keep_record = true;
-                        failures.push((m.item, format!("sync the rename aside: {error}"), 0));
+                        failures.push((m.item, format!("sync the rename aside: {error}"), None));
                         unsynced.push(m);
                     }
                 }
@@ -7104,7 +7106,7 @@ fn trim(
                 let bytes = claimed.as_ref().map_or(m.item.bytes, |_| progress.bytes);
                 partial_removal = true;
                 maybe_freed += bytes;
-                failures.push((m.item, format!("delete the aside: {error}"), bytes));
+                failures.push((m.item, format!("delete the aside: {error}"), Some(bytes)));
             }
         }
     }
@@ -7271,17 +7273,13 @@ fn trim(
     }
 }
 
-fn emit_trim_failure(home: &Home, plan: &Plan, item: &Item, error: &str, bytes: u64) {
-    emit_action(
-        home,
-        plan,
-        "trim",
-        &item.path,
-        bytes,
-        &Outcome::Failed {
-            error: error.to_owned(),
-        },
-    );
+fn emit_trim_failure(home: &Home, plan: &Plan, item: &Item, error: &str, bytes: Option<u64>) {
+    let error = error.to_owned();
+    let result = match bytes {
+        Some(bytes) => Outcome::Partial { bytes, error },
+        None => Outcome::Failed { error },
+    };
+    emit_action(home, plan, "trim", &item.path, result.freed(), &result);
 }
 
 /// The outcome of a trim: whether any item was deleted in whole or in part
