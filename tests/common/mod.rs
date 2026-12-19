@@ -42,7 +42,7 @@ pub struct Supervised {
 
 impl Supervised {
     pub fn spawn(mut cmd: Command) -> Supervised {
-        let child = ferric::sig::ChildGroup::spawn(&mut cmd).expect("spawn shim");
+        let child = retry_busy(|| ferric::sig::ChildGroup::spawn(&mut cmd));
         let pgid = child.pgid();
         Supervised {
             child,
