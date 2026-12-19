@@ -19,6 +19,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::config::Config;
 use crate::home::{Home, Pool};
+use crate::{escape_controls, escape_path};
 
 /// The cargo arguments a pre-warm runs when none are given.
 pub const DEFAULT_ARGS: [&str; 3] = ["test", "--workspace", "--no-run"];
@@ -166,7 +167,7 @@ pub fn run(
     let Some(repo) = crate::target::repo_of(&worktree) else {
         eprintln!(
             "ferric: {} isn't in a git checkout ferric manages",
-            worktree.display()
+            escape_path(&worktree)
         );
         return Ok(ExitCode::from(crate::exit::USAGE));
     };
@@ -189,8 +190,8 @@ pub fn run(
         if let Some(donor) = ready.first() {
             eprintln!(
                 "ferric: {} already has a donor ({}); nothing to warm (--force runs it anyway)",
-                repo.display(),
-                donor.display()
+                escape_path(&repo),
+                escape_path(donor)
             );
             return Ok(ExitCode::SUCCESS);
         }
@@ -285,10 +286,10 @@ pub fn status(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
         let store = |n: Option<u64>| n.map_or_else(|| "?".to_owned(), |n| n.to_string());
         println!(
             "{}: {} in {} ({}), store entries {} -> {}, {} s",
-            record.repo.display(),
+            escape_path(&record.repo),
             rc,
-            record.worktree.display(),
-            record.args.join(" "),
+            escape_path(&record.worktree),
+            escape_controls(&record.args.join(" ")),
             store(record.store_entries_before),
             store(record.store_entries_after),
             record.finished_ms.saturating_sub(record.started_ms) / 1000
@@ -357,7 +358,7 @@ pub fn wait(
     let Some(repo) = crate::target::repo_of(&dir) else {
         eprintln!(
             "ferric: {} isn't in a git checkout ferric manages",
-            dir.display()
+            escape_path(&dir)
         );
         return Ok(ExitCode::from(crate::exit::USAGE));
     };
@@ -367,7 +368,7 @@ pub fn wait(
     let Some(compiler) = compiler_by(home, cfg, &dir, &[], deadline) else {
         eprintln!(
             "ferric: {} isn't ready: the compiler couldn't be identified in time",
-            repo.display()
+            escape_path(&repo)
         );
         return Ok(ExitCode::from(1));
     };
@@ -379,7 +380,7 @@ pub fn wait(
         }
         if now >= deadline {
             let why = why.unwrap_or("the timeout passed while checking");
-            eprintln!("ferric: {} isn't ready: {why}", repo.display());
+            eprintln!("ferric: {} isn't ready: {why}", escape_path(&repo));
             return Ok(ExitCode::from(1));
         }
         std::thread::sleep(Duration::from_secs(1).min(deadline - now));

@@ -63,6 +63,7 @@ use crate::config::Config;
 use crate::fsat;
 use crate::home::Home;
 use crate::kachecli::{self, Clean, CleanTarget, Disk, Store, Volume};
+use crate::{escape_controls, escape_path};
 
 /// The hidden subcommand that runs [`refresh_worker`]: `ferric --home <home>
 /// report-refresh`.
@@ -1208,7 +1209,7 @@ fn render(report: &Report, refresh: bool, refresh_pid: Option<u32>) -> String {
         }
         _ => out.push_str(&format!(
             "store   unavailable: {}\n",
-            report.stats_error.as_deref().unwrap_or("no answer")
+            escape_controls(report.stats_error.as_deref().unwrap_or("no answer"))
         )),
     }
     let cache = &report.cache;
@@ -1229,7 +1230,7 @@ fn render(report: &Report, refresh: bool, refresh_pid: Option<u32>) -> String {
     out.push_str(&line);
     out.push('\n');
     if let Some(error) = &cache.error {
-        out.push_str(&format!("        {error}\n"));
+        out.push_str(&format!("        {}\n", escape_controls(error)));
     }
     if report.targets.is_empty() {
         out.push_str("no targets\n");
@@ -1246,13 +1247,13 @@ fn render(report: &Report, refresh: bool, refresh_pid: Option<u32>) -> String {
                     .as_ref()
                     .and_then(|k| k.idle_seconds)
                     .map_or_else(|| "-".to_owned(), age_text),
-                t.hint.clone().unwrap_or_else(|| "-".to_owned()),
-                t.state.clone().unwrap_or_else(|| "-".to_owned()),
-                escape_controls(&t.target.display().to_string()),
+                escape_controls(t.hint.as_deref().unwrap_or("-")),
+                escape_controls(t.state.as_deref().unwrap_or("-")),
+                escape_path(&t.target),
                 match (&t.unmanaged_reason, t.registered) {
                     (None, _) => "managed".to_owned(),
-                    (Some(reason), true) => format!("unmanaged ({reason})"),
-                    (Some(reason), false) => reason.clone(),
+                    (Some(reason), true) => format!("unmanaged ({})", escape_controls(reason)),
+                    (Some(reason), false) => escape_controls(reason),
                 },
             ]
         })
@@ -1325,20 +1326,6 @@ fn render(report: &Report, refresh: bool, refresh_pid: Option<u32>) -> String {
                     ));
                 }
             }
-        }
-    }
-    out
-}
-
-/// Escapes control characters so untrusted file names in error messages cannot
-/// forge report lines or emit terminal control sequences.
-fn escape_controls(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if ch.is_control() {
-            out.extend(ch.escape_default());
-        } else {
-            out.push(ch);
         }
     }
     out
