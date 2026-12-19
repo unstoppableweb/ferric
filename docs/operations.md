@@ -34,6 +34,23 @@ ferric doctor
 You can use a different installation directory. `ferric setup` creates `~/.ferric` unless you set `$FERRIC_HOME`.
 It links `bin/ferric` next to the Cargo shim. `eval` sets `PATH`, `FERRIC_HOME`, and `CARGO_BUILD_JOBS` for this shell only.
 
+## Optional check slot
+
+Stop new launches. Drain all shims, waiters, claims and holders.
+Use the same home and binary in all shells. Start with a Build
+capacity of 1 to 4. Confirm that all pools and queues are free.
+
+```sh
+ferric slots --read-only --json
+ferric setup --check-slot
+ferric slots --json
+ferric doctor
+```
+
+Confirm `capacity=4` and `check_slot=3` before you resume launches.
+Format 2 binaries refuse admission and resize in this Build pool.
+Do not rewrite the format marker. Use a separate home to downgrade.
+
 ## Optional Kache setup
 
 Kache is a cache that shares build output between worktrees. Without Kache, ferric still provides slots, free-space floors, target leases, and the recursion guard.

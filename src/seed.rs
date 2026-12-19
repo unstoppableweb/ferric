@@ -608,7 +608,7 @@ fn var(env: &[(OsString, OsString)], name: &str) -> Option<OsString> {
 /// once. In one directory cargo reads `config` when both it and
 /// `config.toml` exist. Without `local`, only `$CARGO_HOME`'s. `None`: a file
 /// couldn't be read (or isn't UTF-8) or isn't a TOML table.
-fn cargo_configs(
+pub(crate) fn cargo_configs(
     origin: &Path,
     cwd: &Path,
     env: &[(OsString, OsString)],

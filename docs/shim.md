@@ -161,6 +161,21 @@ ferric refuses pools on NFS, SMB/CIFS, or FUSE because file locks do not hold ac
 
 #### Pool formats
 
+Build format 2 has only general slots, even at capacity 4.
+With [offline setup](operations.md#optional-check-slot), format 3
+reserves index 3 for checks. They use only that index while active.
+At capacity 1 to 3, checks use general slots. Index 3 drains and
+keeps its lending rule. Setup and resize keep the reservation.
+Checks can nest under any lender. A check slot or its live claim
+refuses other heavy commands. Cold, Seed and space limits still apply.
+
+This is admission policy, not a sandbox. Only literal `check` and
+`clippy` qualify. Clippy needs the same proxy as Cargo in both
+Cargo home and PATH. Allowed options are `+toolchain`, quiet or
+up to two verbose flags, color, locked, offline, frozen and `--lib`.
+Only Clippy accepts `-- -D warnings`. Aliases, included or unreadable
+config, other flags and uncertain resolution use general slots.
+
 If an older ferric still runs during an upgrade, ferric reads pids from its plain JSON records from before the ledger. A record with no build ancestor is not a match. The build waits for that slot as usual. A record with an ancestor pid is unknown because ferric cannot verify its holder. An unreadable record is also unknown.
 ferric does not count claims from older nested builds. A pool can briefly admit one extra build under a lender. ferric refuses a pool with a newer `format` marker than it supports. It never rewrites it.
 

@@ -99,6 +99,62 @@ pub fn heavy(args: &[OsString]) -> Option<&str> {
     subcommand(args).filter(|s| !LIGHT.contains(s))
 }
 
+fn check_request(args: &[OsString], cargo: &Path, env: &[(OsString, OsString)]) -> Option<()> {
+    let mut words = args.iter().map(|arg| arg.to_str()).peekable();
+    if let Some(Some(tool)) = words.peek().copied()
+        && let Some(name) = tool.strip_prefix('+')
+    {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            return None;
+        }
+        words.next();
+    }
+    let mut command = None;
+    let mut lib = false;
+    let mut verbosity = 0;
+    while let Some(word) = words.next() {
+        match word? {
+            name @ ("check" | "clippy") if command.is_none() => command = Some(name),
+            "--lib" if command.is_some() && !lib => lib = true,
+            "--locked" | "--offline" | "--frozen" => {}
+            "-q" | "--quiet" if verbosity == 0 => verbosity = -1,
+            "-v" | "--verbose" if (0..2).contains(&verbosity) => verbosity += 1,
+            "-vv" if verbosity == 0 => verbosity = 2,
+            "--color" if matches!(words.next()??, "auto" | "always" | "never") => {}
+            "--color=auto" | "--color=always" | "--color=never" => {}
+            "--" if command == Some("clippy")
+                && words.by_ref().eq([Some("-D"), Some("warnings")]) =>
+            {
+                break;
+            }
+            _ => return None,
+        }
+    }
+    let command = command?;
+    if command == "clippy"
+        && (std::env::var_os("CARGO_ALIAS_CLIPPY").is_some() || !resolve::clippy_proxy(cargo)?)
+    {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok()?;
+    for (_, table) in seed::cargo_configs(&cwd, &cwd, env, true)? {
+        if table.contains_key("include")
+            || table.get("alias").is_some_and(|aliases| {
+                aliases
+                    .as_table()
+                    .is_none_or(|names| names.contains_key(command))
+            })
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
 /// The admission class of a build (phase 01 has two).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -400,6 +456,13 @@ pub fn run_with(
         })
         .flatten();
     let mut seed_state = SeedState {
+        check_only: !options.force_prewarm
+            && matches!(heavy(&args), Some("check" | "clippy"))
+            && matches!(
+                slots::check_format(&home.pool_dir(Pool::Build)),
+                Ok(Some(_))
+            )
+            && check_request(&args, &real, &probe_env).is_some(),
         eligible: None,
         budget: seed::Budget::new(&cfg),
         cold: false,
@@ -1398,9 +1461,10 @@ fn nest_or_admit(
     seed: &mut SeedState,
     ledger_notices: &mut HashSet<String>,
 ) -> Result<Locks, Refusal> {
-    let ancestry = slots::Ancestry::current().map_err(|e| {
+    let mut ancestry = slots::Ancestry::current().map_err(|e| {
         Refusal::Internal(anyhow::Error::from(e).context("list this build's ancestors"))
     })?;
+    ancestry.check_only = seed.check_only;
     let cap = usize::try_from(cfg.shim.max_nested).unwrap_or(1);
     let build = home.pool_dir(Pool::Build);
     let entry = slots::Entry::current(Pool::Build.name(), command);
@@ -1515,6 +1579,7 @@ impl UnknownRetry {
 /// applies, its budget (which runs across every pass), and its outcome.
 #[derive(Debug)]
 struct SeedState {
+    check_only: bool,
     /// The target, its repo and its `rustc`, when seeding applies.
     eligible: Option<Eligible>,
     budget: seed::Budget,

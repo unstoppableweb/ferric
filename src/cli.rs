@@ -57,6 +57,9 @@ enum Command {
         /// Capacity of the build slot pool.
         #[arg(long, value_name = "N")]
         slots: Option<usize>,
+        /// Reserve Build index 3 for checks in an idle installation.
+        #[arg(long, conflicts_with_all = ["slots", "kache_bin", "rewrite_kache_config"])]
+        check_slot: bool,
         /// Path to the pinned Kache binary (saved in ferric's config).
         #[arg(long, value_name = "PATH")]
         kache_bin: Option<PathBuf>,
@@ -339,9 +342,15 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
     match command {
         Command::Setup {
             slots,
+            check_slot,
             kache_bin,
             rewrite_kache_config,
         } => {
+            if check_slot {
+                slots::enable_check_slot(home)?;
+                println!("build: capacity=4 check_slot=3");
+                return Ok(ExitCode::SUCCESS);
+            }
             setup::setup(home, cfg, slots, kache_bin.as_deref(), rewrite_kache_config)?;
             println!("created ferric layout under {}", home.root().display());
             println!("  shim: {}", home.shim_path().display());
@@ -458,6 +467,9 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                         usage.capacity,
                         usage.waiting.len()
                     );
+                    if let Some(index) = usage.check_slot {
+                        println!("  check_slot={index}");
+                    }
                     for held in &usage.held {
                         match &held.entry {
                             Some(entry) => {
@@ -1089,6 +1101,9 @@ fn slots_read_only(home: &Home, json: bool) -> anyhow::Result<ExitCode> {
             pool.ledger.label(),
             ledger_file
         );
+        if let Some(index) = pool.check_slot {
+            println!("  check_slot={index}");
+        }
         if let Some(detail) = &pool.detail {
             println!("  detail: {detail}");
         }
