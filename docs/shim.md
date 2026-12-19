@@ -195,9 +195,19 @@ On Linux, a build that waits through an upgrade starts its holder from `/proc/se
 ferric opens each `slots/<pool>`, `targets/`, and `leases/` directory once from its parent. It does not follow a symlink. It requires a directory that belongs to this user.
 ferric opens, creates, renames, and removes files relative to that open directory. It uses `O_NOFOLLOW` and requires regular files that belong to this user. This applies to slot files, `ledger.lock`, `ledger.owner`, `capacity`, `nest/` and `waiting/` records, registry records, and lease files.
 
-A file that ferric opens for writing must have exactly one link. A planted hard link could otherwise name a file elsewhere. ferric does not truncate files in place. It uses `O_EXCL` to make temporary files, waiter records, and claim records. It removes stale pool temporary files under the exclusive ledger.
+A file that ferric opens for writing must have exactly one link. A planted hard link could otherwise name a file elsewhere. ferric does not truncate files in place. It uses `O_EXCL` to make temporary files, waiter records, and claim records.
 
-An older ferric home needs no setup step to continue working. ferric refuses symlinks at `slots/<pool>`, `targets/`, or `leases/` (`O_NOFOLLOW`). A symlink at `FERRIC_HOME` or `slots/` still works. ferric resolves each once as a trusted parent.
+Under the exclusive ledger, normal cleanup removes stale temporary files
+in the pool root and `nest/`. It leaves files it cannot verify or open
+for reading and writing (for example, mode `0444` for a normal user).
+
+ferric creates pools, `space/`, `nest/` and `waiting/` with mode `0700`.
+It accepts existing directories such as `0755` and `0750` without
+changing their modes. It refuses group or other write access even with
+the sticky bit. Stop builds and check ownership and permissions before
+correcting such a directory.
+
+ferric refuses symlinks at `slots/<pool>`, `targets/`, or `leases/` (`O_NOFOLLOW`). A symlink at `FERRIC_HOME` or `slots/` still works. ferric resolves each once as a trusted parent.
 
 **Do not grant a directory to a sandbox yet.** A process with write access to a pool directory can race the single-link check. It can remove a hard link's name in the pool just after ferric opens the file. A grant requires further design.
 Never grant `targets/`, `leases/`, or their parents to a sandbox. Prune trusts these directories for recovery. A replacement lease file can make the build and the pruner use different locks.
