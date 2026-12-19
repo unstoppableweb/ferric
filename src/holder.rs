@@ -882,6 +882,17 @@ fn linger_watch(listed: &[(i32, u64)]) {
             crate::fault::trace("holder.linger-done");
             return;
         }
+        #[cfg(debug_assertions)]
+        if reused && listed_alive {
+            crate::fault::trace("holder.linger-listed-after-reuse");
+        }
+        #[cfg(debug_assertions)]
+        if listed_alive
+            && !group_alive
+            && std::env::var(crate::fault::FAULT_ENV).as_deref() == Ok("holder-inspect-error")
+        {
+            crate::fault::trace("holder.linger-inspect-error");
+        }
         thread::sleep(Duration::from_millis(200));
     }
 }
