@@ -1406,7 +1406,7 @@ fn space_gate(
                         .slots_dir()
                         .canonicalize()
                         .and_then(|slots| crate::fsat::Dir::open(&slots))
-                        .and_then(|slots| slots.make_child(std::ffi::OsStr::new("space")));
+                        .and_then(|slots| slots.make_pool_child(std::ffi::OsStr::new("space")));
                     floor.waiter = Some(
                         slots::wait_record(&pool, &slots::Entry::current("space", command)).ok(),
                     );

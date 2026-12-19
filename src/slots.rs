@@ -721,17 +721,18 @@ fn slot_name(slot: usize) -> std::ffi::OsString {
 
 /// The pool directory `dir`, opened as shared state: never
 /// through a symlink, a directory of this user, and every entry in it
-/// reached through this descriptor (see [`crate::fsat::Dir::open_last`]).
+/// reached through this descriptor (see [`crate::fsat::Dir::pool_child`]).
 /// Its parent is trusted: only a pool directory itself may ever be granted
 /// to a sandbox, never `slots/` or `FERRIC_HOME`.
 fn pool(dir: &Path) -> io::Result<Dir> {
-    Dir::open_last(dir)
+    let (parent, name) = Dir::open_parent(dir)?;
+    parent.pool_child(name)
 }
 
 /// The pool's subdirectory `name` (`nest`, `waiting`); `Ok(None)` when it
 /// doesn't exist.
 fn sub(pool: &Dir, name: &str) -> io::Result<Option<Dir>> {
-    match pool.child_owned(OsStr::new(name)) {
+    match pool.pool_child(OsStr::new(name)) {
         Ok(dir) => Ok(Some(dir)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -826,7 +827,7 @@ fn require_unlocked(dir: &Dir, name: &OsStr) -> io::Result<()> {
 }
 
 fn require_idle_waiters(pool: &Dir) -> io::Result<()> {
-    let waiting = pool.child_owned(OsStr::new("waiting"))?;
+    let waiting = pool.pool_child(OsStr::new("waiting"))?;
     let (entries, overflow) = waiting.entries_limited(READ_ONLY_MAX_DIR_ENTRIES)?;
     if overflow {
         return Err(io::Error::other("too many waiter files"));
@@ -872,7 +873,7 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
         return Err(invalid());
     }
     let mut present = 0;
-    let nest = pool.child_owned(OsStr::new("nest"))?;
+    let nest = pool.pool_child(OsStr::new("nest"))?;
     for (area, dir) in [("pool", pool), ("nest", &nest)] {
         let (entries, overflow) = dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES)?;
         if overflow {
@@ -918,13 +919,8 @@ fn require_idle_pool(pool: &Dir, kind: Pool) -> io::Result<()> {
 fn resize(dir: &Path, capacity: usize) -> io::Result<()> {
     // Only the pool's own directories: its parent must already exist, so a
     // stray `FERRIC_HOME` never gets created along with its ancestors.
-    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} has no parent directory", dir.display()),
-        ));
-    };
-    let pool = Dir::open(&parent.canonicalize()?)?.make_child(name)?;
+    let (parent, name) = Dir::open_parent(dir)?;
+    let pool = parent.make_pool_child(name)?;
     // Setup and resize refuse the same filesystems admission does.
     check_filesystem(dir)?;
     let _ledger = Ledger::exclusive(dir)?;
@@ -934,8 +930,8 @@ fn resize(dir: &Path, capacity: usize) -> io::Result<()> {
             "the check pool supports at most four slots",
         ));
     }
-    pool.make_child(OsStr::new("waiting"))?;
-    pool.make_child(OsStr::new("nest"))?;
+    pool.make_pool_child(OsStr::new("waiting"))?;
+    pool.make_pool_child(OsStr::new("nest"))?;
     // Opened for writing: a slot file with other links (a hard link to a
     // file elsewhere) is refused.
     for slot in 0..capacity {
@@ -1075,7 +1071,7 @@ fn live_claims(dir: &Path) -> io::Result<BTreeMap<usize, usize>> {
 /// another one was left by a crash.
 #[cfg(test)]
 fn remove_stale_temps(nest: &Path) {
-    if let Ok(nest) = Dir::open_last(nest) {
+    if let Ok(nest) = pool(nest) {
         remove_stale_temps_in(&nest);
     }
 }
@@ -1085,12 +1081,14 @@ fn remove_stale_temps_in(dir: &Dir) {
         if !name.to_str().is_some_and(|text| text.starts_with(".tmp.")) {
             continue;
         }
+        crate::fault::pause("slots.temp-listed");
         let Ok(Some(listed)) = dir.stat(&name) else {
             continue;
         };
         if !listed.is_file || listed.ids.1 != inode {
             continue;
         }
+        crate::fault::pause("slots.temp-checked");
         let Ok(file) = dir.open_file(&name, libc::O_RDWR) else {
             continue;
         };
@@ -1106,6 +1104,17 @@ fn remove_stale_temps_in(dir: &Dir) {
             && current.ids == opened.ids
         {
             let _ = dir.unlink(&name);
+            continue;
+        }
+        #[cfg(debug_assertions)]
+        if crate::fault::active("temp-check-open") {
+            use std::os::unix::fs::MetadataExt as _;
+            if file
+                .metadata()
+                .is_ok_and(|meta| meta.nlink() == 0 && (meta.dev(), meta.ino()) == opened.ids)
+            {
+                crate::fault::trace("slots.temp-held");
+            }
         }
     }
 }
@@ -1506,7 +1515,7 @@ pub fn admit_within(
 /// it unlocked or empty. The link never replaces an existing name (a claim
 /// whose shim died, with a pid a new nested build reuses, stays counted).
 fn publish_claim(dir: &Path, slot: usize, claim: &Entry) -> io::Result<File> {
-    let nest = pool(dir)?.make_child(OsStr::new("nest"))?;
+    let nest = pool(dir)?.make_pool_child(OsStr::new("nest"))?;
     let (file, temporary) = nest.create_temp()?;
     let publish = || -> io::Result<()> {
         if !try_probe(&file, true)? {
@@ -1654,7 +1663,7 @@ pub fn wait_record(dir: &Path, entry: &Entry) -> io::Result<Waiter> {
         crate::fault::pause("waiter.before-ledger");
         Some(existing_ledger(&pool, false)?)
     };
-    let waiting = pool.make_child(OsStr::new("waiting"))?;
+    let waiting = pool.make_pool_child(OsStr::new("waiting"))?;
     // A new file (`O_EXCL`), never one already there: a planted entry
     // can't carry the record anywhere else.
     let (file, temporary) = waiting.create_temp()?;
@@ -2180,7 +2189,7 @@ fn census_pool(dir: &Path) -> io::Result<Dir> {
     {
         crate::lease::open_census_parent(home)?;
     }
-    crate::lease::open_census_parent(parent)?.child_owned(name)
+    crate::lease::open_census_parent(parent)?.pool_child(name)
 }
 
 /// Probes one pool read-only at one instant. Never creates files, rewrites

@@ -10,6 +10,8 @@ use std::path::Path;
 
 use common::Sandbox;
 use ferric::home::Pool;
+use ferric::lease::ProbeState;
+use ferric::slots;
 
 const CANARY: &str = "canary: do not touch\n";
 
@@ -1102,6 +1104,166 @@ fn a_hard_linked_ledger_owner_is_never_written_through() {
     assert_eq!(code, Some(0), "{}", run.stderr());
 }
 
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    path.metadata().unwrap().permissions().mode() & 0o7777
+}
+
+fn set_mode(path: &Path, bits: u32) {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(bits)).unwrap();
+}
+
+fn pool_dirs(pool: &Path) -> [std::path::PathBuf; 3] {
+    [pool.to_owned(), pool.join("nest"), pool.join("waiting")]
+}
+
+fn setup_succeeds(sb: &Sandbox) -> bool {
+    sb.command(common::FERRIC)
+        .arg("setup")
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+#[test]
+fn setup_resize_and_lazy_publication_create_private_directories() {
+    let sb = Sandbox::new(
+        1,
+        r#"echo ran >> "$LOG"
+if [ -z "$NESTED" ]; then NESTED=1 cargo build; fi"#,
+    );
+    let space = sb.home().slots_dir().join("space");
+    let fresh = sb.root.join("fresh");
+    slots::ensure_pool(&fresh, 1).unwrap();
+    for dir in Pool::ALL
+        .into_iter()
+        .flat_map(|pool| pool_dirs(&sb.pool(pool)))
+        .chain(pool_dirs(&fresh))
+        .chain([space.clone(), space.join("waiting")])
+    {
+        assert_eq!(mode(&dir), 0o700, "new directory {dir:?}");
+    }
+
+    let build = sb.pool(Pool::Build);
+    let waiting = build.join("waiting");
+    fs::rename(&waiting, sb.root.join("waiting")).unwrap();
+    drop(slots::wait_record(&build, &slots::Entry::current("build", "build")).unwrap());
+    assert_eq!(mode(&waiting), 0o700, "lazy waiting");
+    fs::rename(build.join("nest"), sb.root.join("nest")).unwrap();
+    fs::rename(&space, sb.root.join("space")).unwrap();
+    let free = sb.root.join("free");
+    fs::write(&free, (100_u64 << 30).to_string()).unwrap();
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            (
+                "CARGO_TARGET_DIR",
+                sb.root.join("ws/target").to_str().unwrap(),
+            ),
+            ("FERRIC_TEST_FREE_BYTES", free.to_str().unwrap()),
+            ("FERRIC_TEST_SPACE_POLL_MS", "100"),
+            (
+                "FERRIC_TEST_PAUSE",
+                &format!("waiter.created:{}", sb.root.display()),
+            ),
+        ],
+    );
+    wait_for_record_pause(&sb.root, "waiter.created");
+    assert_eq!(mode(&space), 0o700, "lazy space");
+    assert_eq!(mode(&space.join("waiting")), 0o700);
+    fs::write(&free, (500_u64 << 30).to_string()).unwrap();
+    fs::write(sb.root.join("waiter.created.go"), "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(sb.log_lines(), ["ran", "ran"]);
+    assert_eq!(mode(&build.join("nest")), 0o700, "lazy nest");
+}
+
+#[test]
+fn existing_pool_directories_keep_nonwritable_group_and_other_modes() {
+    for bits in [0o755, 0o750] {
+        let sb = Sandbox::new(1, "exit 0");
+        let build = sb.pool(Pool::Build);
+        let space = sb.home().slots_dir().join("space");
+        let dirs = pool_dirs(&build)
+            .into_iter()
+            .chain([space.clone(), space.join("waiting")]);
+        for dir in dirs.clone() {
+            set_mode(&dir, bits);
+        }
+        assert!(setup_succeeds(&sb), "legacy setup");
+        slots::ensure_pool(&build, 2).unwrap();
+        assert_eq!(sb.cargo(&["build"], &[]).wait(), Some(0));
+        assert_eq!(slots::read_only(&build).state, ProbeState::Free);
+        assert_eq!(slots::read_only_wait_queue(&space).state, ProbeState::Free);
+        assert!(sb.enable_check_slot());
+        for dir in dirs {
+            assert_eq!(mode(&dir), bits, "mode changed at {dir:?}");
+        }
+    }
+}
+
+#[test]
+fn writable_pool_directories_refuse_use_and_report_unknown() {
+    let sb = Sandbox::new(1, "exit 0");
+    let build = sb.pool(Pool::Build);
+    let space = sb.home().slots_dir().join("space");
+    let entry = slots::Entry::current("build", "build");
+    for bits in [0o770, 0o702, 0o1777] {
+        for dir in pool_dirs(&build)
+            .into_iter()
+            .chain([space.clone(), space.join("waiting")])
+        {
+            set_mode(&dir, bits);
+            let census = if dir.starts_with(&space) {
+                slots::read_only_wait_queue(&space)
+            } else {
+                slots::read_only(&build)
+            };
+            assert_eq!(census.state, ProbeState::Unknown, "census {bits:o} {dir:?}");
+            assert!(!sb.enable_check_slot(), "enable accepted {dir:?}");
+            let temp = dir.join(".tmp.1.deadbeef");
+            fs::write(&temp, CANARY).unwrap();
+            let result = if dir.starts_with(&space) {
+                slots::wait_record(&space, &entry).map(drop)
+            } else if dir.ends_with("waiting") {
+                slots::wait_record(&build, &entry).map(drop)
+            } else {
+                slots::try_acquire(&build, &entry).map(drop)
+            };
+            assert_eq!(
+                result.unwrap_err().kind(),
+                std::io::ErrorKind::PermissionDenied
+            );
+            assert!(!setup_succeeds(&sb), "setup accepted {dir:?}");
+            assert_eq!(mode(&dir), bits);
+            assert!(unchanged(&temp));
+            fs::remove_file(temp).unwrap();
+            set_mode(&dir, 0o700);
+        }
+    }
+    assert!(sb.enable_check_slot());
+}
+
+#[test]
+fn setup_does_not_create_waiting_through_a_pool_link() {
+    let sb = Sandbox::new(1, "exit 0");
+    for pool in [sb.pool(Pool::Build), sb.home().slots_dir().join("space")] {
+        let original = sb.root.join("original");
+        let outside = sb.root.join(pool.file_name().unwrap());
+        fs::create_dir(&outside).unwrap();
+        fs::rename(&pool, &original).unwrap();
+        plant(&pool, &outside);
+        let accepted = setup_succeeds(&sb);
+        let created = outside.join("waiting").try_exists().unwrap();
+        assert!(!created, "followed pool link");
+        assert!(!accepted);
+        fs::remove_file(&pool).unwrap();
+        fs::rename(&original, &pool).unwrap();
+    }
+}
+
 #[test]
 fn a_stale_temporary_file_in_the_pool_is_removed() {
     use std::os::unix::fs::FileTypeExt as _;
@@ -1112,8 +1274,25 @@ fn a_stale_temporary_file_in_the_pool_is_removed() {
     let canary = canary(&sb);
     let build = sb.pool(Pool::Build);
     let dirs = [build.clone(), build.join("nest")];
+    let mut protected = Vec::new();
     for dir in &dirs {
         fs::write(dir.join(".tmp.1.deadbeef"), "stale").unwrap();
+        for name in [".tmp.uid-check", ".tmp.readonly"] {
+            let path = dir.join(name);
+            fs::write(&path, CANARY).unwrap();
+            if name == ".tmp.readonly" {
+                set_mode(&path, 0o444);
+                if fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .is_ok()
+                {
+                    continue;
+                }
+            }
+            protected.push((ferric::target::ids(&path).unwrap(), path));
+        }
         plant(&dir.join(".tmp.link"), &canary);
         fs::hard_link(&canary, dir.join(".tmp.hard")).unwrap();
         fs::create_dir(dir.join(".tmp.dir")).unwrap();
@@ -1125,8 +1304,12 @@ fn a_stale_temporary_file_in_the_pool_is_removed() {
                 .success()
         );
     }
-    let mut run = sb.cargo(&["build"], &[]);
+    let mut run = sb.cargo(&["build"], &[("FERRIC_TEST_FAULT", "temp-other-uid")]);
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    for (ids, path) in protected {
+        assert_eq!(ferric::target::ids(&path), Some(ids), "protected {path:?}");
+        assert!(unchanged(&path));
+    }
     for dir in &dirs {
         let stale = dir.join(".tmp.1.deadbeef");
         assert!(!stale.try_exists().unwrap(), "stale temp");
@@ -1141,30 +1324,57 @@ fn a_stale_temporary_file_in_the_pool_is_removed() {
 
 #[test]
 fn pool_cleanup_keeps_a_replacement_at_the_temporary_name() {
+    for point in [
+        "slots.temp-listed",
+        "slots.temp-checked",
+        "slots.temp-opened",
+    ] {
+        for nested in [false, true] {
+            check_temp_swap(point, nested);
+        }
+    }
+}
+
+fn check_temp_swap(point: &str, nested: bool) {
     let sb = Sandbox::new(1, "exit 0");
     let build = sb.pool(Pool::Build);
-    let temp = build.join(".tmp.1.deadbeef");
-    let original = build.join("original");
+    let dir = if nested {
+        build.join("nest")
+    } else {
+        build.clone()
+    };
+    let temp = dir.join(".tmp.1.deadbeef");
+    let replacement = sb.root.join("replacement");
+    let trace = sb.root.join("trace");
     fs::write(&temp, "original").unwrap();
-    let root = sb.root.display();
-    let spec = format!("slots.temp-opened:{root},ledger.acquired:{root}");
+    fs::write(&replacement, CANARY).unwrap();
+    let ids = ferric::target::ids(&replacement).unwrap();
+    assert_ne!(ferric::target::ids(&temp), Some(ids));
+    let held = (point != "slots.temp-opened").then(|| fs::File::open(&temp).unwrap());
     let mut cmd = sb.command(common::FERRIC);
     cmd.args(["slots", "--resize", "build", "1"])
-        .env("FERRIC_TEST_PAUSE", spec);
+        .env(
+            "FERRIC_TEST_PAUSE",
+            format!("{point}:{}", sb.root.display()),
+        )
+        .env("FERRIC_TEST_FAULT", "temp-check-open")
+        .env("FERRIC_TEST_TRACE", &trace);
     let mut resize = common::Supervised::spawn(cmd);
-    wait_for_record_pause(&sb.root, "slots.temp-opened");
+    wait_for_record_pause(&sb.root, point);
     let ledger = fs::File::open(build.join("ledger.lock")).unwrap();
     assert!(matches!(
         ledger.try_lock_shared(),
         Err(fs::TryLockError::WouldBlock)
     ));
-    fs::rename(&temp, &original).unwrap();
-    fs::write(&temp, "replacement").unwrap();
-    fs::write(sb.root.join("slots.temp-opened.go"), "").unwrap();
-    wait_for_record_pause(&sb.root, "ledger.acquired");
-    let kept = fs::read_to_string(&temp).ok();
-    fs::write(sb.root.join("ledger.acquired.go"), "").unwrap();
+    fs::rename(&replacement, &temp).unwrap();
+    fs::write(sb.root.join(format!("{point}.go")), "").unwrap();
     assert_eq!(resize.wait(), Some(0), "{}", resize.stderr());
-    assert_eq!(kept.as_deref(), Some("replacement"), "replacement missing");
-    assert_eq!(fs::read_to_string(original).unwrap(), "original");
+    assert_eq!(ferric::target::ids(&temp), Some(ids), "swap at {point}");
+    assert!(unchanged(&temp));
+    if let Some(original) = held {
+        assert_eq!(std::io::read_to_string(original).unwrap(), "original");
+    } else {
+        let events = fs::read_to_string(trace).unwrap();
+        assert!(events.contains(" slots.temp-held\n"), "original fd missing");
+    }
 }

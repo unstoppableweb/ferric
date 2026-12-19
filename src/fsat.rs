@@ -846,6 +846,11 @@ impl Dir {
     /// `path` has no parent or name, or the directory can't be opened, is
     /// a symlink, isn't a directory, or isn't this user's.
     pub fn open_last(path: &Path) -> io::Result<Dir> {
+        let (parent, name) = Dir::open_parent(path)?;
+        parent.child_owned(name)
+    }
+
+    pub(crate) fn open_parent(path: &Path) -> io::Result<(Dir, &OsStr)> {
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -857,7 +862,7 @@ impl Dir {
         } else {
             parent
         };
-        Dir::open(&parent.canonicalize()?)?.child_owned(name)
+        Ok((Dir::open(&parent.canonicalize()?)?, name))
     }
 
     /// The directory `name` in this one: never through a symlink, and it
@@ -873,7 +878,31 @@ impl Dir {
     pub(crate) fn child_owned_stat(&self, name: &OsStr) -> io::Result<(Dir, Stat)> {
         let dir = self.child(name)?;
         let st = owned(dir.fd(), true, Path::new(name))?;
-        Ok((dir, st))
+        Ok((dir, Stat::from_raw(&st)))
+    }
+
+    pub(crate) fn pool_child(&self, name: &OsStr) -> io::Result<Dir> {
+        let dir = self.child(name)?;
+        let st = owned(dir.fd(), true, Path::new(name))?;
+        if st.st_mode & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is writable by the group or others",
+                    Path::new(name).display()
+                ),
+            ));
+        }
+        Ok(dir)
+    }
+
+    pub(crate) fn make_pool_child(&self, name: &OsStr) -> io::Result<Dir> {
+        if let Err(error) = self.mkdir_new(name, 0o700)
+            && error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error);
+        }
+        self.pool_child(name)
     }
 
     /// Makes the directory `name` here (mode 0o755 before the umask) if it
@@ -921,7 +950,7 @@ impl Dir {
         let writes = flags & (libc::O_WRONLY | libc::O_RDWR) != 0;
         let cname = single(name)?;
         let create = flags & libc::O_CREAT != 0;
-        let flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        let flags = open_file_flags(flags);
         // macOS (APFS) can fail an `O_CREAT` open with ENOENT when another
         // process creates the same new name at the same moment (about 2 in
         // 100 racing opens, measured 2026-11-17). With `O_CREAT`
@@ -1118,6 +1147,10 @@ impl Dir {
     }
 }
 
+fn open_file_flags(flags: libc::c_int) -> libc::c_int {
+    flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY
+}
+
 /// Requires that the open file `fd` has exactly one link.
 fn single_link(fd: RawFd, name: &Path) -> io::Result<()> {
     // SAFETY: zeroed is a valid `stat` to fill.
@@ -1141,7 +1174,7 @@ fn single_link(fd: RawFd, name: &Path) -> io::Result<()> {
 
 /// Requires that the open descriptor `fd` is a directory (`dir`) or a
 /// regular file, owned by this user.
-fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<Stat> {
+fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<libc::stat> {
     // SAFETY: zeroed is a valid `stat` to fill.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: a valid descriptor and output buffer.
@@ -1160,6 +1193,10 @@ fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<Stat> {
             ),
         ));
     }
+    #[cfg(debug_assertions)]
+    if !dir && name == Path::new(".tmp.uid-check") && crate::fault::active("temp-other-uid") {
+        st.st_uid = st.st_uid.wrapping_add(1);
+    }
     // SAFETY: geteuid has no arguments and cannot fail.
     if st.st_uid != unsafe { libc::geteuid() } {
         return Err(io::Error::new(
@@ -1167,7 +1204,7 @@ fn owned(fd: RawFd, dir: bool, name: &Path) -> io::Result<Stat> {
             format!("{} belongs to another user", name.display()),
         ));
     }
-    Ok(Stat::from_raw(&st))
+    Ok(st)
 }
 
 #[cfg(target_os = "macos")]
@@ -1411,4 +1448,14 @@ pub fn random_hex() -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn shared_file_flags_keep_requested_access_without_a_terminal() {
+        let requested = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
+        let required = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
+        assert_eq!(super::open_file_flags(requested), requested | required);
+    }
 }

@@ -36,12 +36,12 @@ pub fn setup(
     create_private_dir_all(&home.slots_dir())?;
     // Waiter records of builds that wait for disk space (phase 06): no
     // slots, records only.
-    create_private_dir_all(&home.slots_dir().join("space").join("waiting"))?;
+    crate::fsat::Dir::open(&home.slots_dir().canonicalize()?)?
+        .make_pool_child("space".as_ref())?
+        .make_pool_child("waiting".as_ref())?;
 
     for pool in Pool::ALL {
         let dir = home.pool_dir(pool);
-        create_private_dir_all(&dir)?;
-        create_private_dir_all(&dir.join("waiting"))?;
         let capacity = match pool {
             Pool::Build => build_slots
                 .or_else(|| slots::capacity(&dir).ok())
