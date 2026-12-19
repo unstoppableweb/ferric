@@ -1100,20 +1100,17 @@ impl Dir {
     ///
     /// It exists already, or it can't be made or opened.
     pub fn make_new_child(&self, name: &OsStr, mode: libc::mode_t) -> io::Result<Dir> {
-        self.make_new_child_stat(name, mode).map(|(dir, _)| dir)
+        self.mkdir_new(name, mode)?;
+        self.child_owned(name)
     }
 
-    pub(crate) fn make_new_child_stat(
-        &self,
-        name: &OsStr,
-        mode: libc::mode_t,
-    ) -> io::Result<(Dir, Stat)> {
+    pub(crate) fn mkdir_new(&self, name: &OsStr, mode: libc::mode_t) -> io::Result<()> {
         let cname = single(name)?;
         // SAFETY: a valid descriptor and C string.
         if unsafe { libc::mkdirat(self.fd(), cname.as_ptr(), mode) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        self.child_owned_stat(name)
+        Ok(())
     }
 }
 
