@@ -5783,20 +5783,16 @@ fn paced_remove(
     name: &std::ffi::OsStr,
     ids: (u64, u64),
     pacer: &mut Pacer<'_>,
-    priv_name: Option<&std::ffi::OsStr>,
+    progress: &mut ClaimProgress,
 ) -> io::Result<crate::fsat::Removal> {
-    if pacer.limited() {
-        dir.remove_expected_outcome_guarded(
-            name,
-            ids,
-            Some(&mut |bytes: u64| pacer.step(bytes)),
-            None,
-            priv_name,
-            None,
-        )
-    } else {
-        dir.remove_expected_outcome_guarded(name, ids, None, None, priv_name, None)
-    }
+    dir.remove_expected_outcome_guarded(
+        name,
+        ids,
+        Some(&mut |bytes| pacer.step(bytes)),
+        None,
+        None,
+        Some(&mut |bytes| progress.bytes += bytes),
+    )
 }
 
 /// The cause of a held copy: a fixed vocabulary, with no path and no system
@@ -7071,7 +7067,7 @@ fn trim(
         } else {
             match m.dir.ids(&m.aside) {
                 Ok(Some((now, _))) if Some(now) == m.item.ids => {
-                    Some(paced_remove(&m.dir, &m.aside, now, pacer, None))
+                    Some(paced_remove(&m.dir, &m.aside, now, pacer, &mut progress))
                 }
                 Ok(_) => {
                     refused.push((m.item, "the aside isn't the renamed entry".to_owned()));
@@ -7103,7 +7099,7 @@ fn trim(
                 deferred.push((m.item, part));
             }
             Some(Err(error)) => {
-                let bytes = claimed.as_ref().map_or(m.item.bytes, |_| progress.bytes);
+                let bytes = progress.bytes;
                 partial_removal = true;
                 maybe_freed += bytes;
                 failures.push((m.item, format!("delete the aside: {error}"), Some(bytes)));
@@ -8431,7 +8427,8 @@ fn finish_one(
                 } else {
                     match dir.ids(name) {
                         Ok(Some((now, _))) if now == *recorded => {
-                            (false, Some(paced_remove(dir, name, *recorded, pacer, None)))
+                            let result = paced_remove(dir, name, *recorded, pacer, &mut progress);
+                            (false, Some(result))
                         }
                         Ok(_) => (false, None),
                         Err(_) => (true, None),
@@ -8489,7 +8486,7 @@ fn finish_one(
                         }
                     }
                     Some(Err(error)) => {
-                        let bytes = claim_copy.as_ref().map_or(size, |_| progress.bytes);
+                        let bytes = progress.bytes;
                         freed += bytes;
                         let shown = claim_copy.as_ref().map_or(*path, |c| c.path.as_path());
                         errors.push(format!("delete {}: {error}", shown.display()));
