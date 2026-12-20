@@ -723,13 +723,16 @@ fn a_separate_build_dir_decides_whether_a_build_is_new() {
     // `cold`); once the build directory is built, the next is warm, though
     // the target alone never looks built.
     let repo = repo(1, "");
-    let bd = repo.sb.root.join("bd0");
+    let bd = repo.worktrees[0].join("bd0");
     let bd = bd.to_str().unwrap();
     let (cold, _) = repo.cold_run(0, &["build"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
     assert!(cold, "a new build directory's build ran without `cold`");
     assert!(!ferric::layout::built(&repo.target(0)));
     let (cold, _) = repo.cold_run(0, &["build"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
     assert!(!cold, "a built build directory's build held `cold`");
+    let (cold, _) = repo.cold_run(0, &["check"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
+    assert!(!cold, "a separate build directory took the new check lane");
+    assert!(repo.outcomes().is_empty());
 }
 
 #[test]

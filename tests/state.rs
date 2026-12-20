@@ -35,6 +35,7 @@ case " $* " in *" metadata "*)
     case "$FAKE_METADATA" in
         fail) exit 1 ;;
         omit) echo '{}' ;;
+        split) echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$PWD/target\",\"build_directory\":\"$BUILD_PATH\"}" ;;
         *) echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$PWD/target\"}" ;;
     esac
     exit 0 ;;
@@ -518,6 +519,167 @@ fn check_publish_conflict(sb: &Sandbox, record: &Path, winner: &[u8]) {
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_kept_registration(record, winner);
     assert_eq!(use_stamp(sb, record), before + 1);
+}
+
+#[test]
+fn build_dir_fallback_checks_the_environment_even_with_an_explicit_target() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut omitted = sb.cargo(&["build"], &[("CARGO_BUILD_BUILD_DIR", "../outside")]);
+    assert_eq!(
+        omitted.wait(),
+        Some(87),
+        "lost build directory omitted by metadata"
+    );
+    let mut outside = sb.cargo(
+        &["build", "--target-dir", "out"],
+        &[
+            ("FAKE_METADATA", "fail"),
+            ("CARGO_BUILD_BUILD_DIR", "../outside"),
+        ],
+    );
+    assert_eq!(
+        outside.wait(),
+        Some(87),
+        "explicit target lost the build directory"
+    );
+    assert!(outside.stderr().contains("outside-worktree"));
+    for args in [&["build"][..], &["build", "--target-dir", "out"]] {
+        let mut empty = sb.cargo(
+            args,
+            &[("FAKE_METADATA", "fail"), ("CARGO_BUILD_BUILD_DIR", "")],
+        );
+        assert_eq!(empty.wait(), Some(87));
+        assert!(
+            empty.stderr().contains("build directory is empty"),
+            "empty build directory became cwd"
+        );
+    }
+    assert!(sb.log_lines().is_empty());
+}
+
+fn refuse_build_dir(sb: &Sandbox, dir: &str, why: &str) {
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FAKE_METADATA", "split"), ("BUILD_PATH", dir)],
+    );
+    assert_eq!(run.wait(), Some(87), "accepted build directory: {why}");
+    let stderr = run.stderr();
+    assert!(
+        stderr.contains("build directory") && stderr.contains(why),
+        "{stderr}"
+    );
+    let path: std::path::PathBuf = sb.root.join("ws").join(dir).components().collect();
+    assert!(stderr.contains(path.to_str().unwrap()), "{stderr}");
+}
+
+#[test]
+fn separate_build_directories_obey_target_path_and_marker_checks() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let workspace = sb.root.join("ws");
+    let build = workspace.join("build-out");
+    fs::create_dir(&build).unwrap();
+    plant(&workspace.join("alias"), &workspace.join("target"));
+    fs::create_dir_all(workspace.join("nested/.git")).unwrap();
+    for (dir, why) in [
+        ("../outside", "outside-worktree"),
+        ("alias/", "symlink"),
+        ("alias/subdir", "symlink"),
+        (".", "source"),
+        ("..", "source"),
+        ("nested", "source"),
+        ("nested/out", "belongs to worktree"),
+        ("target/debug/incremental/cache", "in-incremental"),
+    ] {
+        refuse_build_dir(&sb, dir, why);
+    }
+    let marker = build.join(ferric::target::MARKER);
+    let moved = serde_json::json!({"schema":1,"target":workspace,"id":"old","created_ms":0});
+    fs::write(&marker, moved.to_string()).unwrap();
+    refuse_build_dir(&sb, "build-out", "moved or copied");
+    fs::write(&marker, "{").unwrap();
+    refuse_build_dir(&sb, "build-out", "unreadable marker");
+    assert!(sb.log_lines().is_empty());
+    assert!(
+        !workspace
+            .join("target")
+            .join(ferric::target::MARKER)
+            .exists()
+    );
+}
+
+#[test]
+fn separate_build_directories_cannot_overlap_another_registration() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let workspace = sb.root.join("ws");
+    fs::create_dir_all(workspace.join("other/output")).unwrap();
+    let mut first = sb.cargo(&["build", "--target-dir", "other/output"], &[]);
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    for dir in ["other/output", "other/output/subdir", "other"] {
+        refuse_build_dir(&sb, dir, "overlaps registered target");
+    }
+    let mut parent = sb.cargo(
+        &["build", "--target-dir", "out/artifacts"],
+        &[("FAKE_METADATA", "split"), ("BUILD_PATH", "out")],
+    );
+    assert_eq!(
+        parent.wait(),
+        Some(87),
+        "build directory contains the target"
+    );
+    assert!(parent.stderr().contains("contains the target"));
+    put_record(&sb.home().targets_dir().join("broken.json"), "{");
+    refuse_build_dir(&sb, "separate", "targets registry");
+    assert_eq!(sb.log_lines(), ["ran"]);
+}
+
+#[test]
+fn separate_build_directories_are_not_marked_or_registered() {
+    let sb = Sandbox::new(1, r#"mkdir -p "$BUILD_PATH""#);
+    checkout(&sb);
+    let workspace = sb.root.join("ws");
+    for dir in ["build-out", "target/check", "target"] {
+        let mut run = sb.cargo(
+            &["build"],
+            &[("FAKE_METADATA", "split"), ("BUILD_PATH", dir)],
+        );
+        assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+        let entries = ferric::target::list(&sb.home());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].target, workspace.join("target"));
+        let marker = workspace.join(dir).join(ferric::target::MARKER);
+        assert_eq!(marker.exists(), dir == "target");
+    }
+}
+
+#[test]
+fn build_directory_substitution_while_waiting_for_the_lease_is_refused() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let pauses = sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let point = "lease.acquired";
+    let spec = format!("{point}:{}", pauses.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("FAKE_METADATA", "split"),
+            ("BUILD_PATH", "build-out"),
+        ],
+    );
+    wait_for_record_pause(&pauses, point);
+    plant(&sb.root.join("ws/build-out"), &sb.root.join("ws/target"));
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(
+        run.wait(),
+        Some(87),
+        "missed late build directory substitution"
+    );
+    assert!(run.stderr().contains("symlink"));
+    assert!(sb.log_lines().is_empty());
 }
 
 #[test]

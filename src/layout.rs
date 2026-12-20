@@ -165,7 +165,13 @@ pub struct TargetLayout {
     /// (canonicalized as `target` is). Cargo then keeps `.rustc_info.json`
     /// and the fingerprints there, not in the target: it is what says
     /// whether the build is new.
-    pub build_dir: Option<PathBuf>,
+    pub build_dir: Option<BuildDir>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildDir {
+    pub raw: PathBuf,
+    pub path: PathBuf,
 }
 
 /// Phase 02's resolution (see `README.md`, "Targets and worktree paths"):
@@ -256,6 +262,20 @@ pub fn resolve_target(
             let Some(workspace) = metadata_workspace.or(walkup.workspace.clone()) else {
                 return Resolved::PassThrough("no-workspace");
             };
+            let text = |key: &str| metadata.get(key).and_then(serde_json::Value::as_str);
+            let config = option_value(args, "--config").is_some();
+            let fallback = (!config).then(|| env_build_dir(env)).flatten();
+            if fallback
+                .as_ref()
+                .is_some_and(|dir| dir.as_os_str().is_empty())
+            {
+                return Resolved::Unresolved("the build directory is empty".into());
+            }
+            let build_dir = match text("build_directory") {
+                Some(dir) if Some(dir) == text("target_directory") => None,
+                Some(dir) => Some(PathBuf::from(dir)),
+                None => fallback,
+            };
             let target = match explicit_target {
                 Some(target) => target,
                 None => match metadata
@@ -269,34 +289,19 @@ pub fn resolve_target(
                             args,
                             env,
                             &walkup,
+                            build_dir,
                             "metadata omitted target_directory",
                         );
                     }
                 },
             };
-            // Configured apart only when it differs from cargo's own target
-            // directory (by default it is that directory).
-            let text = |key: &str| metadata.get(key).and_then(serde_json::Value::as_str);
-            let build_dir = text("build_directory")
-                .filter(|dir| Some(*dir) != text("target_directory"))
-                .map(|dir| join_to_cwd(&invocation, PathBuf::from(dir)));
             (join_to_cwd(&invocation, target), workspace, build_dir)
         }
         Err(reason) => {
-            if explicit_target.is_none() || has_config_bearing_args(args) {
-                return metadata_failure(&invocation, args, env, &walkup, &reason);
-            }
-            let Some(workspace) = walkup.workspace.clone() else {
-                return Resolved::PassThrough("no-workspace");
-            };
-            (
-                join_to_cwd(&invocation, explicit_target.unwrap_or_default()),
-                workspace,
-                None,
-            )
+            return metadata_failure(&invocation, args, env, &walkup, env_build_dir(env), &reason);
         }
     };
-    finish(raw, workspace, build_dir, true)
+    finish(&invocation, raw, workspace, build_dir, true)
 }
 
 /// Where a pass-through build writes, as far as the command line and the
@@ -354,6 +359,7 @@ pub fn passthrough_outputs(
 
 /// Canonical workspace, worktree and target for a resolved `raw` target.
 fn finish(
+    invocation: &Path,
     raw: PathBuf,
     workspace: PathBuf,
     build_dir: Option<PathBuf>,
@@ -381,12 +387,20 @@ fn finish(
             return Resolved::Unresolved(format!("target path {}: {error}", raw.display()));
         }
     };
-    let build_dir = match build_dir.map(|dir| canonicalize_with_missing(&dir)) {
-        None => None,
-        Some(Ok(dir)) => Some(dir),
-        Some(Err(error)) => {
-            return Resolved::Unresolved(format!("build directory: {error}"));
+    let build_dir = if let Some(dir) = build_dir {
+        if dir.as_os_str().is_empty() {
+            return Resolved::Unresolved("the build directory is empty".into());
         }
+        let raw: PathBuf = join_to_cwd(invocation, dir).components().collect();
+        let path = match canonicalize_with_missing(&raw) {
+            Ok(path) => path,
+            Err(error) => {
+                return Resolved::Unresolved(format!("build directory {}: {error}", raw.display()));
+            }
+        };
+        Some(BuildDir { raw, path })
+    } else {
+        None
     };
     Resolved::Target(TargetLayout {
         verified,
@@ -398,14 +412,21 @@ fn finish(
     })
 }
 
-/// Metadata failed: without config-bearing arguments, fall back to the
-/// environment (relative to the invocation directory), else
+fn env_build_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    env("CARGO_BUILD_BUILD_DIR")
+        .filter(|dir| !dir.to_string_lossy().contains('{'))
+        .map(PathBuf::from)
+}
+
+/// Metadata failed: without config-bearing arguments, use `--target-dir`,
+/// then the environment (relative to the invocation directory), else
 /// `<workspace>/target`; with them, refuse.
 fn metadata_failure(
     invocation: &Path,
     args: &[OsString],
     env: &dyn Fn(&str) -> Option<OsString>,
     walkup: &Layout,
+    build_dir: Option<PathBuf>,
     reason: &str,
 ) -> Resolved {
     if has_config_bearing_args(args) {
@@ -414,19 +435,18 @@ fn metadata_failure(
     let Some(workspace) = walkup.workspace.clone() else {
         return Resolved::PassThrough("no-workspace");
     };
-    let (raw, verified) = match env("CARGO_TARGET_DIR").or_else(|| env("CARGO_BUILD_TARGET_DIR")) {
+    let target = option_value(args, "--target-dir")
+        .map(OsStr::to_os_string)
+        .or_else(|| env("CARGO_TARGET_DIR"))
+        .or_else(|| env("CARGO_BUILD_TARGET_DIR"));
+    let (raw, verified) = match target {
         Some(dir) if dir.is_empty() => {
             return Resolved::Unresolved("the target directory variable is empty".into());
         }
         Some(dir) => (join_to_cwd(invocation, PathBuf::from(dir)), true),
         None => (workspace.join("target"), false),
     };
-    // A path template (`{...}` anywhere in it) is cargo's to expand: not
-    // known here.
-    let build_dir = env("CARGO_BUILD_BUILD_DIR")
-        .filter(|d| !d.to_string_lossy().contains('{'))
-        .map(|d| join_to_cwd(invocation, PathBuf::from(d)));
-    finish(raw, workspace, build_dir, verified)
+    finish(invocation, raw, workspace, build_dir, verified)
 }
 
 fn cargo_metadata(
@@ -751,12 +771,16 @@ fn missing_paths_use_the_same_bytes_for_builds_and_probes() {
     let expected = root.join("missing/build");
     let resolved = canonicalize_with_missing(&raw).unwrap();
     assert_eq!(resolved.as_os_str(), expected.as_os_str());
-    let Resolved::Target(layout) =
-        finish(root.join("target"), root.clone(), Some(raw.clone()), true)
-    else {
+    let Resolved::Target(layout) = finish(
+        &root,
+        root.join("target"),
+        root.clone(),
+        Some(raw.clone()),
+        true,
+    ) else {
         panic!("resolve separate build directory");
     };
-    let build_dir = layout.build_dir.unwrap();
+    let build_dir = layout.build_dir.unwrap().path;
     let home = crate::home::Home::at(root.join("home"));
     let probe = crate::lease::probe_path(&home, &raw);
     assert_eq!(build_dir.as_os_str(), expected.as_os_str());

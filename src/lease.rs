@@ -557,10 +557,10 @@ pub fn probe_id(home: &Home, id: &str) -> (ProbeState, Option<String>) {
 
 /// Scans `targets/` read-only for registered targets overlapping `resolved`
 /// (ancestors or descendants), plus the set of known target IDs.
-fn scan_registered_overlaps(
+pub(crate) fn scan_registered_overlaps(
     home: &Home,
     resolved: &Path,
-    exact_id: &str,
+    excluded_id: &str,
 ) -> (
     Vec<(PathBuf, String)>,
     std::collections::HashSet<String>,
@@ -619,7 +619,7 @@ fn scan_registered_overlaps(
                 let overlaps =
                     other.target.starts_with(resolved) || resolved.starts_with(&other.target);
                 known_ids.insert(other.id.clone());
-                if other.id != exact_id && overlaps {
+                if other.id != excluded_id && overlaps {
                     overlapping.push((other.target, other.id));
                 }
             }

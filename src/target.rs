@@ -210,6 +210,10 @@ pub enum Refusal {
     },
     /// Admission found too many distinct targets with no registration.
     AdmissionLimit,
+    BuildDir {
+        path: PathBuf,
+        why: String,
+    },
 }
 
 impl Refusal {
@@ -226,6 +230,7 @@ impl Refusal {
             Refusal::Symlink => "symlink",
             Refusal::InIncremental { .. } => "in-incremental",
             Refusal::AdmissionLimit => "admission-limit",
+            Refusal::BuildDir { .. } => "build-dir",
         }
     }
 }
@@ -269,6 +274,73 @@ pub fn target_id(canonical: &Path) -> String {
         .collect()
 }
 
+fn check_path(raw: &Path, path: &Path, worktree: &Path) -> Result<(), Refusal> {
+    if raw_has_symlink(raw, path, worktree) {
+        return Err(Refusal::Symlink);
+    }
+    if worktree.starts_with(path) || path.join("Cargo.toml").exists() || path.join(".git").exists()
+    {
+        return Err(Refusal::Source);
+    }
+    if !path.starts_with(worktree) {
+        return Err(Refusal::OutsideWorktree);
+    }
+    if let Some(dir) = in_incremental(worktree, path) {
+        return Err(Refusal::InIncremental { dir });
+    }
+    match read_marker(path) {
+        Ok(Some(marker)) if marker.target != path => Err(Refusal::Moved { was: marker.target }),
+        Ok(_) => Ok(()),
+        Err(error) => Err(Refusal::Marker(error.to_string())),
+    }
+}
+
+pub(crate) fn check_build_dir(home: &Home, layout: &TargetLayout, id: &str) -> Result<(), Refusal> {
+    let Some(build) = &layout.build_dir else {
+        return Ok(());
+    };
+    let refuse = |why| Refusal::BuildDir {
+        path: build.raw.clone(),
+        why,
+    };
+    let path = &build.path;
+    check_path(&build.raw, path, &layout.worktree).map_err(|problem| {
+        refuse(match problem {
+            Refusal::Moved { was } => format!("moved or copied from {}", was.display()),
+            Refusal::Marker(why) => format!("unreadable marker: {why}"),
+            _ => problem.reason().into(),
+        })
+    })?;
+    if *path == layout.target {
+        return Ok(());
+    }
+    if layout.workspace.starts_with(path) {
+        return Err(refuse("contains workspace source".into()));
+    }
+    if layout.target.starts_with(path) {
+        return Err(refuse("contains the target".into()));
+    }
+    if let Some(other) = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != layout.worktree)
+        .find(|dir| crate::layout::git_metadata_exists(dir))
+    {
+        return Err(refuse(format!("belongs to worktree {}", other.display())));
+    }
+    let (overlaps, _, error) = crate::lease::scan_registered_overlaps(home, path, id);
+    if let Some(why) = error {
+        return Err(refuse(why));
+    }
+    if let Some((other, _)) = overlaps.first() {
+        return Err(refuse(format!(
+            "overlaps registered target {}",
+            other.display()
+        )));
+    }
+    Ok(())
+}
+
 /// The read-only checks, in this order: symlink, source, outside-worktree,
 /// marker (moved/unreadable), shared (registry entry for this id with a
 /// different worktree). Writes nothing.
@@ -277,31 +349,9 @@ pub fn target_id(canonical: &Path) -> String {
 ///
 /// The refusal.
 pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
-    if raw_has_symlink(layout) {
-        return Err(Refusal::Symlink);
-    }
-    if layout.target == layout.worktree
-        || layout.worktree.starts_with(&layout.target)
-        || layout.target.join("Cargo.toml").exists()
-        || layout.target.join(".git").exists()
-    {
-        return Err(Refusal::Source);
-    }
-    if !layout.target.starts_with(&layout.worktree) {
-        return Err(Refusal::OutsideWorktree);
-    }
-    if let Some(dir) = in_incremental(&layout.worktree, &layout.target) {
-        return Err(Refusal::InIncremental { dir });
-    }
-    match read_marker(&layout.target) {
-        Ok(Some(marker)) if marker.target != layout.target => {
-            return Err(Refusal::Moved { was: marker.target });
-        }
-        Ok(_) => {}
-        Err(error) => return Err(Refusal::Marker(error.to_string())),
-    }
-
+    check_path(&layout.raw, &layout.target, &layout.worktree)?;
     let id = target_id(&layout.target);
+    check_build_dir(home, layout, &id)?;
     let (registration_absent, shared) = match stored(home, &id) {
         Ok(Stored::Absent) => (true, None),
         Ok(Stored::Entry(entry, _)) if entry.worktree != layout.worktree => {
@@ -813,12 +863,12 @@ fn raw_is_symlink(raw: &Path) -> bool {
 /// ancestors, so a different spelling above it (macOS `/tmp` →
 /// `/private/tmp`) doesn't hide a link. If no ancestor of `raw` resolves to
 /// the worktree, `raw` can only reach into it through a symlink: refused.
-fn raw_has_symlink(layout: &TargetLayout) -> bool {
+fn raw_has_symlink(raw: &Path, path: &Path, worktree: &Path) -> bool {
     let mut below = Vec::new();
-    for ancestor in layout.raw.ancestors() {
+    for ancestor in raw.ancestors() {
         if ancestor
             .canonicalize()
-            .is_ok_and(|canonical| canonical == layout.worktree)
+            .is_ok_and(|canonical| canonical == worktree)
         {
             // This ancestor resolves to the worktree. If it is itself a link
             // whose parent is inside the worktree (`W/alias -> W`), cargo
@@ -827,14 +877,14 @@ fn raw_has_symlink(layout: &TargetLayout) -> bool {
                 && ancestor
                     .parent()
                     .and_then(|p| p.canonicalize().ok())
-                    .is_some_and(|p| p.starts_with(&layout.worktree));
+                    .is_some_and(|p| p.starts_with(worktree));
             return internal_alias || below.into_iter().any(raw_is_symlink);
         }
         below.push(ancestor);
     }
     // No ancestor is the worktree: fine when the target is outside it (that
     // is refused separately), a symlink into it otherwise.
-    layout.target.starts_with(&layout.worktree)
+    path.starts_with(worktree)
 }
 
 /// The canonical git common dir of the checkout holding `dir` (the nearest

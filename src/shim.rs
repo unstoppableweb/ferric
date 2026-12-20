@@ -556,7 +556,7 @@ pub fn run_with(
             };
             let class_dir = checked_target.as_ref().map(|(layout, _)| {
                 if let Some(build_dir) = &layout.build_dir {
-                    build_dir.clone()
+                    build_dir.path.clone()
                 } else if check_lane(layout) {
                     layout.target.join("check")
                 } else {
@@ -622,9 +622,9 @@ pub fn run_with(
                     |(layout, _)| {
                         let mut paths = vec![layout.target.clone()];
                         if let Some(build_dir) = &layout.build_dir
-                            && build_dir != &layout.target
+                            && build_dir.path != layout.target
                         {
-                            paths.push(build_dir.clone());
+                            paths.push(build_dir.path.clone());
                         }
                         (paths, false)
                     },
@@ -819,6 +819,9 @@ pub fn run_with(
                 continue;
             }
             if let Some((layout, checked)) = &checked_target {
+                if let Err(refusal) = target::check_build_dir(&home, layout, &checked.id) {
+                    return refuse_target(&home, layout, &refusal);
+                }
                 report.target = Some(layout.target.clone());
                 if layout.verified
                     && let Some(old) = &checked.taken_over
@@ -1878,6 +1881,9 @@ static BUILD_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 fn refuse_target(home: &Home, found: &layout::TargetLayout, refusal: &target::Refusal) -> ExitCode {
     let t = found.target.display();
     let message = match refusal {
+        target::Refusal::BuildDir { path, why } => {
+            format!("refusing to use build directory {}: {why}", path.display())
+        }
         target::Refusal::Moved { was } => format!(
             "refusing to build into {t}: it was moved or copied from {} (its marker says so). \
              Its test binaries still point at the old path; delete {t} to rebuild here, or move it back",
@@ -1915,10 +1921,14 @@ fn refuse_target(home: &Home, found: &layout::TargetLayout, refusal: &target::Re
         ),
     };
     say(message);
+    let refused_path = match refusal {
+        target::Refusal::BuildDir { path, .. } => path,
+        _ => &found.target,
+    };
     events::emit(
         home,
         "target.refused",
-        serde_json::json!({ "reason": refusal.reason(), "target": found.target.display().to_string() }),
+        serde_json::json!({ "reason": refusal.reason(), "target": refused_path.display().to_string() }),
     );
     ExitCode::from(exit::REFUSED_TARGET)
 }

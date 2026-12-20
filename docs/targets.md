@@ -37,6 +37,20 @@ ferric refuses the build with exit 87 in these cases:
 - When metadata fails or omits the target, the effective fallback
   variable (`CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`) is empty.
 
+For a separate Cargo build directory, ferric checks the path for
+symlinks, source, worktree boundaries, profile `incremental/` paths
+and moved or unreadable markers. An empty build directory is refused
+(exit 87). If metadata fails without config-bearing arguments, ferric
+still checks `CARGO_BUILD_BUILD_DIR` even with `--target-dir`, unless
+the value contains a template that only Cargo can expand.
+
+Only the target gets a lease, marker and registration. A build
+directory can be inside the target, such as `target/check`, or
+elsewhere in the same worktree. It must not contain the target or
+overlap another registered target. If ferric cannot check the
+registry, it refuses the separate directory. These checks run at
+admission and do not reserve a separate path for the build.
+
 `cargo install <crate>` and commands for crates with no workspace or no git checkout pass through. They take a slot. ferric does not register a target for them.
 
 ## Target lease status
