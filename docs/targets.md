@@ -2,24 +2,40 @@
 
 ## Targets and worktree paths
 
-ferric marks a target as standard only if its canonical path is `<workspace root>/target` and its raw path is not a symlink.
+ferric marks a target as standard only if the path is verified, its
+canonical path is `<workspace root>/target` and its raw path is not a
+symlink.
 Prune requires `<worktree>/target`.
 It does not move a target to a new build path. A moved target passes Cargo's freshness check. Its test binaries still run the `CARGO_BIN_EXE_*` programs at the old path.
 
-For every heavy command, ferric resolves the target as Cargo does. The sources in order of priority are:
+For heavy commands, ferric uses `--target-dir` or the target reported by
+`cargo metadata`. If metadata fails or omits the target and there are no
+config-bearing arguments, ferric still accepts `--target-dir`, then
+`CARGO_TARGET_DIR`, then `CARGO_BUILD_TARGET_DIR`. For a verified path,
+ferric writes `.ferric-target.json` in the target and registers it under
+`$FERRIC_HOME/targets/`. If the target is missing, Cargo creates it first.
 
-1. `--target-dir`
-2. `--config build.target-dir`
-3. `CARGO_TARGET_DIR`
-4. Config files, through `cargo metadata`
+If the only fallback is `<workspace root>/target`, ferric warns
+(`target.unverified`) and checks and leases that guess. Cargo may write
+elsewhere, so the lease and free-space check may not cover the actual
+output. ferric does not create, mark or register the guess, even if the
+directory exists after the build. For ordinary builds, ferric skips its
+own seed admission and reporting for the guess. This does not disable
+seeding in Kache: the shared config sets `seed_new_targets = true`.
 
-ferric writes a marker, `.ferric-target.json`, in the target. It registers the target under `$FERRIC_HOME/targets/`.
+For an existing registration, ferric counts a possible use without
+rewriting the registration. Incremental apply checks the use counter
+against its plan. Whole-target deletion based only on `managed_roots`
+uses the stamp's modification time to recheck the idle threshold.
 
 ferric refuses the build with exit 87 in these cases:
 - The marker names a different path. The target moved or came from a copy.
 - The target belongs to a different worktree or lies outside its worktree, such as a shared `CARGO_TARGET_DIR`.
 - The target is source, contains source, or is a symlink.
-- ferric cannot resolve the target reliably. For example, the command line specifies a config but `cargo metadata` fails.
+- The command has config-bearing arguments such as `--config` and
+  `cargo metadata` fails or omits the target needed for resolution.
+- When metadata fails or omits the target, the effective fallback
+  variable (`CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`) is empty.
 
 `cargo install <crate>` and commands for crates with no workspace or no git checkout pass through. They take a slot. ferric does not register a target for them.
 

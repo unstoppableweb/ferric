@@ -837,6 +837,55 @@ fn a_wait_gives_up_after_wait_max_s() {
 }
 
 #[test]
+fn a_space_relayout_announces_the_first_unverified_target_once() {
+    for (initial, free_after, expected) in [
+        ("verified", 500, 0),
+        ("guess", 500, 0),
+        ("verified", 10, 88),
+    ] {
+        let sb = Sandbox::new(
+            1,
+            r#"if [ "$1" = metadata ]; then
+  if [ -f ../probed ]; then
+    echo "$FREE_AFTER" > "$FERRIC_TEST_FREE_BYTES"
+    exit 1
+  fi
+  : > ../probed
+  [ "$INITIAL" = verified ] || exit 1
+  echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$PWD/target\"}"; exit 0
+fi
+echo ran >> "$LOG""#,
+        );
+        new_checkout(&sb);
+        let free = free_file(&sb, 100);
+        let mut run = sb.cargo(
+            &["build"],
+            &[
+                ("INITIAL", initial),
+                ("FREE_AFTER", &(free_after * GIB).to_string()),
+                ("FERRIC_TEST_FREE_BYTES", free.to_str().unwrap()),
+                ("FERRIC_TEST_SPACE_POLL_MS", "10"),
+            ],
+        );
+        assert_eq!(run.wait(), Some(expected), "{}", run.stderr());
+        assert_eq!(events(&sb, "space.wait"), 1);
+        let warnings = run
+            .stderr()
+            .matches("cannot verify the target directory")
+            .count();
+        assert_eq!(warnings, 1, "warn once across relayout: {initial}");
+        let rows = event_rows(&sb, "target.unverified");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0]["target"],
+            sb.root.join("ws/target").to_str().unwrap()
+        );
+        assert_eq!(events(&sb, "target.nonstandard"), 0);
+        assert_eq!(sb.log_lines().len(), usize::from(expected == 0));
+    }
+}
+
+#[test]
 fn a_waiting_build_resolves_its_layout_again() {
     // The target directory comes from a file metadata reads (as cargo's
     // config would give it). The build waits: its target's volume is low.

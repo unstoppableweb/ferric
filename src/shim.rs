@@ -502,13 +502,24 @@ pub fn run_with(
         }
         let mut floor = (!overridden && !exempt).then(Floor::default);
         // A pass started again by a wait for space resolves the layout
-        // afresh, without reporting it again.
+        // afresh. Report the first unverified target even on a retry.
         let mut relayout = false;
+        let mut unverified_announced = false;
+        let mut check = |report| {
+            check_target(
+                &home,
+                &args,
+                &real,
+                &probe_env,
+                report,
+                &mut unverified_announced,
+            )
+        };
         let mut absent_registrations = HashSet::new();
         let mut ledger_notices = HashSet::new();
         loop {
             let announce = !std::mem::take(&mut relayout);
-            let checked_target = match check_target(&home, &args, &real, &probe_env, announce) {
+            let checked_target = match check(announce) {
                 Ok(found) => found,
                 Err(code) => return code,
             };
@@ -562,6 +573,7 @@ pub fn run_with(
             seed_target = None;
             if let (true, Some((layout, checked)), Some(dir)) =
                 (kache_on, &checked_target, class_dir.as_deref())
+                && layout.verified
                 && dir == layout.target
                 && seed::lane(&layout.target) == "build"
                 && !layout::built(&layout.target)
@@ -693,7 +705,7 @@ pub fn run_with(
             }
             // Admission can wait: resolve and check again, holding the
             // slots. If cargo would now use another target, start over.
-            let again = match check_target(&home, &args, &real, &probe_env, false) {
+            let again = match check(false) {
                 Ok(found) => found,
                 Err(code) => {
                     drop(std::mem::take(&mut locks));
@@ -808,7 +820,9 @@ pub fn run_with(
             }
             if let Some((layout, checked)) = &checked_target {
                 report.target = Some(layout.target.clone());
-                if let Some(old) = &checked.taken_over {
+                if layout.verified
+                    && let Some(old) = &checked.taken_over
+                {
                     say(format_args!(
                         "taking over target {}: its registered worktree {} is gone or no longer owns it",
                         layout.target.display(),
@@ -1794,6 +1808,7 @@ fn check_target(
     real: &Path,
     probe_env: &[(OsString, OsString)],
     report: bool,
+    unverified_announced: &mut bool,
 ) -> Result<Option<(layout::TargetLayout, target::Checked)>, ExitCode> {
     let cwd = std::env::current_dir().map_err(|e| {
         say(format_args!("no current directory: {e}"));
@@ -1823,7 +1838,18 @@ fn check_target(
         }
         layout::Resolved::Target(found) => match target::check(home, &found) {
             Ok(checked) => {
-                if report && !checked.standard {
+                if !found.verified && !*unverified_announced {
+                    *unverified_announced = true;
+                    say(format_args!(
+                        "cannot verify the target directory; checking {} without marking or registering it",
+                        found.target.display()
+                    ));
+                    events::emit(
+                        home,
+                        "target.unverified",
+                        serde_json::json!({ "target": found.target.display().to_string() }),
+                    );
+                } else if report && found.verified && !checked.standard {
                     say(format_args!(
                         "target {} is not the workspace target {}/target",
                         found.target.display(),

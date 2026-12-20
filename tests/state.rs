@@ -28,6 +28,19 @@ fn unchanged(path: &Path) -> bool {
 /// Makes the sandbox's workspace a git checkout, so its target is
 /// registered (a registry record and a lease).
 fn checkout(sb: &Sandbox) {
+    let cargo = sb.root.join("real/cargo");
+    let build = fs::read_to_string(&cargo).unwrap();
+    let metadata = r#"#!/bin/sh
+case " $* " in *" metadata "*)
+    case "$FAKE_METADATA" in
+        fail) exit 1 ;;
+        omit) echo '{}' ;;
+        *) echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$PWD/target\"}" ;;
+    esac
+    exit 0 ;;
+esac
+"#;
+    fs::write(cargo, [metadata, &build].concat()).unwrap();
     let ws = sb.root.join("ws");
     for args in [
         &["init", "-q"][..],
@@ -508,20 +521,287 @@ fn check_publish_conflict(sb: &Sandbox, record: &Path, winner: &[u8]) {
 }
 
 #[test]
-fn registration_api_keeps_the_winner_after_check_confirms_absence() {
-    use ferric::{layout::TargetLayout, target};
+fn empty_fallback_target_refuses_without_using_the_invocation_directory() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let cwd = sb.root.join("ws/src");
+    for (case, env) in [
+        ("target", &[("CARGO_TARGET_DIR", "")][..]),
+        ("build", &[("CARGO_BUILD_TARGET_DIR", "")][..]),
+        (
+            "shadow",
+            &[
+                ("CARGO_TARGET_DIR", ""),
+                ("CARGO_BUILD_TARGET_DIR", "custom"),
+            ][..],
+        ),
+    ] {
+        let mut cmd = sb.command(sb.root.join("home/bin/cargo"));
+        cmd.current_dir(&cwd)
+            .arg("build")
+            .env("FAKE_METADATA", "fail")
+            .envs(env.iter().copied());
+        let mut run = common::Supervised::spawn(cmd);
+        assert_eq!(
+            run.wait(),
+            Some(87),
+            "empty effective target must refuse: {case}"
+        );
+        assert!(
+            run.stderr()
+                .contains("the target directory variable is empty")
+        );
+        assert!(!cwd.join(ferric::target::MARKER).exists());
+    }
+    assert!(sb.log_lines().is_empty());
+    let mut explicit = sb.cargo(
+        &["build", "--target-dir", "target"],
+        &[
+            ("FAKE_METADATA", "fail"),
+            ("CARGO_TARGET_DIR", ""),
+            ("CARGO_BUILD_TARGET_DIR", ""),
+        ],
+    );
+    assert_eq!(explicit.wait(), Some(0), "explicit target must win");
+    let marker = sb.root.join("ws/target").join(ferric::target::MARKER);
+    assert!(marker.is_file());
+}
 
-    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+#[test]
+fn a_nonempty_environment_target_is_registered_after_metadata_failure() {
+    let sb = Sandbox::new(1, r#"mkdir -p "$CARGO_TARGET_DIR""#);
+    checkout(&sb);
+    let target = sb.root.join("ws/custom");
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FAKE_METADATA", "fail"), ("CARGO_TARGET_DIR", "custom")],
+    );
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    let marker = ferric::target::read_marker(&target)
+        .unwrap()
+        .expect("the environment target needs a marker");
+    assert_eq!(marker.target, target);
+    let entries = ferric::target::list(&sb.home());
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].target, target);
+    assert!(!entries[0].standard);
+}
+
+#[test]
+fn unverified_fallback_checks_but_never_claims_the_guess() {
+    let sb = Sandbox::new(1, r#"mkdir -p "$PWD/elsewhere"; echo ran >> "$LOG""#);
+    checkout(&sb);
+    let workspace = sb.root.join("ws");
+    let target = workspace.join("target");
+    let marker = target.join(ferric::target::MARKER);
+    let id = ferric::target::target_id(&target);
+    let record = sb.home().targets_dir().join(format!("{id}.json"));
+    ferric::fsat::Dir::open(sb.home().root())
+        .unwrap()
+        .remove_dir(std::ffi::OsStr::new("targets"))
+        .unwrap();
+    fs::create_dir(workspace.join(".cargo")).unwrap();
+    fs::write(
+        workspace.join(".cargo/config.toml"),
+        "[build]\ntarget-dir = 'elsewhere'\n",
+    )
+    .unwrap();
+    fs::remove_dir_all(&target).unwrap();
+    for mode in ["fail", "omit"] {
+        if mode == "omit" {
+            fs::create_dir(&target).unwrap();
+        }
+        let mut run = sb.cargo(&["build"], &[("FAKE_METADATA", mode)]);
+        assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+        assert!(run.stderr().contains("cannot verify the target directory"));
+        assert_eq!(target.exists(), mode == "omit");
+        assert!(!marker.exists(), "the guess acquired a marker");
+        assert!(
+            !sb.home().targets_dir().try_exists().unwrap(),
+            "a guess created the registry"
+        );
+        assert!(!record.exists() && !record.with_extension("use").exists());
+    }
+    assert!(workspace.join("elsewhere").is_dir());
+    let moved = serde_json::json!({"schema":1,"target":workspace,"id":id,"created_ms":0});
+    fs::write(marker, moved.to_string()).unwrap();
+    let mut moved = sb.cargo(&["build"], &[("FAKE_METADATA", "fail")]);
+    assert_eq!(moved.wait(), Some(87), "{}", moved.stderr());
+    assert!(moved.stderr().contains("moved or copied"));
+    let mut config = sb.cargo(
+        &["build", "--config", "net.offline=true"],
+        &[
+            ("FAKE_METADATA", "fail"),
+            ("CARGO_BUILD_TARGET_DIR", "elsewhere"),
+        ],
+    );
+    assert_eq!(config.wait(), Some(87), "config must block env fallback");
+    assert!(
+        config
+            .stderr()
+            .contains("cannot resolve the target dir reliably")
+    );
+    assert_eq!(sb.log_lines(), ["ran", "ran"]);
+}
+
+#[test]
+fn unverified_fallback_is_not_standard_or_deferred() {
+    use ferric::{layout, target};
+
+    let sb = Sandbox::new(1, "exit 1");
+    checkout(&sb);
+    let workspace = sb.root.join("ws");
+    let cargo = sb.root.join("real/cargo");
+    let resolve = |args: &[&str], env: &[(&str, &str)]| {
+        let args: Vec<_> = args.iter().map(std::ffi::OsString::from).collect();
+        let get = |key: &str| {
+            env.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).into())
+        };
+        let probe = [("FAKE_METADATA".into(), "fail".into())];
+        let layout::Resolved::Target(found) =
+            layout::resolve_target(&workspace, &args, &get, &cargo, &probe)
+        else {
+            panic!("expected a target");
+        };
+        found
+    };
+    let home = sb.home();
+    fs::remove_dir_all(workspace.join("target")).unwrap();
+    let guess = resolve(&["build"], &[]);
+    assert!(!guess.verified, "a guessed default must be unverified");
+    let checked = target::check(&home, &guess).unwrap();
+    assert!(!checked.standard, "a guess cannot be standard");
+    let lease = ferric::lease::shared(&home, &checked.id, || {}).unwrap();
+    let result = target::record(
+        &home,
+        &guess,
+        &checked,
+        "build",
+        false,
+        target::Rustc::Keep,
+        target::RecordMode::CreateOnly,
+    )
+    .unwrap();
+    assert!(
+        matches!(result, target::Record::Kept),
+        "a guess must not defer publication"
+    );
+    drop(lease);
+    let env = [
+        ("CARGO_TARGET_DIR", "target"),
+        ("CARGO_BUILD_TARGET_DIR", "other"),
+    ];
+    let explicit = resolve(&["build", "--target-dir", "cli"], &env);
+    assert!(explicit.verified && explicit.target == workspace.join("cli"));
+    let first = resolve(&["build"], &env);
+    assert!(first.verified && target::check(&home, &first).unwrap().standard);
+    let second = resolve(&["build"], &env[1..]);
+    assert!(second.verified && second.target == workspace.join("other"));
+}
+
+#[test]
+fn unverified_fallback_preserves_records_and_counts_use() {
+    let sb = Sandbox::new(1, "exit 0");
     let (record, winner) = registration_winner(&sb, false);
+    let target = sb.root.join("ws/target");
+    let marker = target.join(ferric::target::MARKER);
+    fs::remove_file(&marker).unwrap();
+    for exists in [true, false] {
+        if !exists {
+            fs::remove_dir_all(&target).unwrap();
+        }
+        for bytes in [winner.as_bytes(), b"not json"] {
+            put_record(&record, bytes);
+            let before = use_stamp(&sb, &record);
+            let mut run = sb.cargo(&["build"], &[("FAKE_METADATA", "fail")]);
+            assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+            assert_kept_registration(&record, bytes);
+            assert_eq!(
+                use_stamp(&sb, &record),
+                before + 1,
+                "count each possible use"
+            );
+            assert_eq!(target.exists(), exists);
+            assert!(!marker.exists());
+        }
+    }
+    let events = fs::read_to_string(sb.home().events_path()).unwrap();
+    let unreadable = events.matches("\"registry.unreadable\"").count();
+    assert_eq!(unreadable, 2, "report each unreadable registration");
+    assert_eq!(events.matches("\"target.unverified\"").count(), 4);
+    assert!(!events.contains("target.nonstandard"));
+}
+
+fn workspace_layout(sb: &Sandbox, verified: bool) -> ferric::layout::TargetLayout {
     let worktree = sb.root.join("ws");
     let target = worktree.join("target");
-    let layout = TargetLayout {
+    ferric::layout::TargetLayout {
+        verified,
         raw: target.clone(),
         target,
         workspace: worktree.clone(),
         worktree,
         build_dir: None,
-    };
+    }
+}
+
+#[test]
+fn unverified_fallback_rechecks_a_late_marker() {
+    use ferric::target;
+
+    let sb = Sandbox::new(1, "exit 0");
+    checkout(&sb);
+    let home = sb.home();
+    let layout = workspace_layout(&sb, false);
+    let checked = target::check(&home, &layout).unwrap();
+    let _lease = ferric::lease::shared(&home, &checked.id, || {}).unwrap();
+    let marker = serde_json::json!({"schema":1,"target":sb.root,"id":checked.id,"created_ms":0});
+    fs::write(layout.target.join(target::MARKER), marker.to_string()).unwrap();
+    let result = target::record(
+        &home,
+        &layout,
+        &checked,
+        "build",
+        false,
+        target::Rustc::Keep,
+        target::RecordMode::CreateOnly,
+    );
+    let error = result.expect_err("a late moved marker must refuse");
+    assert!(error.to_string().contains("moved or copied"));
+}
+
+#[test]
+fn unverified_fallback_never_announces_a_stale_takeover() {
+    let sb = Sandbox::new(1, "exit 0");
+    let (record, winner) = registration_winner(&sb, false);
+    let mut entry: ferric::target::Entry = serde_json::from_str(&winner).unwrap();
+    entry.worktree = sb.root.join("missing");
+    let bytes = serde_json::to_vec(&entry).unwrap();
+    put_record(&record, &bytes);
+    let checked = ferric::target::check(&sb.home(), &workspace_layout(&sb, false)).unwrap();
+    assert_eq!(checked.taken_over, Some(entry.worktree));
+    let before = use_stamp(&sb, &record);
+    let mut run = sb.cargo(&["build"], &[("FAKE_METADATA", "fail")]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_kept_registration(&record, bytes);
+    assert_eq!(use_stamp(&sb, &record), before + 1);
+    assert!(
+        !run.stderr().contains("taking over target"),
+        "a guess announced a takeover"
+    );
+    let events = fs::read_to_string(sb.home().events_path()).unwrap();
+    assert!(!events.contains("target.takeover"));
+}
+
+#[test]
+fn registration_api_keeps_the_winner_after_check_confirms_absence() {
+    use ferric::target;
+
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    let (record, winner) = registration_winner(&sb, false);
+    let layout = workspace_layout(&sb, true);
     let home = sb.home();
     let checked = target::check(&home, &layout).unwrap();
     put_record(&record, &winner);
