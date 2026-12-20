@@ -15,6 +15,13 @@ A target qualifies only if it meets all these conditions. Otherwise, the plan sa
 5. No `protected_roots` entry contains `W` or the target. No entry lies inside the target.
 6. There is evidence of ownership. A complete [hints](targets.md#worktree-hints) answer at most 10 minutes old lists `W`, or `W` lies under a `managed_roots` entry. The list of managed roots is empty by default.
 
+Rejected, stale or incomplete hints provide no ownership evidence.
+Without a matching `managed_roots` entry, the plan reports
+`unmanaged (no-ownership-evidence)` if the other checks pass. A matching
+root still allows the actions below for root evidence alone. Ordinary
+prune reads hints again before each apply. If the evidence disappears
+or changes, it skips the planned action rather than switching rules.
+
 ### Actions by hint state
 
 | State | Allowed action |

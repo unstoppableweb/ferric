@@ -61,7 +61,15 @@ cannot distinguish that loss from a target that was never registered.
 ## Worktree hints
 
 ferric works without worktree lifecycle hints. It reads hints from [fleet](https://github.com/unstoppableweb/fleet-rs) (`fleet wt hints --json`) or from a file that any harness can write.
-Set the file with `FERRIC_HINTS_FILE` or `[hints] file` in `$FERRIC_HOME/config.toml`. Use this fleet format:
+Set an absolute file path with `FERRIC_HINTS_FILE` or `[hints] file` in
+`$FERRIC_HOME/config.toml`. A nonempty environment value wins.
+Use a regular file owned by the current user. No path component may be a
+symlink or `..`. If ferric rejects the file, it does not ask fleet.
+
+The file must contain UTF-8 JSON of at most 4 MiB. For fleet, the same
+limit applies to each output stream. ferric drains stdout and stderr
+but rejects an oversized answer rather than using a prefix.
+Use this fleet format:
 
 ```json
 {
@@ -78,5 +86,12 @@ Set the file with `FERRIC_HINTS_FILE` or `[hints] file` in `$FERRIC_HOME/config.
 - `observed_at` and `recyclable_since` are milliseconds since the epoch.
 - `state` is `live`, `recyclable`, `surplus`, `busy`, or `failed`. ferric reads other values as `unknown`. It treats `unknown` as `live`.
 - With `complete: true`, the harness lists each worktree it owns.
-- Hints older than 10 minutes are stale.
-- Hints are advisory. ferric checks them again before it acts on them (phase 05). See the [pruning rules](pruning.md#pruning).
+- `root` and each worktree must be existing directories with absolute
+  paths, without symlinks or `..`. Each worktree must be strictly below
+  `root`. One invalid path invalidates the whole answer.
+- Hints older than 10 minutes are stale. ferric rejects an `observed_at`
+  more than 30 seconds ahead of its clock.
+
+`ferric hints` reports the rejection reason and exits 1. `ferric doctor`
+reports a warning. See the [pruning rules](pruning.md#pruning) for how
+ferric checks ownership again before acting on hints.
