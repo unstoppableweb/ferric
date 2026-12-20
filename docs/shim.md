@@ -156,8 +156,9 @@ The report returns `unknown` for an unrecognized claim or waiter name, a
 claim outside the pool's slot range, or a temporary waiter file. It also
 returns `unknown` if a listed claim or waiter is replaced or vanishes before
 the probe. A leftover temporary waiter file keeps the report at `unknown`
-until it is removed. Draining slots remain in range. A pool, claim
-directory, or wait queue with more than 2,048 entries also gives `unknown`.
+until it is removed (see [Shared state](#shared-state)). Draining slots
+remain in range. A pool, claim directory, or wait queue with more than
+2,048 entries also gives `unknown`.
 The report leaves all files in place.
 
 The report can miss a holder if someone replaces or removes a lock file,
@@ -213,6 +214,16 @@ A file that ferric opens for writing must have exactly one link. A planted hard 
 Under the exclusive ledger, normal cleanup removes stale temporary files
 in the pool root and `nest/`. It leaves files it cannot verify or open
 for reading and writing (for example, mode `0444` for a normal user).
+
+Automatic cleanup leaves abandoned waiter temporary files in `waiting/`
+in both slot pools and the space queue. A waiter can exit before it
+publishes its file. An unlocked file alone does not prove abandonment:
+a live waiter creates the file before it locks it.
+Stop all writers and prevent new ones from starting. Verify that the
+exact `waiting/.tmp.<pid>.<16 lowercase hex digits>` entry is an abandoned
+regular file with one link, owned by you in a directory you control.
+If in doubt, leave it in place. Otherwise remove only that verified file
+and repeat `ferric slots --read-only` before restarting writers.
 
 ferric creates pools, `space/`, `nest/` and `waiting/` with mode `0700`
 (before the umask). If the umask removes owner permissions, ferric may

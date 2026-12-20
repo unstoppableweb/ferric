@@ -2047,37 +2047,53 @@ struct FileProbe {
     detail: Option<String>,
 }
 
+type CensusEntry = (std::ffi::OsString, u64);
+
+fn census_entries(dir: &Dir) -> io::Result<(u64, Vec<CensusEntry>, bool)> {
+    let device = dir.self_stat()?.ids.0;
+    let (entries, overflow) = dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES)?;
+    Ok((device, entries, overflow))
+}
+
+fn census_file_ids(file: &File) -> io::Result<(u64, u64)> {
+    let ids = crate::fsat::file_stat(file)?.ids;
+    #[cfg(debug_assertions)]
+    {
+        if crate::fault::active("census-other-device") {
+            return Ok((ids.0 ^ 1, ids.1));
+        }
+        if crate::fault::active("census-stat-error") {
+            return Err(io::Error::other("injected census stat error"));
+        }
+    }
+    Ok(ids)
+}
+
 /// Probes one existing lock file read-only with a shared non-blocking `flock`.
-/// Returns `None` if absent or the listed inode cannot be confirmed. Masks
+/// Returns `None` if absent or the listed identity does not match. Masks
 /// job-control stops so the file closes before the signal mask is restored.
-fn probe_lock_file(dir: &Dir, name: &OsStr, listed: Option<u64>) -> Option<FileProbe> {
+fn probe_lock_file(dir: &Dir, name: &OsStr, listed: Option<(u64, u64)>) -> Option<FileProbe> {
+    let unknown = |error: io::Error| FileProbe {
+        state: ProbeState::Unknown,
+        record_state: None,
+        record: None,
+        detail: Some(error.to_string()),
+    };
     let _mask = match block_job_control_guard() {
         Ok(mask) => mask,
-        Err(error) => {
-            return Some(FileProbe {
-                state: ProbeState::Unknown,
-                record_state: None,
-                record: None,
-                detail: Some(error.to_string()),
-            });
-        }
+        Err(error) => return Some(unknown(error)),
     };
     let file = match dir.open_existing(name, false) {
         Ok(Some(file)) => file,
         Ok(None) => return None,
-        Err(error) => {
-            return Some(FileProbe {
-                state: ProbeState::Unknown,
-                record_state: None,
-                record: None,
-                detail: Some(error.to_string()),
-            });
-        }
+        Err(error) => return Some(unknown(error)),
     };
-    if let Some(ino) = listed
-        && crate::fsat::file_stat(&file).ok()?.ids.1 != ino
-    {
-        return None;
+    if let Some(expected) = listed {
+        match census_file_ids(&file) {
+            Ok(opened) if opened != expected => return None,
+            Ok(_) => {}
+            Err(error) => return Some(unknown(error)),
+        }
     }
     #[cfg(debug_assertions)]
     crate::fault::trace(&format!("census.probe {name:?}"));
@@ -2100,12 +2116,7 @@ fn probe_lock_file(dir: &Dir, name: &OsStr, listed: Option<u64>) -> Option<FileP
                 detail: None,
             }
         }
-        Err(error) => FileProbe {
-            state: ProbeState::Unknown,
-            record_state: None,
-            record: None,
-            detail: Some(error.to_string()),
-        },
+        Err(error) => unknown(error),
     })
 }
 
@@ -2421,8 +2432,8 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
 
     let mut claims = Vec::new();
     match sub(&pool_dir, "nest") {
-        Ok(Some(nest_dir)) => match nest_dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES) {
-            Ok((mut entries, false)) => {
+        Ok(Some(nest_dir)) => match census_entries(&nest_dir) {
+            Ok((device, mut entries, false)) => {
                 entries.sort();
                 for (name, ino) in entries {
                     let Some((slot, _, _)) = name
@@ -2434,7 +2445,7 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
                         continue;
                     };
                     crate::fault::pause("census.nest-probe");
-                    if let Some(probed) = probe_lock_file(&nest_dir, &name, Some(ino)) {
+                    if let Some(probed) = probe_lock_file(&nest_dir, &name, Some((device, ino))) {
                         claims.push(ReadOnlyClaim {
                             slot,
                             name: name.to_string_lossy().into_owned(),
@@ -2450,7 +2461,7 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
                     }
                 }
             }
-            Ok((_, true)) => {
+            Ok((_, _, true)) => {
                 unknown_detail.get_or_insert_with(|| {
                     format!("nest directory exceeds {READ_ONLY_MAX_DIR_ENTRIES} entries")
                 });
@@ -2536,8 +2547,8 @@ pub fn read_only_within(dir: &Path, wait: Duration) -> ReadOnlyPool {
 fn probe_waiters(pool_dir: &Dir) -> (Vec<ReadOnlyWaiter>, bool, Option<String>) {
     let mut waiters = Vec::new();
     match sub(pool_dir, "waiting") {
-        Ok(Some(waiting_dir)) => match waiting_dir.entries_limited(READ_ONLY_MAX_DIR_ENTRIES) {
-            Ok((mut entries, false)) => {
+        Ok(Some(waiting_dir)) => match census_entries(&waiting_dir) {
+            Ok((device, mut entries, false)) => {
                 let mut detail = None;
                 entries.sort();
                 for (name, ino) in entries {
@@ -2551,7 +2562,8 @@ fn probe_waiters(pool_dir: &Dir) -> (Vec<ReadOnlyWaiter>, bool, Option<String>) 
                         continue;
                     }
                     crate::fault::pause("census.waiter-probe");
-                    if let Some(probed) = probe_lock_file(&waiting_dir, &name, Some(ino)) {
+                    if let Some(probed) = probe_lock_file(&waiting_dir, &name, Some((device, ino)))
+                    {
                         waiters.push(ReadOnlyWaiter {
                             name: name.to_string_lossy().into_owned(),
                             state: probed.state,
@@ -2567,7 +2579,7 @@ fn probe_waiters(pool_dir: &Dir) -> (Vec<ReadOnlyWaiter>, bool, Option<String>) 
                 }
                 (waiters, true, detail)
             }
-            Ok((_, true)) => (
+            Ok((_, _, true)) => (
                 waiters,
                 true,
                 Some(format!(
