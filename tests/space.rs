@@ -463,6 +463,45 @@ fn a_cold_waiter_whose_target_gets_built_is_warm_again() {
 }
 
 #[test]
+fn a_build_directory_change_during_the_lease_wait_restarts_admission() {
+    let sb = Sandbox::new(
+        1,
+        r#"if [ "$1" = metadata ]; then
+  echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"$PWD/target\",\"build_directory\":\"$PWD/$(cat ../build-dir)\"}"; exit 0
+fi
+echo ran >> "$LOG""#,
+    );
+    new_checkout(&sb);
+    let setting = sb.root.join("build-dir");
+    fs::write(&setting, "target").unwrap();
+    let free = sb.root.join("free-by-path");
+    let changed = sb.root.join("ws/changed");
+    set_free_by_path(&free, &[(&sb.root, Some(500)), (&changed, Some(10))]);
+    let point = "lease.acquired";
+    let pause = format!("{point}:{}", sb.root.display());
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("FERRIC_TEST_PAUSE", &pause),
+            ("FERRIC_TEST_FREE_BYTES", free.to_str().unwrap()),
+        ],
+    );
+    assert!(wait_until(Duration::from_secs(12), || sb
+        .root
+        .join(format!("{point}.reached"))
+        .exists()));
+    fs::write(&setting, "changed").unwrap();
+    fs::write(sb.root.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(
+        run.wait(),
+        Some(88),
+        "stale layout bypassed the new volume floor"
+    );
+    assert!(run.stderr().contains(changed.to_str().unwrap()));
+    assert!(sb.log_lines().is_empty());
+}
+
+#[test]
 fn a_build_directory_on_a_fuller_volume_counts() {
     // cargo's build directory is configured apart from the target, on a
     // volume with less space (injected per path): the floor uses the

@@ -916,6 +916,41 @@ fn a_symlinked_or_nonstandard_target_is_never_managed() {
 }
 
 #[test]
+fn prune_checks_active_build_directories_and_reclaims_abandoned_claims() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let home = lab.sb.home();
+    let plan = lab.plan_for(&cfg, Some(&hints), &target);
+    let other = lab.worktrees[0].join("custom");
+    let id = lab.id(&other);
+    let held = ferric::lease::shared(&home, &id, || {}).unwrap();
+    let claims = serde_json::json!([{"id":id,"target":other,"build":target.join("bd")}]);
+    let leases = ferric::fsat::Dir::open(&home.leases_dir()).unwrap();
+    let name = std::ffi::OsStr::new("outputs.json");
+    leases
+        .write_atomic(name, claims.to_string().as_bytes(), false)
+        .unwrap();
+    let before = ferric::target::list(&home);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        matches!(outcome, Outcome::Skipped { ref reason } if reason.contains("overlaps active output")),
+        "prune missed an active build directory: {outcome:?}"
+    );
+    assert_eq!(ferric::target::list(&home), before);
+    assert!(target.join("debug").is_dir());
+    drop(held);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        !target.exists(),
+        "abandoned claim blocked prune: {outcome:?}"
+    );
+    assert!(!leases.read_text(name).unwrap().unwrap().contains(&id));
+}
+
+#[test]
 fn a_target_whose_lease_a_build_holds_is_skipped() {
     let lab = lab(1);
     lab.build(0);

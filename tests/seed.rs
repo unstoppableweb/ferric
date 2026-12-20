@@ -28,7 +28,7 @@ use ferric::slots;
 /// barrier: the test checks what the build holds while it surely runs).
 const CARGO: &str = r#"if case " $* " in *" metadata "*) true ;; *) false ;; esac; then
   if [ -n "$FAIL_METADATA" ]; then exit 1; fi
-  BD="${CARGO_BUILD_BUILD_DIR:-${CARGO_TARGET_DIR:-$PWD/target}}"; case "$BD" in /*) ;; *) BD="$PWD/$BD" ;; esac
+  BD="${FAKE_BUILD_DIR:-${CARGO_BUILD_BUILD_DIR:-${CARGO_TARGET_DIR:-$PWD/target}}}"; case "$BD" in /*) ;; *) BD="$PWD/$BD" ;; esac
   echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"${CARGO_TARGET_DIR:-$PWD/target}\",\"build_directory\":\"$BD\"}"; exit 0
 fi
 T="$PWD/target"; prev=""
@@ -37,7 +37,7 @@ for a in "$@"; do
   case "$a" in --target-dir=*) T="${a#--target-dir=}" ;; esac
   prev="$a"
 done
-B="${CARGO_BUILD_BUILD_DIR:-$T}"
+B="${FAKE_BUILD_DIR:-${CARGO_BUILD_BUILD_DIR:-$T}}"
 name=$(basename "$PWD")
 echo "start $name" >> "$LOG"
 mkdir -p "$T/debug" "$B/debug/.fingerprint"
@@ -730,8 +730,19 @@ fn a_separate_build_dir_decides_whether_a_build_is_new() {
     assert!(!ferric::layout::built(&repo.target(0)));
     let (cold, _) = repo.cold_run(0, &["build"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
     assert!(!cold, "a built build directory's build held `cold`");
-    let (cold, _) = repo.cold_run(0, &["check"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
-    assert!(!cold, "a separate build directory took the new check lane");
+    assert!(repo.outcomes().is_empty());
+}
+
+#[test]
+fn a_metadata_build_directory_takes_precedence_over_the_check_lane() {
+    let repo = repo(1, "");
+    let build = repo.worktrees[0].join("build-out");
+    fs::create_dir_all(build.join("debug/.fingerprint")).unwrap();
+    let (cold, _) = repo.cold_run(0, &["check"], &[("FAKE_BUILD_DIR", "build-out")]);
+    assert!(!cold, "ignored the warm metadata build directory");
+    fs::create_dir_all(repo.target(0).join("debug/.fingerprint")).unwrap();
+    let (cold, _) = repo.cold_run(0, &["check"], &[]);
+    assert!(cold, "a plain check should use the new check lane");
     assert!(repo.outcomes().is_empty());
 }
 

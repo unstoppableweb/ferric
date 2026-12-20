@@ -223,8 +223,10 @@ pub fn resolve_target(
     let Some(candidate) = walkup.workspace.as_deref() else {
         return Resolved::PassThrough("no-workspace");
     };
-    if !candidate.ancestors().any(git_metadata_exists) {
-        return Resolved::PassThrough("no-git");
+    match nearest_git(candidate) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Resolved::PassThrough("no-git"),
+        Err(error) => return Resolved::Unresolved(format!("git metadata: {error}")),
     }
     // `install --path` with an inline `--config KEY=VALUE`: cargo resolves
     // such values from its own directory, not the crate's, where metadata
@@ -263,18 +265,22 @@ pub fn resolve_target(
                 return Resolved::PassThrough("no-workspace");
             };
             let text = |key: &str| metadata.get(key).and_then(serde_json::Value::as_str);
-            let config = option_value(args, "--config").is_some();
-            let fallback = (!config).then(|| env_build_dir(env)).flatten();
-            if fallback
-                .as_ref()
-                .is_some_and(|dir| dir.as_os_str().is_empty())
-            {
-                return Resolved::Unresolved("the build directory is empty".into());
-            }
             let build_dir = match text("build_directory") {
-                Some(dir) if Some(dir) == text("target_directory") => None,
+                Some(dir) if !dir.is_empty() && Some(dir) == text("target_directory") => None,
                 Some(dir) => Some(PathBuf::from(dir)),
-                None => fallback,
+                None if option_value(args, "--config").is_none() => {
+                    let value = env("CARGO_BUILD_BUILD_DIR");
+                    if value
+                        .as_ref()
+                        .is_some_and(|dir| dir.to_string_lossy().contains('{'))
+                    {
+                        return Resolved::Unresolved(
+                            "metadata omitted the expanded build directory".into(),
+                        );
+                    }
+                    value.map(PathBuf::from)
+                }
+                None => None,
             };
             let target = match explicit_target {
                 Some(target) => target,
@@ -369,17 +375,17 @@ fn finish(
     // checked as `W/target` (a trailing slash would make lstat follow a
     // symlinked target).
     let raw: PathBuf = raw.components().collect();
-    let Ok(workspace) = workspace.canonicalize() else {
-        return Resolved::PassThrough("no-workspace");
+    let workspace = match workspace.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Resolved::PassThrough("no-workspace");
+        }
+        Err(error) => return Resolved::Unresolved(format!("workspace: {error}")),
     };
-    let Some(worktree) = workspace
-        .ancestors()
-        .find(|ancestor| git_metadata_exists(ancestor))
-    else {
-        return Resolved::PassThrough("no-git");
-    };
-    let Ok(worktree) = worktree.canonicalize() else {
-        return Resolved::PassThrough("no-git");
+    let worktree = match nearest_git(&workspace) {
+        Ok(Some(root)) => root.to_owned(),
+        Ok(None) => return Resolved::PassThrough("no-git"),
+        Err(error) => return Resolved::Unresolved(format!("git metadata: {error}")),
     };
     let target = match canonicalize_with_missing(&raw) {
         Ok(target) => target,
@@ -724,24 +730,49 @@ pub fn workspace_metadata(
     )
 }
 
-pub(crate) fn git_metadata_exists(directory: &Path) -> bool {
-    std::fs::symlink_metadata(directory.join(".git"))
-        .is_ok_and(|metadata| metadata.file_type().is_file() || metadata.file_type().is_dir())
+pub(crate) fn nearest_git(directory: &Path) -> std::io::Result<Option<&Path>> {
+    for ancestor in directory.ancestors() {
+        match std::fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(metadata) if metadata.is_file() || metadata.is_dir() => return Ok(Some(ancestor)),
+            Ok(_) => return Err(std::io::Error::other("unexpected git metadata type")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn output_starts_with(path: &Path, prefix: &Path) -> bool {
+    if !cfg!(target_os = "macos") {
+        return path.starts_with(prefix);
+    }
+    let mut parts = path.iter();
+    prefix.iter().all(|name| {
+        parts.next().is_some_and(|part| {
+            part == name
+                || part.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase()
+        })
+    })
+}
+
+pub(crate) fn outputs_overlap(first: &Path, second: &Path) -> bool {
+    output_starts_with(first, second) || output_starts_with(second, first)
 }
 
 /// `raw` canonicalized; if it doesn't exist yet, its nearest existing
 /// ancestor canonicalized with the rest joined on. A `..` or `.` in the
 /// missing part is refused: it could escape the worktree once created.
 fn canonicalize_with_missing(raw: &Path) -> std::io::Result<PathBuf> {
-    if let Ok(target) = raw.canonicalize() {
-        return Ok(target);
-    }
     let mut ancestor = raw;
     loop {
-        if let Ok(mut canonical) = ancestor.canonicalize() {
-            let suffix = raw.strip_prefix(ancestor).unwrap_or_else(|_| Path::new(""));
-            canonical.extend(missing_parts(suffix)?);
-            return Ok(canonical);
+        match ancestor.canonicalize() {
+            Ok(mut canonical) => {
+                let suffix = raw.strip_prefix(ancestor).map_err(std::io::Error::other)?;
+                canonical.extend(missing_parts(suffix)?);
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         ancestor = ancestor.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "no existing target ancestor")

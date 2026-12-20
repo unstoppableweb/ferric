@@ -703,30 +703,6 @@ pub fn run_with(
                     return ExitCode::from(exit::REFUSED_SPACE);
                 }
             }
-            // Admission can wait: resolve and check again, holding the
-            // slots. If cargo would now use another target, start over.
-            let again = match check(false) {
-                Ok(found) => found,
-                Err(code) => {
-                    drop(std::mem::take(&mut locks));
-                    return code;
-                }
-            };
-            if let Some((layout, checked)) = &again
-                && checked.registration_absent
-                && !remember_absent_registration(&mut absent_registrations, &checked.id)
-            {
-                return refuse_target(&home, layout, &target::Refusal::AdmissionLimit);
-            }
-            let same = match (&checked_target, &again) {
-                (Some((a, _)), Some((b, _))) => a == b,
-                (None, None) => true,
-                _ => false,
-            };
-            if !same {
-                drop(std::mem::take(&mut locks));
-                continue;
-            }
             // Take the shared lease last. Then revalidate: a
             // target pruned since admission began is now new and cold, so
             // release everything and admit it again from the start.
@@ -779,6 +755,32 @@ pub fn run_with(
                 }
                 locks.lease = Some(lease);
             }
+            // Admission can wait: resolve and check again, holding the
+            // slots and any target lease. Restart on a changed layout.
+            let again = match check(false) {
+                Ok(found) => found,
+                Err(code) => {
+                    drop(std::mem::take(&mut locks));
+                    return code;
+                }
+            };
+            if let Some((layout, checked)) = &again
+                && checked.registration_absent
+                && !remember_absent_registration(&mut absent_registrations, &checked.id)
+            {
+                return refuse_target(&home, layout, &target::Refusal::AdmissionLimit);
+            }
+            let same = match (&checked_target, &again) {
+                (Some((first, before)), Some((second, after))) => {
+                    first == second && before.build_ids == after.build_ids
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                drop(std::mem::take(&mut locks));
+                continue;
+            }
             // Phase 06: again, holding every lock now (all of them taken,
             // any `seed` wait included). Below the hard floor, release
             // everything and admit again from the start, where the build
@@ -819,8 +821,26 @@ pub fn run_with(
                 continue;
             }
             if let Some((layout, checked)) = &checked_target {
-                if let Err(refusal) = target::check_build_dir(&home, layout, &checked.id) {
-                    return refuse_target(&home, layout, &refusal);
+                let build = layout.build_dir.as_ref().map(|dir| dir.path.as_path());
+                if let Err(error) =
+                    crate::lease::claim_outputs(&home, &checked.id, &layout.target, build)
+                {
+                    return refuse_target(
+                        &home,
+                        layout,
+                        &target::Refusal::BuildDir {
+                            path: build.unwrap_or(&layout.target).to_owned(),
+                            why: format!("output claims: {error}"),
+                        },
+                    );
+                }
+                match target::check_build_dir(&home, layout, &checked.id) {
+                    Err(refusal) => return refuse_target(&home, layout, &refusal),
+                    Ok(ids) if ids != checked.build_ids => {
+                        drop(std::mem::take(&mut locks));
+                        continue;
+                    }
+                    Ok(_) => {}
                 }
                 report.target = Some(layout.target.clone());
                 if layout.verified
@@ -1012,6 +1032,7 @@ pub fn run_with(
     // now, between its registry writes. Take it shared again for this one.
     if let Some((layout, checked, command, mode)) = after
         && let Err(error) = shared_lease(&home, &checked.id, &layout.target).and_then(|_lease| {
+            crate::lease::claim_outputs(&home, &checked.id, &layout.target, None)?;
             target::record(&home, &layout, &checked, &command, kache_on, identity, mode)
         })
     {
@@ -1881,6 +1902,7 @@ static BUILD_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 fn refuse_target(home: &Home, found: &layout::TargetLayout, refusal: &target::Refusal) -> ExitCode {
     let t = found.target.display();
     let message = match refusal {
+        target::Refusal::Inspection(why) => format!("cannot check target {t}: {why}"),
         target::Refusal::BuildDir { path, why } => {
             format!("refusing to use build directory {}: {why}", path.display())
         }

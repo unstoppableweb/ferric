@@ -32,6 +32,7 @@ fn checkout(sb: &Sandbox) {
     let build = fs::read_to_string(&cargo).unwrap();
     let metadata = r#"#!/bin/sh
 case " $* " in *" metadata "*)
+    if [ -n "$COUNT_PROBES" ]; then echo probe >> "$LOG"; fi
     case "$FAKE_METADATA" in
         fail) exit 1 ;;
         omit) echo '{}' ;;
@@ -522,6 +523,124 @@ fn check_publish_conflict(sb: &Sandbox, record: &Path, winner: &[u8]) {
 }
 
 #[test]
+fn a_build_directory_matching_a_guess_still_checks_registered_descendants() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let env = [
+        ("FAKE_METADATA", "fail"),
+        ("CARGO_BUILD_BUILD_DIR", "target"),
+    ];
+    let mut clear = sb.cargo(&["build"], &env);
+    assert_eq!(clear.wait(), Some(0), "a guess does not contain itself");
+    fs::create_dir(sb.root.join("ws/target/child")).unwrap();
+    let mut child = sb.cargo(&["build", "--target-dir", "target/child"], &[]);
+    assert_eq!(child.wait(), Some(0), "{}", child.stderr());
+    let mut run = sb.cargo(&["build"], &env);
+    assert_eq!(run.wait(), Some(87), "a guess hid a registered descendant");
+    assert!(run.stderr().contains("overlaps registered target"));
+    assert_eq!(sb.log_lines(), ["ran", "ran"]);
+}
+
+#[test]
+fn a_parent_component_cannot_hide_a_build_directory_symlink() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let workspace = sb.root.join("ws");
+    plant(&workspace.join("alias"), &workspace.join("target"));
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("FAKE_METADATA", "fail"),
+            ("CARGO_BUILD_BUILD_DIR", "alias/../out"),
+        ],
+    );
+    assert_eq!(run.wait(), Some(87), "parent component hid a symlink");
+    assert!(run.stderr().contains("symlink"));
+    assert!(sb.log_lines().is_empty());
+    plant(&sb.root.join("above"), &workspace);
+    let alias = sb.root.join("above/target/../out");
+    let mut allowed = sb.cargo(
+        &["build"],
+        &[
+            ("FAKE_METADATA", "fail"),
+            ("CARGO_BUILD_BUILD_DIR", alias.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(allowed.wait(), Some(0), "{}", allowed.stderr());
+}
+
+#[test]
+fn a_symlinked_git_entry_blocks_a_nested_build_directory() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let nested = sb.root.join("ws/nested");
+    fs::create_dir(&nested).unwrap();
+    plant(&nested.join(".git"), &sb.root.join("missing"));
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FAKE_METADATA", "split"), ("BUILD_PATH", "nested/out")],
+    );
+    assert_eq!(run.wait(), Some(87), "ignored symlinked git entry");
+    assert!(run.stderr().contains("belongs to worktree"));
+    assert!(sb.log_lines().is_empty());
+}
+
+#[test]
+fn metadata_selects_the_effective_build_directory_before_validation() {
+    use ferric::layout::{Resolved, resolve_target};
+
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let workspace = sb.root.join("ws");
+    let resolve = |reported: Option<&str>, fallback: &str, config: bool| {
+        let mut args = vec!["build".into()];
+        if config {
+            args.push("--config=build.build-dir='configured'".into());
+        }
+        let mut probe = vec![("CARGO_BUILD_BUILD_DIR".into(), fallback.into())];
+        if let Some(dir) = reported {
+            probe.push(("FAKE_METADATA".into(), "split".into()));
+            probe.push(("BUILD_PATH".into(), dir.into()));
+        }
+        resolve_target(
+            &workspace,
+            &args,
+            &|key| (key == "CARGO_BUILD_BUILD_DIR").then(|| fallback.into()),
+            &sb.root.join("real/cargo"),
+            &probe,
+        )
+    };
+    let selected = |answer| {
+        let Resolved::Target(layout) = answer else {
+            panic!("expected a resolved layout")
+        };
+        layout.build_dir.map(|dir| dir.path)
+    };
+    let populated = resolve(Some("out"), "", false);
+    assert!(
+        matches!(populated, Resolved::Target(_)),
+        "unused empty fallback vetoed metadata"
+    );
+    assert_eq!(selected(populated), Some(workspace.join("out")));
+    assert!(matches!(resolve(None, "", false), Resolved::Unresolved(_)));
+    assert_eq!(
+        selected(resolve(None, "env", false)),
+        Some(workspace.join("env"))
+    );
+    let target = workspace.join("target");
+    assert_eq!(selected(resolve(target.to_str(), "env", false)), None);
+    assert_eq!(
+        selected(resolve(Some("configured"), "env", true)),
+        Some(workspace.join("configured"))
+    );
+    assert_eq!(selected(resolve(None, "env", true)), None);
+    assert!(matches!(
+        resolve(None, "{workspace-root}/out", false),
+        Resolved::Unresolved(_)
+    ));
+}
+
+#[test]
 fn build_dir_fallback_checks_the_environment_even_with_an_explicit_target() {
     let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
     checkout(&sb);
@@ -680,6 +799,211 @@ fn build_directory_substitution_while_waiting_for_the_lease_is_refused() {
     );
     assert!(run.stderr().contains("symlink"));
     assert!(sb.log_lines().is_empty());
+}
+
+#[test]
+fn output_claims_block_overlapping_build_directories_until_release() {
+    let sb = Sandbox::new(2, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    fs::create_dir_all(sb.root.join("ws/shared/cache/debug/.fingerprint")).unwrap();
+    let point = "launch.before-fork";
+    let spec = format!("{point}:{}", sb.root.display());
+    let mut first = sb.cargo(
+        &["build", "--target-dir", "one"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("CARGO_BUILD_BUILD_DIR", "shared/cache"),
+        ],
+    );
+    wait_for_record_pause(&sb.root, point);
+    let mut same = sb.cargo(
+        &["build", "--target-dir", "one"],
+        &[("CARGO_BUILD_BUILD_DIR", "different")],
+    );
+    assert_eq!(same.wait(), Some(0), "{}", same.stderr());
+    for dir in ["shared/cache", "shared", "shared/cache/sub", "different"] {
+        let mut other = sb.cargo(
+            &["build", "--target-dir", "two"],
+            &[("CARGO_BUILD_BUILD_DIR", dir)],
+        );
+        assert_eq!(other.wait(), Some(87), "concurrent build overlap: {dir}");
+        assert!(other.stderr().contains("overlaps active output"));
+    }
+    fs::write(sb.root.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+    let mut next = sb.cargo(
+        &["build", "--target-dir", "two"],
+        &[("CARGO_BUILD_BUILD_DIR", "shared")],
+    );
+    assert_eq!(next.wait(), Some(0), "stale claim blocked reuse");
+}
+
+#[test]
+fn an_active_build_directory_blocks_a_later_target() {
+    let sb = Sandbox::new(2, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    fs::create_dir_all(sb.root.join("ws/target/bd/debug/.fingerprint")).unwrap();
+    let point = "launch.before-fork";
+    let spec = format!("{point}:{}", sb.root.display());
+    let mut first = sb.cargo(
+        &["build", "--target-dir", "custom"],
+        &[
+            ("FERRIC_TEST_PAUSE", &spec),
+            ("CARGO_BUILD_BUILD_DIR", "target/bd"),
+        ],
+    );
+    wait_for_record_pause(&sb.root, point);
+    let mut later = sb.cargo(&["build"], &[]);
+    assert_eq!(
+        later.wait(),
+        Some(87),
+        "target ignored an active build directory"
+    );
+    assert!(later.stderr().contains("overlaps active output"));
+    assert!(
+        !sb.root
+            .join("ws/target")
+            .join(ferric::target::MARKER)
+            .exists()
+    );
+    let mut below = sb.cargo(&["build", "--target-dir", "target/bd/sub"], &[]);
+    assert_eq!(
+        below.wait(),
+        Some(87),
+        "nested target ignored an active build directory"
+    );
+    fs::write(sb.root.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+}
+
+#[test]
+fn an_unregistered_active_target_blocks_a_later_build_directory() {
+    let sb = Sandbox::new(2, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let point = "launch.before-fork";
+    let spec = format!("{point}:{}", sb.root.display());
+    let mut first = sb.cargo(
+        &["build", "--target-dir", "missing/sub"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    wait_for_record_pause(&sb.root, point);
+    assert!(ferric::target::list(&sb.home()).is_empty());
+    for dir in ["missing", "missing/sub/out", "MISSING"] {
+        fs::create_dir_all(sb.root.join("ws").join(dir).join("debug/.fingerprint")).unwrap();
+        let mut later = sb.cargo(&["build"], &[("CARGO_BUILD_BUILD_DIR", dir)]);
+        if dir == "MISSING" && !cfg!(target_os = "macos") {
+            assert_eq!(later.wait(), Some(0), "{}", later.stderr());
+        } else {
+            assert_eq!(
+                later.wait(),
+                Some(87),
+                "build directory ignored an active target"
+            );
+            assert!(later.stderr().contains("overlaps active output"));
+        }
+    }
+    fs::write(sb.root.join(format!("{point}.go")), "").unwrap();
+    assert_eq!(first.wait(), Some(0), "{}", first.stderr());
+}
+
+#[test]
+fn output_claims_fail_closed_on_invalid_shared_state() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let leases = ferric::fsat::Dir::open(&sb.home().leases_dir()).unwrap();
+    let name = std::ffi::OsStr::new("outputs.json");
+    let mut oversized = b"[]".to_vec();
+    oversized.resize(1024 * 1024 + 1, b' ');
+    let id = ferric::target::target_id(&sb.root.join("ws/target"));
+    let claim = serde_json::json!({"id":id,"target":sb.root.join("ws/target"),"build":null});
+    let too_many = serde_json::to_vec(&vec![claim; 1025]).unwrap();
+    for bytes in [b"{".as_slice(), b"[{}]", &oversized, &too_many] {
+        leases.write_atomic(name, bytes, false).unwrap();
+        let mut run = sb.cargo(&["build"], &[]);
+        assert_eq!(run.wait(), Some(87), "invalid claims were discarded");
+        assert!(run.stderr().contains("output claims"));
+        assert_eq!(leases.read_text(name).unwrap().unwrap().as_bytes(), bytes);
+    }
+    leases.unlink(name).unwrap();
+    let untouched = canary(&sb);
+    std::os::unix::fs::symlink(&untouched, sb.home().leases_dir().join(name)).unwrap();
+    let mut run = sb.cargo(&["build"], &[]);
+    assert_eq!(run.wait(), Some(87));
+    assert!(unchanged(&untouched));
+    assert!(sb.log_lines().is_empty());
+}
+
+#[test]
+fn replacing_a_build_directory_or_its_existing_parent_restarts_admission() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    for name in ["existing", "parent/missing"] {
+        let existing = sb.root.join("ws").join(name.split('/').next().unwrap());
+        fs::create_dir(&existing).unwrap();
+        let pause = existing.with_extension("pause");
+        fs::create_dir(&pause).unwrap();
+        let spec = format!("lease.acquired:{}", pause.display());
+        let start = sb.log_lines().len();
+        let mut run = sb.cargo(
+            &["build"],
+            &[
+                ("FERRIC_TEST_PAUSE", &spec),
+                ("COUNT_PROBES", "1"),
+                ("CARGO_BUILD_BUILD_DIR", name),
+            ],
+        );
+        wait_for_record_pause(&pause, "lease.acquired");
+        fs::rename(&existing, existing.with_extension("old")).unwrap();
+        fs::create_dir(&existing).unwrap();
+        fs::write(pause.join("lease.acquired.go"), "").unwrap();
+        assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+        assert_eq!(
+            &sb.log_lines()[start..],
+            ["probe", "probe", "probe", "probe", "ran"],
+            "directory replacement did not restart admission"
+        );
+    }
+}
+
+#[test]
+fn build_directory_lookup_errors_are_not_missing_components() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let closed = sb.root.join("ws/closed");
+    fs::create_dir(&closed).unwrap();
+    fs::write(sb.root.join("ws/file"), "").unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    for path in ["file/out", "closed/out"] {
+        if path == "closed/out" && fs::read_dir(&closed).is_ok() {
+            continue;
+        }
+        let mut run = sb.cargo(&["build"], &[("CARGO_BUILD_BUILD_DIR", path)]);
+        assert_eq!(run.wait(), Some(87));
+        assert!(
+            run.stderr()
+                .contains("cannot resolve the target dir reliably"),
+            "inspection error treated as absence"
+        );
+    }
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(sb.log_lines().is_empty());
+}
+
+#[test]
+fn missing_output_components_respect_platform_case_rules() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut run = sb.cargo(
+        &["build", "--target-dir", "out/sub"],
+        &[("CARGO_BUILD_BUILD_DIR", "OUT")],
+    );
+    let expected = if cfg!(target_os = "macos") { 87 } else { 0 };
+    assert_eq!(
+        run.wait(),
+        Some(expected),
+        "missing output prefix case mismatch"
+    );
 }
 
 #[test]

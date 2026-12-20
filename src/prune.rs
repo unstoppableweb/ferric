@@ -4325,6 +4325,11 @@ pub fn apply_paced(
             };
         }
     };
+    if let Err(error) = crate::lease::claim_outputs(home, &plan.id, &plan.target, None) {
+        return Outcome::Skipped {
+            reason: format!("output claims: {error}"),
+        };
+    }
     let kache = match kache_lock(home) {
         Ok(Some(kache)) => kache,
         Ok(None) => {
@@ -7670,6 +7675,11 @@ fn finish_one(
             };
         }
     };
+    if let Err(error) = crate::lease::claim_outputs(home, &entry.id, &entry.target, None) {
+        return Outcome::Skipped {
+            reason: format!("output claims: {error}"),
+        };
+    }
     let kache = match kache_lock(home) {
         Ok(Some(kache)) => kache,
         Ok(None) => {
