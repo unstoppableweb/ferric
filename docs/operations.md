@@ -92,8 +92,12 @@ Outside cutover, unpaced recovery verifies that all claimed copies, their asides
 ### Downgrade limits
 
 ferric does not support downgrades. An older binary refuses a pool with a newer format and does not rewrite it.
-It can reject new config keys. It cannot read newer registry records, such as a prune's `sweeping` record.
-If you rebuild the pools, their sizes return to the defaults. Open an issue before you try a downgrade. The same check comes first: no registration may hold a pending record or be unreadable, because an older build can't keep a `sweeping` record (it drops one that it does not know, and an older build that rewrites it drops its `held` field).
+It can reject new config keys. If you rebuild the pools, their sizes return to the defaults. Open an issue before you try a downgrade.
+
+The first public release (`6d628cb`) reads `sweeping` records and leaves their asides alone during recovery.
+When a build rewrites the registration, it keeps `sweeping` but drops fields it does not know, such as `held` and `causes`.
+An unknown kind such as `claiming` prevents that release from decoding the entire registration. A build can then overwrite it and lose the pending record.
+Run the same inventory first: no registration may hold a pending record or be unreadable. Disabling incremental deletion alone does not make a downgrade safe.
 
 ### Cutover contract for the record model
 
