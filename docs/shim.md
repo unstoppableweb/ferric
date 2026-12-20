@@ -155,10 +155,14 @@ Read the `state` fields for the result. `busy` means a lock blocked a probe. `fr
 The report returns `unknown` for an unrecognized claim or waiter name, a
 claim outside the pool's slot range, or a temporary waiter file. It also
 returns `unknown` if a listed claim or waiter is replaced or vanishes before
-the probe. A leftover temporary waiter file keeps the report at `unknown`
-until it is removed (see [Shared state](#shared-state)). Draining slots
-remain in range. A pool, claim directory, or wait queue with more than
-2,048 entries also gives `unknown`.
+the probe. On overlayfs whose layers span different filesystems without
+`xino`, a listed claim or waiter (including space-queue waiters) can
+report a different device ID than its directory; slot files are probed
+without that comparison, and a mismatch makes the affected report
+`unknown` and the command exit 89. A leftover temporary waiter file keeps
+the report at `unknown` until it is removed (see [Shared state](#shared-state)).
+Draining slots remain in range. A pool, claim directory, or wait queue with
+more than 2,048 entries also gives `unknown`.
 The report leaves all files in place.
 
 The report can miss a holder if someone replaces or removes a lock file,
@@ -216,9 +220,10 @@ in the pool root and `nest/`. It leaves files it cannot verify or open
 for reading and writing (for example, mode `0444` for a normal user).
 
 Automatic cleanup leaves abandoned waiter temporary files in `waiting/`
-in both slot pools and the space queue. A waiter can exit before it
-publishes its file. An unlocked file alone does not prove abandonment:
-a live waiter creates the file before it locks it.
+in all three slot pools (`build`, `cold`, and `seed`) and the space
+queue. A waiter can exit before it publishes its file. An unlocked file
+alone does not prove abandonment: a live waiter creates the file before
+it locks it.
 Stop all writers and prevent new ones from starting. Verify that the
 exact `waiting/.tmp.<pid>.<16 lowercase hex digits>` entry is an abandoned
 regular file with one link, owned by you in a directory you control.
@@ -309,8 +314,8 @@ delivery error:
 - `signal.delivery_transient`: the target is `gone`, the PID now belongs
   to another process (`mismatch`), or the target is a `zombie`.
 - `signal.delivery_failed`: the target is still `running` or the check
-  failed (`error`). Only `error` can include `status_error`, the check's
-  diagnostic limited to 256 UTF-8 bytes.
+  failed (`error`). `error` events always include `status_error`
+  (possibly empty), the check's diagnostic limited to 256 UTF-8 bytes.
 
 Both events keep the signal number (`signal`) and original delivery
 `error`. `pid` identifies the emitting shim, not the target. Use
