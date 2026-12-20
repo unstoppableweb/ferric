@@ -1769,6 +1769,78 @@ fn census_rejects_a_replaced_waiter() {
 }
 
 #[cfg(debug_assertions)]
+fn check_listed_probe(fault: &str, stat_error: Option<&str>) {
+    for (pool, kind) in [("build", "claim"), ("build", "waiter"), ("space", "waiter")] {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let (path, waiting) = census_queue(home, pool);
+        let (dir, names, rows) = if kind == "claim" {
+            (
+                ferric::fsat::Dir::open_last(&path.join("nest")).unwrap(),
+                ["0-123-0", "0-234-0"],
+                "claims",
+            )
+        } else {
+            (waiting, ["123", "234"], "waiters")
+        };
+        let before = names.map(|name| {
+            let name = OsStr::new(name);
+            dir.write_atomic(name, b"preserve", false).unwrap();
+            dir.stat(name).unwrap().unwrap()
+        });
+        let trace = home.join("census.trace");
+        let output = Command::new(ferric_bin())
+            .env("FERRIC_HOME", home)
+            .env(ferric::fault::FAULT_ENV, format!("{fault}#1"))
+            .env(ferric::fault::TRACE_ENV, &trace)
+            .args(["slots", "--read-only", "--json"])
+            .output()
+            .unwrap();
+        let pools: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+        let report = pools.iter().find(|row| row["pool"] == pool).unwrap();
+        assert_eq!(
+            report["state"], "unknown",
+            "listed probe: {pool} {kind} {fault}"
+        );
+        assert_eq!(output.status.code(), Some(89));
+        let records = report[rows].as_array().unwrap();
+        if let Some(error) = stat_error {
+            assert_eq!(records.len(), 2, "stat failure must retain the unknown row");
+            assert_eq!(records[0]["name"], names[0]);
+            assert_eq!(records[0]["state"], "unknown");
+            assert_eq!(records[0]["detail"], error);
+        } else {
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                report["detail"],
+                format!("{kind} changed or vanished during probe")
+            );
+        }
+        let other = records.last().unwrap();
+        assert_eq!(other["name"], names[1]);
+        assert_eq!(other["state"], "free");
+        for (name, original) in names.into_iter().zip(before) {
+            assert_eq!(dir.stat(OsStr::new(name)).unwrap(), Some(original));
+        }
+        let trace = fs::read_to_string(trace).unwrap();
+        assert!(!trace.contains(&format!(" census.probe {:?}\n", names[0])));
+        assert!(trace.contains(&format!(" census.probe {:?}\n", names[1])));
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_rejects_another_device_with_the_same_inode() {
+    check_listed_probe("census-other-device", None);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_preserves_listed_stat_errors() {
+    check_listed_probe("census-stat-error", Some("injected census stat error"));
+}
+
+#[cfg(debug_assertions)]
 #[test]
 fn a_blocked_waiter_removes_only_its_own_temporary() {
     for replace in [false, true] {
