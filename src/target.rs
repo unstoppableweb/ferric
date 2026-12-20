@@ -210,6 +210,11 @@ pub enum Refusal {
     },
     /// Admission found too many distinct targets with no registration.
     AdmissionLimit,
+    Inspection(String),
+    BuildDir {
+        path: PathBuf,
+        why: String,
+    },
 }
 
 impl Refusal {
@@ -226,6 +231,8 @@ impl Refusal {
             Refusal::Symlink => "symlink",
             Refusal::InIncremental { .. } => "in-incremental",
             Refusal::AdmissionLimit => "admission-limit",
+            Refusal::Inspection(_) => "inspection",
+            Refusal::BuildDir { .. } => "build-dir",
         }
     }
 }
@@ -237,6 +244,7 @@ pub struct Checked {
     pub id: String,
     /// The registry lookup confirmed that no registration exists.
     pub(crate) registration_absent: bool,
+    pub(crate) build_ids: Option<(u64, u64)>,
     /// `T` is `<workspace>/target`, and the raw path is not a symlink.
     pub standard: bool,
     /// `W/.git` is a directory.
@@ -269,6 +277,111 @@ pub fn target_id(canonical: &Path) -> String {
         .collect()
 }
 
+fn inspect(error: io::Error) -> Refusal {
+    Refusal::Inspection(error.to_string())
+}
+
+fn metadata(path: &Path) -> Result<Option<fs::Metadata>, Refusal> {
+    match fs::symlink_metadata(path) {
+        Ok(info) => Ok(Some(info)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(inspect(error)),
+    }
+}
+
+fn check_path(raw: &Path, path: &Path, worktree: &Path) -> Result<(), Refusal> {
+    if raw_has_symlink(raw, path, worktree)? {
+        return Err(Refusal::Symlink);
+    }
+    if worktree.starts_with(path)
+        || metadata(&path.join("Cargo.toml"))?.is_some()
+        || metadata(&path.join(".git"))?.is_some()
+    {
+        return Err(Refusal::Source);
+    }
+    if !path.starts_with(worktree) {
+        return Err(Refusal::OutsideWorktree);
+    }
+    if crate::layout::in_whole_aside(worktree, path) {
+        return Err(Refusal::Inspection("reserved target removal path".into()));
+    }
+    if let Some(dir) = in_incremental(worktree, path)? {
+        return Err(Refusal::InIncremental { dir });
+    }
+    match read_marker(path) {
+        Ok(Some(marker)) if marker.target != path => Err(Refusal::Moved { was: marker.target }),
+        Ok(_) => Ok(()),
+        Err(error) => Err(Refusal::Marker(error.to_string())),
+    }
+}
+
+fn existing_ids(path: &Path) -> io::Result<(u64, u64)> {
+    let mut dir = crate::fsat::Dir::open(Path::new("/"))?;
+    for part in path.iter().skip(1) {
+        match dir.child(part) {
+            Ok(child) => dir = child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(dir.self_stat()?.ids)
+}
+
+pub(crate) fn check_build_dir(
+    home: &Home,
+    layout: &TargetLayout,
+    id: &str,
+) -> Result<Option<(u64, u64)>, Refusal> {
+    let Some(build) = &layout.build_dir else {
+        return Ok(None);
+    };
+    let refuse = |why| Refusal::BuildDir {
+        path: build.raw.clone(),
+        why,
+    };
+    let path = &build.path;
+    check_path(&build.raw, path, &layout.worktree).map_err(|problem| {
+        refuse(match problem {
+            Refusal::Moved { was } => format!("moved or copied from {}", was.display()),
+            Refusal::Marker(why) => format!("unreadable marker: {why}"),
+            Refusal::Inspection(why) => why,
+            _ => problem.reason().into(),
+        })
+    })?;
+    let ids = existing_ids(path).map_err(|error| refuse(error.to_string()))?;
+    if layout.verified && *path == layout.target {
+        return Ok(Some(ids));
+    }
+    if crate::layout::output_starts_with(&layout.workspace, path) {
+        return Err(refuse("contains workspace source".into()));
+    }
+    if crate::layout::output_starts_with(&layout.target, path) && *path != layout.target {
+        return Err(refuse("contains the target".into()));
+    }
+    if let Some(other) = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| *dir != layout.worktree)
+        .find(|dir| match fs::symlink_metadata(dir.join(".git")) {
+            Ok(_) => true,
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        })
+    {
+        return Err(refuse(format!("belongs to worktree {}", other.display())));
+    }
+    let (overlaps, _, error) = crate::lease::scan_registered_overlaps(home, path, id);
+    if let Some(why) = error {
+        return Err(refuse(why));
+    }
+    if let Some((other, _)) = overlaps.first() {
+        return Err(refuse(format!(
+            "overlaps registered target {}",
+            other.display()
+        )));
+    }
+    Ok(Some(ids))
+}
+
 /// The read-only checks, in this order: symlink, source, outside-worktree,
 /// marker (moved/unreadable), shared (registry entry for this id with a
 /// different worktree). Writes nothing.
@@ -277,31 +390,9 @@ pub fn target_id(canonical: &Path) -> String {
 ///
 /// The refusal.
 pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
-    if raw_has_symlink(layout) {
-        return Err(Refusal::Symlink);
-    }
-    if layout.target == layout.worktree
-        || layout.worktree.starts_with(&layout.target)
-        || layout.target.join("Cargo.toml").exists()
-        || layout.target.join(".git").exists()
-    {
-        return Err(Refusal::Source);
-    }
-    if !layout.target.starts_with(&layout.worktree) {
-        return Err(Refusal::OutsideWorktree);
-    }
-    if let Some(dir) = in_incremental(&layout.worktree, &layout.target) {
-        return Err(Refusal::InIncremental { dir });
-    }
-    match read_marker(&layout.target) {
-        Ok(Some(marker)) if marker.target != layout.target => {
-            return Err(Refusal::Moved { was: marker.target });
-        }
-        Ok(_) => {}
-        Err(error) => return Err(Refusal::Marker(error.to_string())),
-    }
-
+    check_path(&layout.raw, &layout.target, &layout.worktree)?;
     let id = target_id(&layout.target);
+    let build_ids = check_build_dir(home, layout, &id)?;
     let (registration_absent, shared) = match stored(home, &id) {
         Ok(Stored::Absent) => (true, None),
         Ok(Stored::Entry(entry, _)) if entry.worktree != layout.worktree => {
@@ -315,12 +406,8 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
         // checkout and is the target's nearest one. Otherwise it is stale
         // (the checkout was removed, or vendored and lost its `.git`): take
         // it over, with a warning.
-        let nearest = layout
-            .target
-            .ancestors()
-            .skip(1)
-            .find(|a| crate::layout::git_metadata_exists(a));
-        if crate::layout::git_metadata_exists(&other) && nearest == Some(other.as_path()) {
+        let nearest = crate::layout::nearest_git(&layout.target).map_err(inspect)?;
+        if nearest == Some(other.as_path()) {
             return Err(Refusal::Shared { other });
         }
         taken_over = Some(other);
@@ -330,9 +417,10 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     Ok(Checked {
         id,
         registration_absent,
+        build_ids,
         standard: layout.verified
             && layout.target == layout.workspace.join("target")
-            && !raw_is_symlink(&layout.raw),
+            && !raw_is_symlink(&layout.raw)?,
         main_worktree,
         linked_worktree,
         repo,
@@ -343,17 +431,20 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
 /// The `incremental/` dir of a cargo profile (a dir named `incremental`
 /// whose parent holds cargo's `.fingerprint/`) that `target` is, or is
 /// inside, below `worktree`.
-fn in_incremental(worktree: &Path, target: &Path) -> Option<PathBuf> {
-    target
+fn in_incremental(worktree: &Path, target: &Path) -> Result<Option<PathBuf>, Refusal> {
+    for dir in target
         .ancestors()
         .take_while(|a| a.starts_with(worktree) && *a != worktree)
-        .find(|a| {
-            a.file_name().is_some_and(|n| n == "incremental")
-                && a.parent().is_some_and(|p| {
-                    fs::symlink_metadata(p.join(".fingerprint")).is_ok_and(|m| m.is_dir())
-                })
-        })
-        .map(Path::to_path_buf)
+    {
+        if let Some(parent) = dir.parent()
+            && crate::layout::output_starts_with(dir, &parent.join("incremental"))
+            && metadata(&parent.join(".fingerprint"))?
+                .is_some_and(|entry| entry.is_dir() || entry.is_symlink())
+        {
+            return Ok(Some(dir.to_owned()));
+        }
+    }
+    Ok(None)
 }
 
 /// What a record does with the target's `rustc` (shown in `ferric
@@ -804,8 +895,8 @@ fn invalid_data(error: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
-fn raw_is_symlink(raw: &Path) -> bool {
-    fs::symlink_metadata(raw).is_ok_and(|metadata| metadata.file_type().is_symlink())
+fn raw_is_symlink(raw: &Path) -> Result<bool, Refusal> {
+    Ok(metadata(raw)?.is_some_and(|info| info.file_type().is_symlink()))
 }
 
 /// Whether the path cargo will use reaches the target through a symlink
@@ -813,28 +904,25 @@ fn raw_is_symlink(raw: &Path) -> bool {
 /// ancestors, so a different spelling above it (macOS `/tmp` →
 /// `/private/tmp`) doesn't hide a link. If no ancestor of `raw` resolves to
 /// the worktree, `raw` can only reach into it through a symlink: refused.
-fn raw_has_symlink(layout: &TargetLayout) -> bool {
-    let mut below = Vec::new();
-    for ancestor in layout.raw.ancestors() {
-        if ancestor
-            .canonicalize()
-            .is_ok_and(|canonical| canonical == layout.worktree)
-        {
-            // This ancestor resolves to the worktree. If it is itself a link
-            // whose parent is inside the worktree (`W/alias -> W`), cargo
-            // reaches the target through a link inside the worktree.
-            let internal_alias = raw_is_symlink(ancestor)
-                && ancestor
-                    .parent()
-                    .and_then(|p| p.canonicalize().ok())
-                    .is_some_and(|p| p.starts_with(&layout.worktree));
-            return internal_alias || below.into_iter().any(raw_is_symlink);
+fn raw_has_symlink(raw: &Path, path: &Path, worktree: &Path) -> Result<bool, Refusal> {
+    let prefixes: Vec<_> = raw.ancestors().collect();
+    let mut inside = false;
+    for prefix in prefixes.into_iter().rev() {
+        if inside {
+            if raw_is_symlink(prefix)? {
+                return Ok(true);
+            }
+        } else {
+            match prefix.canonicalize() {
+                Ok(canonical) => inside = canonical == worktree,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(inspect(error)),
+            }
         }
-        below.push(ancestor);
     }
     // No ancestor is the worktree: fine when the target is outside it (that
     // is refused separately), a symlink into it otherwise.
-    layout.target.starts_with(&layout.worktree)
+    Ok(!inside && path.starts_with(worktree))
 }
 
 /// The canonical git common dir of the checkout holding `dir` (the nearest

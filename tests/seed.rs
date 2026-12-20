@@ -28,7 +28,7 @@ use ferric::slots;
 /// barrier: the test checks what the build holds while it surely runs).
 const CARGO: &str = r#"if case " $* " in *" metadata "*) true ;; *) false ;; esac; then
   if [ -n "$FAIL_METADATA" ]; then exit 1; fi
-  BD="${CARGO_BUILD_BUILD_DIR:-${CARGO_TARGET_DIR:-$PWD/target}}"; case "$BD" in /*) ;; *) BD="$PWD/$BD" ;; esac
+  BD="${FAKE_BUILD_DIR:-${CARGO_BUILD_BUILD_DIR:-${CARGO_TARGET_DIR:-$PWD/target}}}"; case "$BD" in /*) ;; *) BD="$PWD/$BD" ;; esac
   echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"${CARGO_TARGET_DIR:-$PWD/target}\",\"build_directory\":\"$BD\"}"; exit 0
 fi
 T="$PWD/target"; prev=""
@@ -37,7 +37,7 @@ for a in "$@"; do
   case "$a" in --target-dir=*) T="${a#--target-dir=}" ;; esac
   prev="$a"
 done
-B="${CARGO_BUILD_BUILD_DIR:-$T}"
+B="${FAKE_BUILD_DIR:-${CARGO_BUILD_BUILD_DIR:-$T}}"
 name=$(basename "$PWD")
 echo "start $name" >> "$LOG"
 mkdir -p "$T/debug" "$B/debug/.fingerprint"
@@ -723,13 +723,63 @@ fn a_separate_build_dir_decides_whether_a_build_is_new() {
     // `cold`); once the build directory is built, the next is warm, though
     // the target alone never looks built.
     let repo = repo(1, "");
-    let bd = repo.sb.root.join("bd0");
+    let bd = repo.worktrees[0].join("bd0");
     let bd = bd.to_str().unwrap();
     let (cold, _) = repo.cold_run(0, &["build"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
     assert!(cold, "a new build directory's build ran without `cold`");
     assert!(!ferric::layout::built(&repo.target(0)));
     let (cold, _) = repo.cold_run(0, &["build"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
     assert!(!cold, "a built build directory's build held `cold`");
+    let (cold, _) = repo.cold_run(0, &["check"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
+    assert!(
+        !cold,
+        "a check ignored its warm environment build directory"
+    );
+    assert!(repo.outcomes().is_empty());
+}
+
+#[test]
+fn a_check_lane_change_with_the_same_layout_restarts_admission() {
+    let repo = repo(1, "");
+    fs::create_dir_all(repo.target(0).join("check/debug/.fingerprint")).unwrap();
+    let pause = format!("lease.acquired:{}", repo.sb.root.display());
+    let go = repo.sb.root.join("finish");
+    let mut run = repo.cargo(
+        0,
+        &["check"],
+        &[("FERRIC_TEST_PAUSE", &pause), ("GO", go.to_str().unwrap())],
+    );
+    assert!(wait_until(Duration::from_secs(30), || repo
+        .sb
+        .root
+        .join("lease.acquired.reached")
+        .exists()));
+    assert_eq!(repo.held(Pool::Cold), 0);
+    let cargo = repo.worktrees[0].join(".cargo");
+    fs::create_dir_all(&cargo).unwrap();
+    fs::write(cargo.join("config.toml"), "[build]\nbuild-dir = 'target'\n").unwrap();
+    fs::write(repo.sb.root.join("lease.acquired.go"), "").unwrap();
+    assert!(wait_until(Duration::from_secs(30), || !repo
+        .sb
+        .log_lines()
+        .is_empty()));
+    let cold = repo.held(Pool::Cold);
+    fs::write(go, "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(cold, 1, "stale warm check lane bypassed cold admission");
+}
+
+#[test]
+fn a_metadata_build_directory_takes_precedence_over_the_check_lane() {
+    let repo = repo(1, "");
+    let build = repo.worktrees[0].join("build-out");
+    fs::create_dir_all(build.join("debug/.fingerprint")).unwrap();
+    let (cold, _) = repo.cold_run(0, &["check"], &[("FAKE_BUILD_DIR", "build-out")]);
+    assert!(!cold, "ignored the warm metadata build directory");
+    fs::create_dir_all(repo.target(0).join("debug/.fingerprint")).unwrap();
+    let (cold, _) = repo.cold_run(0, &["check"], &[]);
+    assert!(cold, "a plain check should use the new check lane");
+    assert!(repo.outcomes().is_empty());
 }
 
 #[test]

@@ -136,7 +136,7 @@ fn option_assignment<'a>(argument: &'a OsStr, name: &str) -> Option<&'a OsStr> {
 pub enum Resolved {
     /// A target ferric always checks but records only when verified.
     Target(TargetLayout),
-    /// Not managed: run with a `build` slot only, never refused. The reason
+    /// Not managed: run with a `build` slot only. The reason
     /// is for event `target.passthrough`: `"no-workspace"`, `"no-git"`,
     /// `"install"`.
     PassThrough(&'static str),
@@ -165,7 +165,13 @@ pub struct TargetLayout {
     /// (canonicalized as `target` is). Cargo then keeps `.rustc_info.json`
     /// and the fingerprints there, not in the target: it is what says
     /// whether the build is new.
-    pub build_dir: Option<PathBuf>,
+    pub build_dir: Option<BuildDir>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildDir {
+    pub raw: PathBuf,
+    pub path: PathBuf,
 }
 
 /// Phase 02's resolution (see `README.md`, "Targets and worktree paths"):
@@ -211,14 +217,15 @@ pub fn resolve_target(
     } else {
         resolve(&invocation, args, &|_| None)
     };
-    // Pass-through is decided first, from the walk-up alone: no workspace,
-    // or no git checkout above it, is never refused, whatever metadata (or
-    // a rustup toolchain install) would do.
+    // Pass through before metadata only for a missing workspace or checkout.
+    // Refuse .git lookup errors, symlinks and special files.
     let Some(candidate) = walkup.workspace.as_deref() else {
         return Resolved::PassThrough("no-workspace");
     };
-    if !candidate.ancestors().any(git_metadata_exists) {
-        return Resolved::PassThrough("no-git");
+    match nearest_git(candidate) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Resolved::PassThrough("no-git"),
+        Err(error) => return Resolved::Unresolved(format!("git metadata: {error}")),
     }
     // `install --path` with an inline `--config KEY=VALUE`: cargo resolves
     // such values from its own directory, not the crate's, where metadata
@@ -256,6 +263,24 @@ pub fn resolve_target(
             let Some(workspace) = metadata_workspace.or(walkup.workspace.clone()) else {
                 return Resolved::PassThrough("no-workspace");
             };
+            let text = |key: &str| metadata.get(key).and_then(serde_json::Value::as_str);
+            let build_dir = match text("build_directory") {
+                Some(dir) if !dir.is_empty() && Some(dir) == text("target_directory") => None,
+                Some(dir) => Some(PathBuf::from(dir)),
+                None if option_value(args, "--config").is_none() => {
+                    let value = env("CARGO_BUILD_BUILD_DIR");
+                    if value
+                        .as_ref()
+                        .is_some_and(|dir| dir.to_string_lossy().contains('{'))
+                    {
+                        return Resolved::Unresolved(
+                            "metadata omitted the expanded build directory".into(),
+                        );
+                    }
+                    value.map(PathBuf::from)
+                }
+                None => None,
+            };
             let target = match explicit_target {
                 Some(target) => target,
                 None => match metadata
@@ -269,34 +294,19 @@ pub fn resolve_target(
                             args,
                             env,
                             &walkup,
+                            build_dir,
                             "metadata omitted target_directory",
                         );
                     }
                 },
             };
-            // Configured apart only when it differs from cargo's own target
-            // directory (by default it is that directory).
-            let text = |key: &str| metadata.get(key).and_then(serde_json::Value::as_str);
-            let build_dir = text("build_directory")
-                .filter(|dir| Some(*dir) != text("target_directory"))
-                .map(|dir| join_to_cwd(&invocation, PathBuf::from(dir)));
             (join_to_cwd(&invocation, target), workspace, build_dir)
         }
         Err(reason) => {
-            if explicit_target.is_none() || has_config_bearing_args(args) {
-                return metadata_failure(&invocation, args, env, &walkup, &reason);
-            }
-            let Some(workspace) = walkup.workspace.clone() else {
-                return Resolved::PassThrough("no-workspace");
-            };
-            (
-                join_to_cwd(&invocation, explicit_target.unwrap_or_default()),
-                workspace,
-                None,
-            )
+            return metadata_failure(&invocation, args, env, &walkup, env_build_dir(env), &reason);
         }
     };
-    finish(raw, workspace, build_dir, true)
+    finish(&invocation, raw, workspace, build_dir, true)
 }
 
 /// Where a pass-through build writes, as far as the command line and the
@@ -354,6 +364,7 @@ pub fn passthrough_outputs(
 
 /// Canonical workspace, worktree and target for a resolved `raw` target.
 fn finish(
+    invocation: &Path,
     raw: PathBuf,
     workspace: PathBuf,
     build_dir: Option<PathBuf>,
@@ -363,17 +374,17 @@ fn finish(
     // checked as `W/target` (a trailing slash would make lstat follow a
     // symlinked target).
     let raw: PathBuf = raw.components().collect();
-    let Ok(workspace) = workspace.canonicalize() else {
-        return Resolved::PassThrough("no-workspace");
+    let workspace = match workspace.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Resolved::PassThrough("no-workspace");
+        }
+        Err(error) => return Resolved::Unresolved(format!("workspace: {error}")),
     };
-    let Some(worktree) = workspace
-        .ancestors()
-        .find(|ancestor| git_metadata_exists(ancestor))
-    else {
-        return Resolved::PassThrough("no-git");
-    };
-    let Ok(worktree) = worktree.canonicalize() else {
-        return Resolved::PassThrough("no-git");
+    let worktree = match nearest_git(&workspace) {
+        Ok(Some(root)) => root.to_owned(),
+        Ok(None) => return Resolved::PassThrough("no-git"),
+        Err(error) => return Resolved::Unresolved(format!("git metadata: {error}")),
     };
     let target = match canonicalize_with_missing(&raw) {
         Ok(target) => target,
@@ -381,12 +392,20 @@ fn finish(
             return Resolved::Unresolved(format!("target path {}: {error}", raw.display()));
         }
     };
-    let build_dir = match build_dir.map(|dir| canonicalize_with_missing(&dir)) {
-        None => None,
-        Some(Ok(dir)) => Some(dir),
-        Some(Err(error)) => {
-            return Resolved::Unresolved(format!("build directory: {error}"));
+    let build_dir = if let Some(dir) = build_dir {
+        if dir.as_os_str().is_empty() {
+            return Resolved::Unresolved("the build directory is empty".into());
         }
+        let raw: PathBuf = join_to_cwd(invocation, dir).components().collect();
+        let path = match canonicalize_with_missing(&raw) {
+            Ok(path) => path,
+            Err(error) => {
+                return Resolved::Unresolved(format!("build directory {}: {error}", raw.display()));
+            }
+        };
+        Some(BuildDir { raw, path })
+    } else {
+        None
     };
     Resolved::Target(TargetLayout {
         verified,
@@ -398,14 +417,21 @@ fn finish(
     })
 }
 
-/// Metadata failed: without config-bearing arguments, fall back to the
-/// environment (relative to the invocation directory), else
+fn env_build_dir(env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    env("CARGO_BUILD_BUILD_DIR")
+        .filter(|dir| !dir.to_string_lossy().contains('{'))
+        .map(PathBuf::from)
+}
+
+/// Metadata failed: without config-bearing arguments, use `--target-dir`,
+/// then the environment (relative to the invocation directory), else
 /// `<workspace>/target`; with them, refuse.
 fn metadata_failure(
     invocation: &Path,
     args: &[OsString],
     env: &dyn Fn(&str) -> Option<OsString>,
     walkup: &Layout,
+    build_dir: Option<PathBuf>,
     reason: &str,
 ) -> Resolved {
     if has_config_bearing_args(args) {
@@ -414,19 +440,18 @@ fn metadata_failure(
     let Some(workspace) = walkup.workspace.clone() else {
         return Resolved::PassThrough("no-workspace");
     };
-    let (raw, verified) = match env("CARGO_TARGET_DIR").or_else(|| env("CARGO_BUILD_TARGET_DIR")) {
+    let target = option_value(args, "--target-dir")
+        .map(OsStr::to_os_string)
+        .or_else(|| env("CARGO_TARGET_DIR"))
+        .or_else(|| env("CARGO_BUILD_TARGET_DIR"));
+    let (raw, verified) = match target {
         Some(dir) if dir.is_empty() => {
             return Resolved::Unresolved("the target directory variable is empty".into());
         }
         Some(dir) => (join_to_cwd(invocation, PathBuf::from(dir)), true),
         None => (workspace.join("target"), false),
     };
-    // A path template (`{...}` anywhere in it) is cargo's to expand: not
-    // known here.
-    let build_dir = env("CARGO_BUILD_BUILD_DIR")
-        .filter(|d| !d.to_string_lossy().contains('{'))
-        .map(|d| join_to_cwd(invocation, PathBuf::from(d)));
-    finish(raw, workspace, build_dir, verified)
+    finish(invocation, raw, workspace, build_dir, verified)
 }
 
 fn cargo_metadata(
@@ -704,24 +729,128 @@ pub fn workspace_metadata(
     )
 }
 
-pub(crate) fn git_metadata_exists(directory: &Path) -> bool {
-    std::fs::symlink_metadata(directory.join(".git"))
-        .is_ok_and(|metadata| metadata.file_type().is_file() || metadata.file_type().is_dir())
+pub(crate) fn nearest_git(directory: &Path) -> std::io::Result<Option<&Path>> {
+    for ancestor in directory.ancestors() {
+        match std::fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(metadata) if metadata.is_file() || metadata.is_dir() => return Ok(Some(ancestor)),
+            Ok(_) => return Err(std::io::Error::other("unexpected git metadata type")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
+fn case_sensitive(parent: &crate::fsat::Dir) -> bool {
+    use std::os::fd::{AsFd, AsRawFd};
+    unsafe { libc::fpathconf(parent.as_fd().as_raw_fd(), libc::_PC_CASE_SENSITIVE) == 1 }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn missing_names_match(left: &OsStr, right: &OsStr, sensitive: bool) -> bool {
+    let left = left.as_encoded_bytes();
+    let right = right.as_encoded_bytes();
+    left == right
+        || !left.is_ascii()
+        || !right.is_ascii()
+        || (!sensitive && left.eq_ignore_ascii_case(right))
+}
+
+#[test]
+fn missing_output_names_use_the_parent_volume_rules() {
+    let matches = |left: &str, right: &str, sensitive| {
+        missing_names_match(OsStr::new(left), OsStr::new(right), sensitive)
+    };
+    assert!(!matches("OUT", "out", true), "folded a case-sensitive name");
+    assert!(matches("OUT", "out", false), "missed an ASCII alias");
+    assert!(!matches("out", "other", false));
+    assert!(
+        matches("caf\u{e9}", "cafe\u{301}", false),
+        "missed a Unicode alias"
+    );
+    assert!(
+        matches("caf\u{e9}", "cafe\u{301}", true),
+        "missed a Unicode alias on a case-sensitive volume"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn volume_prefix(path: &Path, prefix: &Path) -> std::io::Result<bool> {
+    let mut parent = crate::fsat::Dir::open(Path::new("/"))?;
+    let mut pairs = path.iter().zip(prefix).skip(1);
+    while let Some((left, right)) = pairs.next() {
+        let first = parent.ids(left)?;
+        let second = if left == right {
+            first
+        } else {
+            parent.ids(right)?
+        };
+        let (Some((first, true)), Some((second, true))) = (first, second) else {
+            let sensitive = case_sensitive(&parent);
+            return Ok(missing_names_match(left, right, sensitive)
+                && pairs.all(|(part, name)| missing_names_match(part, name, sensitive)));
+        };
+        if first != second {
+            return Ok(false);
+        }
+        parent = parent.child(left)?;
+        if parent.self_stat()?.ids != first {
+            return Ok(true);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn output_starts_with(path: &Path, prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if !path.starts_with(prefix) && path.iter().count() >= prefix.iter().count() {
+        return volume_prefix(path, prefix).unwrap_or(true);
+    }
+    path.starts_with(prefix)
+}
+
+pub(crate) const WHOLE_ASIDE_PREFIX: &str = ".target.ferric-removing-";
+
+pub(crate) fn in_whole_aside(worktree: &Path, path: &Path) -> bool {
+    let Some(name) = path
+        .strip_prefix(worktree)
+        .ok()
+        .and_then(|rel| rel.iter().next())
+    else {
+        return false;
+    };
+    let bytes = name.as_encoded_bytes();
+    let prefix = WHOLE_ASIDE_PREFIX.as_bytes();
+    #[cfg(target_os = "macos")]
+    if bytes
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        && !crate::fsat::Dir::open(worktree).is_ok_and(|dir| case_sensitive(&dir))
+    {
+        return true;
+    }
+    bytes.starts_with(prefix)
+}
+
+pub(crate) fn outputs_overlap(first: &Path, second: &Path) -> bool {
+    output_starts_with(first, second) || output_starts_with(second, first)
 }
 
 /// `raw` canonicalized; if it doesn't exist yet, its nearest existing
 /// ancestor canonicalized with the rest joined on. A `..` or `.` in the
 /// missing part is refused: it could escape the worktree once created.
 fn canonicalize_with_missing(raw: &Path) -> std::io::Result<PathBuf> {
-    if let Ok(target) = raw.canonicalize() {
-        return Ok(target);
-    }
     let mut ancestor = raw;
     loop {
-        if let Ok(mut canonical) = ancestor.canonicalize() {
-            let suffix = raw.strip_prefix(ancestor).unwrap_or_else(|_| Path::new(""));
-            canonical.extend(missing_parts(suffix)?);
-            return Ok(canonical);
+        match ancestor.canonicalize() {
+            Ok(mut canonical) => {
+                let suffix = raw.strip_prefix(ancestor).map_err(std::io::Error::other)?;
+                canonical.extend(missing_parts(suffix)?);
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
         ancestor = ancestor.parent().ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "no existing target ancestor")
@@ -751,12 +880,16 @@ fn missing_paths_use_the_same_bytes_for_builds_and_probes() {
     let expected = root.join("missing/build");
     let resolved = canonicalize_with_missing(&raw).unwrap();
     assert_eq!(resolved.as_os_str(), expected.as_os_str());
-    let Resolved::Target(layout) =
-        finish(root.join("target"), root.clone(), Some(raw.clone()), true)
-    else {
+    let Resolved::Target(layout) = finish(
+        &root,
+        root.join("target"),
+        root.clone(),
+        Some(raw.clone()),
+        true,
+    ) else {
         panic!("resolve separate build directory");
     };
-    let build_dir = layout.build_dir.unwrap();
+    let build_dir = layout.build_dir.unwrap().path;
     let home = crate::home::Home::at(root.join("home"));
     let probe = crate::lease::probe_path(&home, &raw);
     assert_eq!(build_dir.as_os_str(), expected.as_os_str());

@@ -250,17 +250,207 @@ pub fn path(home: &Home, id: &str) -> PathBuf {
     home.leases_dir().join(format!("{id}.lock"))
 }
 
-fn open(home: &Home, id: &str, suffix: &str) -> io::Result<File> {
+fn directory(home: &Home) -> io::Result<crate::fsat::Dir> {
     // `ferric setup` makes `leases/`. A home set up before phase 05 doesn't
     // have it yet: make it here (never its parent). The directory is shared
     // state: never through a symlink, and the lease file a
     // regular file of this user.
-    let leases = crate::fsat::Dir::open(&home.root().canonicalize()?)?
-        .make_child(std::ffi::OsStr::new("leases"))?;
+    crate::fsat::Dir::open(&home.root().canonicalize()?)?.make_child(OsStr::new("leases"))
+}
+
+fn open(home: &Home, id: &str, suffix: &str) -> io::Result<File> {
+    open_in(&directory(home)?, id, suffix)
+}
+
+fn open_in(leases: &crate::fsat::Dir, id: &str, suffix: &str) -> io::Result<File> {
     leases.open_file(
         std::ffi::OsStr::new(&format!("{id}.{suffix}")),
         libc::O_RDWR | libc::O_CREAT,
     )
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputClaim {
+    slot: usize,
+    id: String,
+    #[serde(with = "json_path")]
+    target: PathBuf,
+    #[serde(with = "json_opt_path")]
+    build: Option<PathBuf>,
+}
+
+impl OutputClaim {
+    fn valid(&self) -> bool {
+        self.id == crate::target::target_id(&self.target)
+            && std::iter::once(&self.target)
+                .chain(&self.build)
+                .all(|path| {
+                    path.is_absolute()
+                        && !path.as_os_str().as_encoded_bytes().contains(&0)
+                        && path.components().all(|part| {
+                            matches!(
+                                part,
+                                std::path::Component::RootDir | std::path::Component::Normal(_)
+                            )
+                        })
+                })
+    }
+
+    fn conflicts(&self, other: &Self) -> bool {
+        use crate::layout::outputs_overlap;
+        self.build.as_ref().is_some_and(|build| {
+            outputs_overlap(build, &other.target)
+                || other
+                    .build
+                    .as_ref()
+                    .is_some_and(|dir| outputs_overlap(build, dir))
+        }) || other
+            .build
+            .as_ref()
+            .is_some_and(|dir| outputs_overlap(dir, &self.target))
+    }
+}
+
+fn available_slot(
+    leases: &crate::fsat::Dir,
+    slot: usize,
+    listed: bool,
+) -> io::Result<Option<File>> {
+    let name = format!("output-{slot}.claim");
+    let flags = if listed { 0 } else { libc::O_CREAT };
+    let file = leases.open_file(OsStr::new(&name), libc::O_RDWR | flags)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+pub(crate) fn claim_outputs(
+    home: &Home,
+    id: &str,
+    target: &Path,
+    build: Option<&Path>,
+) -> io::Result<File> {
+    use std::io::Read as _;
+    const MAX_BYTES: usize = 1024 * 1024;
+    const MAX_CLAIMS: usize = 1024;
+    let mut current = OutputClaim {
+        slot: 0,
+        id: id.to_owned(),
+        target: target.to_owned(),
+        build: build.map(Path::to_owned),
+    };
+    let leases = directory(home)?;
+    let gate = open_in(&leases, "outputs", "gate")?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match gate.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(io::Error::other(error)),
+        }
+    }
+    let name = OsStr::new("outputs.json");
+    let claims: Vec<OutputClaim> = if let Some(file) = leases.open_existing(name, true)? {
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_BYTES {
+            return Err(io::Error::other("output claims exceed the size limit"));
+        }
+        serde_json::from_slice(&bytes).map_err(io::Error::other)?
+    } else {
+        Vec::new()
+    };
+    if claims.len() > MAX_CLAIMS || !current.valid() || claims.iter().any(|row| !row.valid()) {
+        return Err(io::Error::other("invalid output claims"));
+    }
+    let mut listed = [false; MAX_CLAIMS];
+    let mut active = Vec::new();
+    let mut available = None;
+    for row in claims {
+        if row.slot >= MAX_CLAIMS || std::mem::replace(&mut listed[row.slot], true) {
+            return Err(io::Error::other("invalid output claim slot"));
+        }
+        if let Some(file) = available_slot(&leases, row.slot, true)? {
+            available.get_or_insert((row.slot, file));
+            continue;
+        }
+        if row.id != id && current.conflicts(&row) {
+            return Err(io::Error::other(format!(
+                "overlaps active output of target {}",
+                row.target.display()
+            )));
+        }
+        active.push(row);
+    }
+    if available.is_none() {
+        for (slot, used) in listed.into_iter().enumerate() {
+            if !used && let Some(file) = available_slot(&leases, slot, false)? {
+                available = Some((slot, file));
+                break;
+            }
+        }
+    }
+    let (slot, guard) = available.ok_or_else(|| io::Error::other("output claims limit reached"))?;
+    current.slot = slot;
+    active.push(current);
+    let bytes = serde_json::to_vec(&active).map_err(io::Error::other)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(io::Error::other("output claims limit reached"));
+    }
+    #[cfg(debug_assertions)]
+    if crate::fault::active("output-claim-sync-error") {
+        crate::fsat::FAIL_NEXT_DIR_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    leases.write_atomic(name, &bytes, true)?;
+    Ok(guard)
+}
+
+#[test]
+fn output_claims_reuse_only_unlocked_slots() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let home = Home::at(&root);
+    let target = root.join("target");
+    let id = crate::target::target_id(&target);
+    let _lease = shared(&home, &id, || {}).unwrap();
+    let leases = directory(&home).unwrap();
+    let orphan = open_in(&leases, "output-0", "claim").unwrap();
+    orphan.try_lock().unwrap();
+    let rows = || {
+        let text = leases
+            .read_text(OsStr::new("outputs.json"))
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<Vec<OutputClaim>>(&text).unwrap()
+    };
+    let first = claim_outputs(&home, &id, &target, Some(&root.join("live"))).unwrap();
+    assert_eq!(rows()[0].slot, 1, "used a locked orphan slot");
+    for index in 0..8 {
+        let build = root.join(format!("out-{index}"));
+        let _next = claim_outputs(&home, &id, &target, Some(&build)).unwrap();
+        let active = rows();
+        assert_eq!(active.len(), 2, "same-target churn retained stale rows");
+        assert_eq!(active[0].build, Some(root.join("live")));
+        assert_eq!(active[1].build, Some(build));
+        assert_ne!(active[0].slot, active[1].slot);
+    }
+    drop(first);
+    let _last = claim_outputs(&home, &id, &target, None).unwrap();
+    assert_eq!(rows().len(), 1, "completed invocations still claim outputs");
+    let row = rows().pop().unwrap();
+    let duplicate = serde_json::to_vec(&[&row, &row]).unwrap();
+    leases
+        .write_atomic(OsStr::new("outputs.json"), &duplicate, false)
+        .unwrap();
+    assert!(
+        claim_outputs(&home, &id, &target, None).is_err(),
+        "accepted duplicate slots"
+    );
 }
 
 /// How long a build waits for the lease before it gives up this attempt.
@@ -557,10 +747,10 @@ pub fn probe_id(home: &Home, id: &str) -> (ProbeState, Option<String>) {
 
 /// Scans `targets/` read-only for registered targets overlapping `resolved`
 /// (ancestors or descendants), plus the set of known target IDs.
-fn scan_registered_overlaps(
+pub(crate) fn scan_registered_overlaps(
     home: &Home,
     resolved: &Path,
-    exact_id: &str,
+    excluded_id: &str,
 ) -> (
     Vec<(PathBuf, String)>,
     std::collections::HashSet<String>,
@@ -616,10 +806,9 @@ fn scan_registered_overlaps(
                     });
                     continue;
                 }
-                let overlaps =
-                    other.target.starts_with(resolved) || resolved.starts_with(&other.target);
+                let overlaps = crate::layout::outputs_overlap(&other.target, resolved);
                 known_ids.insert(other.id.clone());
-                if other.id != exact_id && overlaps {
+                if other.id != excluded_id && overlaps {
                     overlapping.push((other.target, other.id));
                 }
             }

@@ -916,6 +916,62 @@ fn a_symlinked_or_nonstandard_target_is_never_managed() {
 }
 
 #[test]
+fn prune_checks_active_build_directories_and_reclaims_abandoned_claims() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let cfg = lab.cfg();
+    let home = lab.sb.home();
+    let plan = lab.plan_for(&cfg, Some(&hints), &target);
+    let other = lab.worktrees[0].join("custom");
+    let id = lab.id(&other);
+    let _other_lease = ferric::lease::shared(&home, &id, || {}).unwrap();
+    let leases = ferric::fsat::Dir::open(&home.leases_dir()).unwrap();
+    let held = leases
+        .open_file(std::ffi::OsStr::new("output-0.claim"), libc::O_RDWR)
+        .unwrap();
+    held.try_lock().unwrap();
+    let abandoned = leases
+        .open_file(
+            std::ffi::OsStr::new("output-1.claim"),
+            libc::O_RDWR | libc::O_CREAT,
+        )
+        .unwrap();
+    abandoned.try_lock().unwrap();
+    drop(abandoned);
+    let claims = serde_json::json!([
+        {"slot":0,"id":id,"target":other,"build":target.join("bd")},
+        {"slot":1,"id":lab.id(&target),"target":target,"build":lab.worktrees[0].join("old")}
+    ]);
+    let name = std::ffi::OsStr::new("outputs.json");
+    leases
+        .write_atomic(name, claims.to_string().as_bytes(), false)
+        .unwrap();
+    let before = ferric::target::list(&home);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        matches!(outcome, Outcome::Skipped { ref reason } if reason.contains("overlaps active output")),
+        "prune missed an active build directory: {outcome:?}"
+    );
+    assert_eq!(ferric::target::list(&home), before);
+    assert!(target.join("debug").is_dir());
+    held.unlock().unwrap();
+    drop(held);
+    let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
+    assert!(
+        !target.exists(),
+        "abandoned claim blocked prune: {outcome:?}"
+    );
+    let text = leases.read_text(name).unwrap().unwrap();
+    assert!(!text.contains(&id));
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&text).unwrap();
+    assert_eq!(rows.len(), 1, "prune retained abandoned same-target claims");
+    assert_eq!(rows[0]["id"], lab.id(&target));
+    assert!(rows[0]["build"].is_null());
+}
+
+#[test]
 fn a_target_whose_lease_a_build_holds_is_skipped() {
     let lab = lab(1);
     lab.build(0);
@@ -9170,12 +9226,20 @@ fn check_ordinary_trim_progress(empty: bool) {
     assert_eq!(events(&lab, "prune.gc"), usize::from(removed > 0));
 }
 
+fn output_claim_busy(lab: &Lab) -> bool {
+    let leases = ferric::fsat::Dir::open(&lab.sb.home().leases_dir()).unwrap();
+    let claim = leases
+        .open_file(std::ffi::OsStr::new("output-0.claim"), libc::O_RDWR)
+        .unwrap();
+    matches!(claim.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
 #[test]
 fn a_surviving_build_process_keeps_the_target_lease() {
     // Cargo exits, but a child it started still runs and holds a target
     // file open. Its executable and cwd are outside the target, so the
     // process scan can't see it: only the lease protects it. The holder
-    // must keep the lease (and only the lease) until the child is gone.
+    // must keep the lease and the output claim until the child is gone.
     let lab = lab(1);
     let pidfile = lab.sb.root.join("survivor.pid");
     let mut run = lab.build_in(&lab.worktrees[0], &[("LINGER", pidfile.to_str().unwrap())]);
@@ -9185,6 +9249,10 @@ fn a_surviving_build_process_keeps_the_target_lease() {
     let cleanup = common::KillPids::new(vec![survivor]);
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     let t = lab.target(0);
+    assert!(
+        output_claim_busy(&lab),
+        "lingering holder dropped the claim"
+    );
     // The slots are free again: a build can run.
     assert!(
         slots::usage(&lab.sb.pool(Pool::Build)).is_ok_and(|u| u.held.is_empty()),
@@ -10023,11 +10091,15 @@ fn a_stopped_holder_at_the_hand_off_is_replaced() {
         "the lease ended with a failed hand-off"
     );
     assert_eq!(events(&lab, "lease.replaced"), 1, "no replacement keeper");
+    assert!(output_claim_busy(&lab), "replacement dropped the claim");
     drop(cleanup);
     assert!(
         common::wait_until(Duration::from_secs(10), || lease_free(&lab, &t)),
         "the replacement kept the lease after the survivor was gone"
     );
+    assert!(common::wait_until(Duration::from_secs(10), || {
+        !output_claim_busy(&lab)
+    }));
 }
 
 #[test]
