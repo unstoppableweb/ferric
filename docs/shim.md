@@ -155,10 +155,14 @@ Read the `state` fields for the result. `busy` means a lock blocked a probe. `fr
 The report returns `unknown` for an unrecognized claim or waiter name, a
 claim outside the pool's slot range, or a temporary waiter file. It also
 returns `unknown` if a listed claim or waiter is replaced or vanishes before
-the probe. A leftover temporary waiter file keeps the report at `unknown`
-until it is removed (see [Shared state](#shared-state)). Draining slots
-remain in range. A pool, claim directory, or wait queue with more than
-2,048 entries also gives `unknown`.
+the probe. On overlayfs whose layers span different filesystems without
+`xino`, a listed claim or waiter (including space-queue waiters) can
+report a different device ID than its directory; slot files are probed
+without that comparison, and a mismatch makes the affected report
+`unknown` and the command exit 89. A leftover temporary waiter file keeps
+the report at `unknown` until it is removed (see [Shared state](#shared-state)).
+Draining slots remain in range. A pool, claim directory, or wait queue with
+more than 2,048 entries also gives `unknown`.
 The report leaves all files in place.
 
 The report can miss a holder if someone replaces or removes a lock file,
@@ -178,7 +182,7 @@ A holder keeps its slot until it can prove the build ended. If the shim and buil
 
 A process that ferric cannot inspect can still be running. It blocks release. `ferric slots` applies the same rules. It offers `--release` only for a slot that the command can free. The command kills the holder by its identity, not by a bare pid. It waits up to 5 s for the slot to unlock.
 
-ferric refuses pools on NFS, SMB/CIFS, or FUSE because file locks do not hold across processes there. `ferric doctor` checks for this too. On overlayfs whose layers span different filesystems without `xino`, directory and file device IDs can differ, so the read-only census rejects those entries and stays `unknown` (exit 89).
+ferric refuses pools on NFS, SMB/CIFS, or FUSE because file locks do not hold across processes there. `ferric doctor` checks for this too.
 
 #### Pool formats
 
