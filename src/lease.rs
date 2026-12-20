@@ -467,13 +467,27 @@ fn resolve_target_path(requested: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn open_census_parent(path: &Path) -> io::Result<crate::fsat::Dir> {
+    crate::fsat::Dir::open(&resolve_census_parent(path)?)
+}
+
+pub(crate) fn check_census_home(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(resolve_census_parent(path)?)?;
+    Ok(())
+}
+
+fn resolve_census_parent(path: &Path) -> io::Result<PathBuf> {
     let path = if path.as_os_str().is_empty() {
         Path::new(".")
     } else {
         path
     };
     match path.canonicalize() {
-        Ok(root) => crate::fsat::Dir::open(&root),
+        Ok(root) => Ok(root),
         Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
             for ancestor in path.components().as_path().ancestors() {
                 match ancestor.symlink_metadata() {

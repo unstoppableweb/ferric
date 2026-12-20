@@ -152,6 +152,19 @@ Run `ferric slots --read-only --json` to inspect slots, claims, and waiters with
 
 Read the `state` fields for the result. `busy` means a lock blocked a probe. `free` means the required probes succeeded. `no_record` means the expected state is absent. `unknown` means the available evidence is incomplete. The report samples locks as it reads them. A lock does not identify its holder.
 
+The report returns `unknown` for an unrecognized claim or waiter name, a
+claim outside the pool's slot range, or a temporary waiter file. It also
+returns `unknown` if a listed claim or waiter is replaced or vanishes before
+the probe. A leftover temporary waiter file keeps the report at `unknown`
+until it is removed. Draining slots remain in range. A pool, claim
+directory, or wait queue with more than 2,048 entries also gives `unknown`.
+The report leaves all files in place.
+
+The report can miss a holder if someone replaces or removes a lock file,
+a claim or waiter file, `nest/`, `waiting/`, or a pool directory before
+the report sees it. The holder can still have a lock on the original
+file. Never use this report alone to decide whether to delete data.
+
 #### Orphaned slots
 
 A holder keeps its slot until it can prove the build ended. If the shim and build are both gone but the holder still runs, the slot is orphaned. For example, someone can stop the holder. `ferric slots` shows the orphaned slot and names the processes.

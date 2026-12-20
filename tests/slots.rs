@@ -72,6 +72,16 @@ fn child_process() {
     let entry = Entry::current("child-test", "test");
 
     match mode.as_str() {
+        #[cfg(debug_assertions)]
+        "publish" => {
+            let _waiter = slots::wait_record(&dir, &entry).unwrap();
+            ferric::fault::pause("waiter.published");
+        }
+        #[cfg(debug_assertions)]
+        "blocked-publish" => {
+            let error = slots::wait_record(&dir, &entry).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        }
         "census" => {
             use ferric::lease::ProbeState::Free;
 
@@ -1155,7 +1165,7 @@ fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
         .child(std::ffi::OsStr::new("nest"))
         .expect("open wide nest dir");
     for i in 0..2048 {
-        let name = format!("n-{i}");
+        let name = format!("0-1-{i}");
         wide_nest_fd
             .write_atomic(std::ffi::OsStr::new(&name), b"", false)
             .expect("create nest filler");
@@ -1165,7 +1175,7 @@ fn slots_read_only_missing_draining_slot_and_excessive_bounds_report_unknown() {
         ferric::lease::ProbeState::Free
     );
     wide_nest_fd
-        .write_atomic(std::ffi::OsStr::new("n-over"), b"", false)
+        .write_atomic(std::ffi::OsStr::new("0-1-2048"), b"", false)
         .expect("create 2049th nest entry");
     let over_nest = slots::read_only(&wide_path);
     assert_eq!(over_nest.state, ferric::lease::ProbeState::Unknown);
@@ -1515,18 +1525,386 @@ fn census_reports_missing_registered_lease() {
     assert!(leases.stat(OsStr::new(&name)).unwrap().is_none());
 }
 
-fn check_build_pool(home: &Path, reason: &str) {
-    let pools = census_json(
-        Command::new(ferric_bin())
-            .env("FERRIC_HOME", home)
-            .args(["slots", "--read-only"]),
-    );
-    let build = pools
+fn pool_report(home: &Path, pool: &str, trace: Option<&Path>) -> serde_json::Value {
+    let mut command = Command::new(ferric_bin());
+    command.env("FERRIC_HOME", home);
+    if let Some(path) = trace {
+        command.env(ferric::fault::TRACE_ENV, path);
+    }
+    let pools = census_json(command.args(["slots", "--read-only"]));
+    pools
         .as_array()
         .unwrap()
         .iter()
-        .find(|p| p["pool"] == "build");
-    assert_unknown(build.unwrap(), reason);
+        .find(|row| row["pool"] == pool)
+        .unwrap()
+        .clone()
+}
+
+fn check_build_pool(home: &Path, reason: &str) {
+    assert_unknown(&pool_report(home, "build", None), reason);
+}
+
+#[test]
+fn census_checks_claim_names_against_the_draining_bound() {
+    use ferric::lease::ProbeState::{Busy, Free};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("slots/build");
+    fs::create_dir(temp.path().join("slots")).unwrap();
+    slots::ensure_pool(&path, 2).unwrap();
+    let pool = ferric::fsat::Dir::open_last(&path).unwrap();
+    let draining = pool
+        .open_existing(OsStr::new("slot-1"), false)
+        .unwrap()
+        .unwrap();
+    draining.try_lock().unwrap();
+    slots::ensure_pool(&path, 1).unwrap();
+    draining.unlock().unwrap();
+    let nest = pool.child(OsStr::new("nest")).unwrap();
+    let valid = OsStr::new("1-123-0");
+    let held = nest.open_file(valid, libc::O_CREAT | libc::O_RDWR).unwrap();
+    held.try_lock().unwrap();
+    let report = slots::read_only(&path);
+    assert!(report.slots[1].draining);
+    assert_eq!(report.state, Busy, "draining claim with generation zero");
+    assert_eq!(report.claims[0].slot, 1);
+    for name in [
+        "junk",
+        ".hidden",
+        "00-1-1",
+        "0-0-1",
+        "2-1-1",
+        "0-4294967296-1",
+        "0-1-18446744073709551616",
+    ] {
+        check_invalid_record(
+            temp.path(),
+            "build",
+            &nest,
+            OsStr::new(name),
+            "claims",
+            "unrecognized claim name",
+        );
+    }
+    #[cfg(target_os = "linux")]
+    check_invalid_record(
+        temp.path(),
+        "build",
+        &nest,
+        std::os::unix::ffi::OsStrExt::from_bytes(b"\xff"),
+        "claims",
+        "unrecognized claim name",
+    );
+    held.unlock().unwrap();
+    assert_eq!(slots::read_only(&path).state, Free);
+}
+
+fn check_invalid_record(
+    home: &Path,
+    pool: &str,
+    dir: &ferric::fsat::Dir,
+    name: &OsStr,
+    rows: &str,
+    reason: &str,
+) {
+    dir.write_atomic(name, b"preserve", false).unwrap();
+    let before = dir.stat(name).unwrap().unwrap();
+    let report = pool_report(home, pool, None);
+    assert_eq!(
+        report["state"], "unknown",
+        "incomplete census: {pool} {name:?}"
+    );
+    assert_eq!(report["detail"], reason, "census diagnostic: {name:?}");
+    let valid = report[rows].as_array().unwrap();
+    assert_eq!(valid.len(), 1, "only published records");
+    assert_eq!(valid[0]["state"], "busy", "valid busy record retained");
+    assert_eq!(dir.stat(name).unwrap(), Some(before));
+    assert_eq!(dir.read_text(name).unwrap().as_deref(), Some("preserve"));
+    dir.unlink(name).unwrap();
+}
+
+fn census_queue(home: &Path, pool: &str) -> (PathBuf, ferric::fsat::Dir) {
+    let slots = home.join("slots");
+    fs::create_dir(&slots).unwrap();
+    let path = slots.join(pool);
+    if pool == "build" {
+        slots::ensure_pool(&path, 1).unwrap();
+    }
+    let waiting = ferric::fsat::Dir::open_last(&slots)
+        .unwrap()
+        .make_child(OsStr::new(pool))
+        .unwrap()
+        .make_child(OsStr::new("waiting"))
+        .unwrap();
+    (path, waiting)
+}
+
+#[test]
+fn census_checks_waiter_names_and_publication_temps() {
+    for pool in ["build", "space"] {
+        let temp = TempDir::new().unwrap();
+        let (path, waiting) = census_queue(temp.path(), pool);
+        let _held = slots::wait_record(&path, &Entry::current(pool, "test")).unwrap();
+        let check = |name, reason| {
+            check_invalid_record(temp.path(), pool, &waiting, name, "waiters", reason)
+        };
+        for name in [
+            "invalid",
+            ".hidden",
+            "0",
+            "01",
+            "+1",
+            "4294967296",
+            ".tmp.01.0123456789abcdef",
+        ] {
+            check(OsStr::new(name), "unrecognized waiter name");
+        }
+        #[cfg(target_os = "linux")]
+        check(
+            std::os::unix::ffi::OsStrExt::from_bytes(b"\xff"),
+            "unrecognized waiter name",
+        );
+        check(
+            OsStr::new(".tmp.1.0123456789abcdef"),
+            "waiter publication temporary present",
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+fn check_changed_record(pool: &str, kind: &str, replace: bool) {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let (path, waiting) = census_queue(home, pool);
+    let (dir, name, point, rows) = match kind {
+        "claim" => (
+            ferric::fsat::Dir::open_last(&path.join("nest")).unwrap(),
+            OsStr::new("0-123-0"),
+            "census.nest-probe",
+            "claims",
+        ),
+        "waiter" => (waiting, OsStr::new("123"), "census.waiter-probe", "waiters"),
+        _ => unreachable!(),
+    };
+    let held = dir.open_file(name, libc::O_CREAT | libc::O_RDWR).unwrap();
+    held.try_lock().unwrap();
+    let original = ferric::fsat::file_stat(&held).unwrap();
+    let other = if kind == "claim" { "0-234-0" } else { "234" };
+    dir.write_atomic(OsStr::new(other), b"", false).unwrap();
+    let trace = home.join("census.trace");
+    let census = Command::new(ferric_bin())
+        .env("FERRIC_HOME", home)
+        .env(
+            ferric::fault::PAUSE_ENV,
+            format!("{point}:{}", home.display()),
+        )
+        .env(ferric::fault::TRACE_ENV, &trace)
+        .args(["slots", "--read-only", "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(Duration::from_secs(5), || {
+        home.join(format!("{point}.reached")).exists()
+    });
+    let saved = OsStr::new("saved");
+    dir.rename(name, saved).unwrap();
+    if replace {
+        dir.write_atomic(name, b"replacement", false).unwrap();
+    }
+    let after = dir.stat(name).unwrap();
+    assert_eq!(after.is_some(), replace);
+    if let Some(current) = &after {
+        assert_ne!(current.ids.1, original.ids.1);
+    }
+    write_marker(&home.join(format!("{point}.go")), "");
+    let output = census.wait_with_output().unwrap();
+    let pools: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let report = pools.iter().find(|row| row["pool"] == pool).unwrap();
+    assert_eq!(
+        report["state"], "unknown",
+        "listed {kind} race: {pool} replace={replace}"
+    );
+    assert_eq!(output.status.code(), Some(89));
+    assert_eq!(
+        report["detail"],
+        format!("{kind} changed or vanished during probe")
+    );
+    assert_eq!(report[rows].as_array().unwrap().len(), 1);
+    assert_eq!(report[rows][0]["name"], other);
+    assert_eq!(report[rows][0]["state"], "free");
+    assert_eq!(dir.stat(saved).unwrap().unwrap().ids, original.ids);
+    assert_eq!(dir.stat(name).unwrap(), after);
+    let trace = fs::read_to_string(trace).unwrap();
+    assert!(trace.contains(&format!(" census.probe {other:?}\n")));
+    assert!(!trace.contains(&format!(" census.probe {name:?}\n")));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_rejects_a_vanished_claim() {
+    check_changed_record("build", "claim", false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_rejects_a_replaced_claim() {
+    check_changed_record("build", "claim", true);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_rejects_a_vanished_waiter() {
+    for pool in ["build", "space"] {
+        check_changed_record(pool, "waiter", false);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_rejects_a_replaced_waiter() {
+    for pool in ["build", "space"] {
+        check_changed_record(pool, "waiter", true);
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_blocked_waiter_removes_only_its_own_temporary() {
+    for replace in [false, true] {
+        let temp = TempDir::new().unwrap();
+        let home = temp.path();
+        let (path, waiting) = census_queue(home, "build");
+        let mut writer = child_command("blocked-publish", &path)
+            .env(
+                ferric::fault::PAUSE_ENV,
+                format!("waiter.created:{}", home.display()),
+            )
+            .spawn()
+            .unwrap();
+        wait_for(Duration::from_secs(5), || {
+            home.join("waiter.created.reached").exists()
+        });
+        let temporary = waiting.names().unwrap().pop().unwrap();
+        let lock = waiting.open_existing(&temporary, false).unwrap().unwrap();
+        lock.try_lock_shared().unwrap();
+        let expected = if replace {
+            waiting
+                .write_atomic(&temporary, b"replacement", false)
+                .unwrap();
+            Some(waiting.stat(&temporary).unwrap().unwrap())
+        } else {
+            None
+        };
+        write_marker(&home.join("waiter.created.go"), "");
+        assert!(writer.wait().unwrap().success());
+        assert_eq!(
+            waiting.stat(&temporary).unwrap(),
+            expected,
+            "blocked waiter cleanup: replace={replace}"
+        );
+    }
+}
+
+#[cfg(debug_assertions)]
+fn check_waiter_publication(pool: &str) {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let (path, waiting) = census_queue(home, pool);
+    let trace = home.join("census.trace");
+    let mut writer = child_command("publish", &path)
+        .env(
+            ferric::fault::PAUSE_ENV,
+            format!("waiter.created:{0},waiter.published:{0}", home.display()),
+        )
+        .spawn()
+        .unwrap();
+    let pid = writer.id().to_string();
+    wait_for(Duration::from_secs(5), || {
+        home.join("waiter.created.reached").exists()
+    });
+    let names = waiting.names().unwrap();
+    assert_eq!(names.len(), 1);
+    let temporary = &names[0];
+    let before = waiting.stat(temporary).unwrap().unwrap();
+    let pending = pool_report(home, pool, Some(&trace));
+    let after = waiting.stat(temporary).unwrap();
+    write_marker(&home.join("waiter.created.go"), "");
+    wait_for(Duration::from_secs(5), || {
+        home.join("waiter.published.reached").exists()
+    });
+    let published = waiting.stat(OsStr::new(&pid)).unwrap();
+    let ready = pool_report(home, pool, Some(&trace));
+    write_marker(&home.join("waiter.published.go"), "");
+    assert!(writer.wait().unwrap().success());
+
+    assert_eq!(pending["state"], "unknown");
+    assert_eq!(pending["detail"], "waiter publication temporary present");
+    assert!(pending["waiters"].as_array().unwrap().is_empty());
+    assert_eq!(after, Some(before));
+    let trace = fs::read_to_string(trace).unwrap();
+    let probes = |name: &OsStr| {
+        let marker = format!(" census.probe {name:?}");
+        trace.lines().filter(|line| line.ends_with(&marker)).count()
+    };
+    assert_eq!(probes(temporary), 0, "temporary lock attempts: {pool}");
+    assert_eq!(
+        probes(OsStr::new(&pid)),
+        1,
+        "published lock attempt: {pool}"
+    );
+    assert_eq!(published.unwrap().ids, before.ids);
+    assert_eq!(ready["state"], "busy");
+    assert_eq!(ready["waiters"][0]["state"], "busy");
+    assert_eq!(ready["waiters"][0]["name"], pid);
+    assert_eq!(ready["waiters"][0]["record"]["pid"], writer.id());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_does_not_lock_a_build_waiter_before_publication() {
+    check_waiter_publication("build");
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn census_does_not_lock_a_space_waiter_before_publication() {
+    check_waiter_publication("space");
+}
+
+#[test]
+fn census_bounds_both_wait_queues() {
+    use ferric::lease::ProbeState::{Free, Unknown};
+
+    for pool in ["build", "space"] {
+        let temp = TempDir::new().unwrap();
+        let (path, waiting) = census_queue(temp.path(), pool);
+        let probe = || {
+            if pool == "build" {
+                slots::read_only(&path)
+            } else {
+                slots::read_only_wait_queue(&path)
+            }
+        };
+        for index in 1..=2048 {
+            waiting
+                .open_file(OsStr::new(&index.to_string()), libc::O_CREAT | libc::O_RDWR)
+                .unwrap();
+        }
+        let report = probe();
+        assert_eq!(report.state, Free, "exact waiter limit: {pool}");
+        assert_eq!(report.waiters.len(), 2048);
+        waiting
+            .write_atomic(OsStr::new("2049"), b"", false)
+            .unwrap();
+        let report = probe();
+        assert_eq!(report.state, Unknown, "waiter overflow: {pool}");
+        assert_eq!(
+            report.detail.as_deref(),
+            Some("waiting directory exceeds 2048 entries")
+        );
+        assert_eq!(waiting.names().unwrap().len(), 2049);
+    }
 }
 
 #[test]
@@ -1684,6 +2062,56 @@ fn census_reports_unreadable_home() {
 
     let (_restore, command) = search_only(temp.path(), &home);
     check_home(command, temp.path(), "Permission denied");
+}
+
+#[test]
+fn census_reads_linked_slots_below_a_search_only_ancestor() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = TempDir::new().unwrap();
+    let parent = temp.path().join("parent");
+    let home = parent.join("home");
+    let linked = temp.path().join("other");
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(&linked).unwrap();
+    fs::set_permissions(&linked, fs::Permissions::from_mode(0o700)).unwrap();
+    if linked.metadata().unwrap().uid() == 0 {
+        std::os::unix::fs::chown(&linked, Some(65534), None).unwrap();
+    }
+    std::os::unix::fs::symlink(linked.join("slots"), home.join("slots")).unwrap();
+    let (_restore, command) = search_only(temp.path(), &parent);
+    let run = |root: &Path, args: &[&str]| {
+        command()
+            .env("HOME", &linked)
+            .env("FERRIC_HOME", root)
+            .env("FERRIC_KACHE_BIN", linked.join("missing"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let setup = run(&linked, &["setup", "--slots", "1"]);
+    assert!(setup.status.success(), "{setup:?}");
+    let enable = run(&home, &["setup", "--check-slot"]);
+    assert!(!enable.status.success(), "enable still checks ancestors");
+    assert!(
+        String::from_utf8_lossy(&enable.stderr).contains("Permission denied"),
+        "{enable:?}"
+    );
+    let output = run(&home, &["slots", "--read-only", "--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "readable linked slots: {output:?}"
+    );
+    let pools: Vec<slots::ReadOnlyPool> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(pools.len(), 4);
+    assert!(
+        pools
+            .iter()
+            .all(|pool| pool.state == ferric::lease::ProbeState::Free)
+    );
+    assert!(pools.iter().all(|pool| pool.check_slot.is_none()));
 }
 
 #[test]
