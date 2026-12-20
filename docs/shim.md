@@ -314,16 +314,20 @@ delivery error:
 
 Both events keep the signal number (`signal`) and original delivery
 `error`. `pid` identifies the emitting shim, not the target. Use
-`target_pid` with `target_start` to identify the target on that host.
-The start value is in microseconds since the Unix epoch on macOS and
-clock ticks since boot on Linux. It is not a portable timestamp.
+`target_pid` with `target_start` to identify the target on that host
+(within one boot on Linux). The start value is in microseconds since
+the Unix epoch on macOS and clock ticks since boot on Linux. It is not
+a portable timestamp.
 
 Each failed attempt adds one synchronous status lookup under the shim's
 lifecycle lock (`LIFE`). Results are not cached, so retries add latency.
 Timed rounds, the backstop and the retirement grace period can retry
-delivery, so events count failed attempts, not distinct processes. Splitting
-out transient events can lower `signal.delivery_failed` counts. Sum both
-kinds for comparison with older logs.
+delivery, so these are best-effort records of tree delivery calls that
+returned an error, not distinct processes or a complete count (for
+example, a target that is already gone before the send emits no event,
+and failed appends are ignored). Splitting out transient events can
+lower `signal.delivery_failed` counts. Sum both kinds for comparison
+with older logs.
 
 #### Terminal signals
 
