@@ -64,7 +64,10 @@ ferric works without worktree lifecycle hints. It reads hints from [fleet](https
 Set an absolute file path with `FERRIC_HINTS_FILE` or `[hints] file` in
 `$FERRIC_HOME/config.toml`. A nonempty environment value wins.
 Use a regular file owned by the current user. No path component may be a
-symlink or `..`. If ferric rejects the file, it does not ask fleet.
+symlink, `.` or `..`. The path must end in the file name, not a slash.
+If ferric rejects the file, it does not ask fleet.
+On macOS, `/tmp` and `/var` are symlinks, so use the canonical paths
+`/private/tmp` and `/private/var` instead.
 
 The file must contain UTF-8 JSON of at most 4 MiB. For fleet, the same
 limit applies to each output stream. ferric drains stdout and stderr
@@ -87,10 +90,16 @@ Use this fleet format:
 - `state` is `live`, `recyclable`, `surplus`, `busy`, or `failed`. ferric reads other values as `unknown`. It treats `unknown` as `live`.
 - With `complete: true`, the harness lists each worktree it owns.
 - `root` and each worktree must be existing directories with absolute
-  paths, without symlinks or `..`. Each worktree must be strictly below
-  `root`. One invalid path invalidates the whole answer.
+  paths, without symlinks, `.` or `..`. Each worktree must be strictly
+  below `root`. ferric matches directories by device and inode. One
+  invalid path or duplicate worktree identity rejects the whole answer.
 - Hints older than 10 minutes are stale. ferric rejects an `observed_at`
   more than 30 seconds ahead of its clock.
+
+Rejected answers cannot establish ownership. If a fresh, complete
+answer fails a worktree path or duplicate check, valid `busy`,
+`failed`, `live` and `unknown` rows still veto ordinary pruning of
+those worktrees under `managed_roots`.
 
 `ferric hints` reports the rejection reason and exits 1. `ferric doctor`
 reports a warning. See the [pruning rules](pruning.md#pruning) for how

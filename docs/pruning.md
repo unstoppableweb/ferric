@@ -18,9 +18,12 @@ A target qualifies only if it meets all these conditions. Otherwise, the plan sa
 Rejected, stale or incomplete hints provide no ownership evidence.
 Without a matching `managed_roots` entry, the plan reports
 `unmanaged (no-ownership-evidence)` if the other checks pass. A matching
-root still allows the actions below for root evidence alone. Ordinary
-prune reads hints again before each apply. If the evidence disappears
-or changes, it skips the planned action rather than switching rules.
+root still allows the actions below for root evidence alone, with one
+exception: if a fresh, complete answer fails a worktree path or
+duplicate check, ordinary prune leaves each valid `busy`, `failed`,
+`live` or `unknown` worktree alone. Ordinary prune reads hints again
+before each apply. If the evidence disappears or changes, it skips the
+planned action rather than switching rules.
 
 ### Actions by hint state
 
