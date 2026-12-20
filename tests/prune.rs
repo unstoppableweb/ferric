@@ -14880,6 +14880,153 @@ fn the_opt_in_worker_logs_a_sweeping_record_it_skips_for_provenance() {
     );
 }
 
+fn trim_file_contents(dir: &Path) -> [(&'static str, Vec<u8>); 2] {
+    ["data", "other"].map(|name| (name, fs::read(dir.join(name)).unwrap()))
+}
+
+fn check_trim_survivor(aside: &Path, originals: [(&str, Vec<u8>); 2]) -> (PathBuf, Vec<u8>) {
+    let (name, contents) = originals
+        .into_iter()
+        .find(|(name, _)| aside.join(name).try_exists().unwrap())
+        .expect("a surviving file");
+    let survivor = aside.join(name);
+    assert!(
+        fs::read(&survivor).unwrap() == contents,
+        "trim changed survivor contents"
+    );
+    (survivor, contents)
+}
+
+#[test]
+fn a_partial_sweep_counts_only_unlinked_files() {
+    for empty in [false, true] {
+        check_partial_sweep(
+            empty,
+            "fsat-fail-after-unlink",
+            "injected failure after an unlink",
+        );
+    }
+}
+
+#[test]
+fn a_partial_sweep_excludes_the_charge_for_a_failed_unlink() {
+    check_partial_sweep(
+        false,
+        "paced-fail-after-second-charge",
+        "injected failure after the second charge",
+    );
+}
+
+fn check_partial_sweep(empty: bool, fault: &str, error: &str) {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let item = target.join("debug/incremental/w-1abc");
+    fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
+    fs::create_dir_all(target.join("debug/build")).unwrap();
+    fs::create_dir_all(&item).unwrap();
+    let bytes = trim_files(&item, empty);
+    let originals = trim_file_contents(&item);
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_faults(&lab, fault);
+    let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let record = pending_of(&lab, &target);
+    let Some(ferric::target::Pending::Sweeping { items, .. }) = &record else {
+        panic!("expected a sweep record: {report}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, item);
+    let aside = &items[0].1;
+    let removed = removed_trim_bytes(aside, bytes);
+    let (survivor, contents) = check_trim_survivor(aside, originals);
+    let action = trim_item_event(&lab, &item);
+    assert_eq!(events(&lab, "prune.action"), 1);
+    assert_eq!(action["action"], "trim");
+    assert_eq!(action["result"]["result"], "partial", "paced trim progress");
+    assert_eq!(action["result"]["bytes"], removed, "paced unlink bytes");
+    assert_eq!(action["bytes"], removed);
+    let cause = format!("delete the aside: {error}");
+    assert_eq!(action["result"]["error"], cause);
+    let outcome = &json["results"][0]["outcome"];
+    assert_eq!(outcome["result"], "partial");
+    assert_eq!(outcome["bytes"], removed);
+    assert!(outcome["error"].as_str().unwrap().contains(&cause));
+    let lines = event_lines(&lab, "prune.incremental");
+    assert_eq!(lines.len(), 1);
+    let summary: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+    assert_eq!(&summary["outcome"], outcome);
+    assert_eq!(summary["bytes_upper_bound"], removed);
+
+    let charged: u64 = event_lines(&lab, "prune.batch")
+        .iter()
+        .map(|line| {
+            let batch: serde_json::Value = serde_json::from_str(line).unwrap();
+            batch["bytes"].as_u64().unwrap()
+        })
+        .sum();
+    let expected = if fault == "paced-fail-after-second-charge" {
+        bytes[0] + bytes[1]
+    } else {
+        removed
+    };
+    assert_eq!(charged, expected, "paced batch charges");
+    let home = lab.sb.home();
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let limits = ferric::pace::Limits::from_config(&cfg.prune).0;
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, ferric::events::now_ms, |_| {});
+    let again = prune::finish_leftovers_paced(&home, &cfg, &Options::default(), &idle, &mut pacer);
+    assert!(matches!(&again[..], [(_, Outcome::Skipped { .. })]));
+    assert_eq!(pending_of(&lab, &target), record);
+    assert_eq!(fs::read(survivor).unwrap(), contents);
+}
+
+#[test]
+fn a_partial_paced_ordinary_trim_counts_only_unlinked_files() {
+    let fault = "fsat-fail-after-unlink";
+    if std::env::var("FERRIC_TEST_FAULT").as_deref() != Ok(fault) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_partial_paced_ordinary_trim_counts_only_unlinked_files",
+            ])
+            .env("FERRIC_TEST_FAULT", fault)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let item = target.join("debug/incremental/w-old");
+    fs::create_dir_all(&item).unwrap();
+    let bytes = measured_trim_files(&item);
+    let originals = trim_file_contents(&item);
+    age(&item, 30);
+    let home = lab.sb.home();
+    let cfg = lab.cfg();
+    let hints = lab.hints(&[(&lab.worktrees[0], "live")]);
+    let plan = lab.plan_for(&cfg, Some(&hints), &target);
+    let limits = ferric::pace::Limits::from_config(&cfg.prune).0;
+    let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, ferric::events::now_ms, |_| {});
+    let outcome = prune::apply_paced(&home, &cfg, Some(&hints), &plan, &idle, &mut pacer);
+    let Some(ferric::target::Pending::Trimming { items, .. }) = pending_of(&lab, &target) else {
+        panic!("expected a trim record: {outcome:?}");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].0, item);
+    let removed = removed_trim_bytes(&items[0].1, bytes);
+    check_trim_survivor(&items[0].1, originals);
+    assert!(matches!(outcome, Outcome::Partial { .. }));
+    assert_eq!(outcome.freed(), removed);
+    let action = trim_item_event(&lab, &item);
+    assert_eq!(events(&lab, "prune.action"), 1);
+    assert_eq!(action["result"]["result"], "partial");
+    assert_eq!(action["result"]["bytes"], removed);
+    assert_eq!(action["bytes"], removed);
+}
+
 #[test]
 fn an_ordinary_trim_with_a_paced_delete_never_writes_a_sweep_record() {
     let lab = lab(1);
