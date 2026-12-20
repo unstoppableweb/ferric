@@ -547,22 +547,22 @@ pub fn run_with(
             // to its own lane (Kache's rule; it has no lane with a build
             // directory); else the target.
             let cwd = std::env::current_dir().ok();
-            let check_lane = |layout: &layout::TargetLayout| {
-                kache_on
-                    && layout.build_dir.is_none()
+            let classification_dir = |layout: &layout::TargetLayout| {
+                if let Some(build_dir) = &layout.build_dir {
+                    build_dir.path.clone()
+                } else if kache_on
                     && cwd.as_deref().is_some_and(|cwd| {
                         seed::check_lane(cwd, &args, &probe_env, &layout.workspace)
                     })
-            };
-            let class_dir = checked_target.as_ref().map(|(layout, _)| {
-                if let Some(build_dir) = &layout.build_dir {
-                    build_dir.path.clone()
-                } else if check_lane(layout) {
+                {
                     layout.target.join("check")
                 } else {
                     layout.target.clone()
                 }
-            });
+            };
+            let class_dir = checked_target
+                .as_ref()
+                .map(|(layout, _)| classification_dir(layout));
             let target = class_dir.as_deref();
             // Seeding applies, with Kache on, to a new target in Kache's
             // build lane (ferric doesn't seed the check or rust-analyzer
@@ -753,7 +753,7 @@ pub fn run_with(
                     );
                     continue;
                 }
-                locks.lease = Some(lease);
+                locks.lease_files.push(lease);
             }
             // Admission can wait: resolve and check again, holding the
             // slots and any target lease. Restart on a changed layout.
@@ -772,7 +772,9 @@ pub fn run_with(
             }
             let same = match (&checked_target, &again) {
                 (Some((first, before)), Some((second, after))) => {
-                    first == second && before.build_ids == after.build_ids
+                    first == second
+                        && before.build_ids == after.build_ids
+                        && class_dir.as_ref() == Some(&classification_dir(second))
                 }
                 (None, None) => true,
                 _ => false,
@@ -822,17 +824,19 @@ pub fn run_with(
             }
             if let Some((layout, checked)) = &checked_target {
                 let build = layout.build_dir.as_ref().map(|dir| dir.path.as_path());
-                if let Err(error) =
-                    crate::lease::claim_outputs(&home, &checked.id, &layout.target, build)
-                {
-                    return refuse_target(
-                        &home,
-                        layout,
-                        &target::Refusal::BuildDir {
-                            path: build.unwrap_or(&layout.target).to_owned(),
-                            why: format!("output claims: {error}"),
-                        },
-                    );
+                match crate::lease::claim_outputs(&home, &checked.id, &layout.target, build) {
+                    Ok(claim) => locks.lease_files.push(claim),
+                    Err(error) => {
+                        let why = format!("output claims: {error}");
+                        let refusal = match build {
+                            Some(path) => target::Refusal::BuildDir {
+                                path: path.to_owned(),
+                                why,
+                            },
+                            None => target::Refusal::Inspection(why),
+                        };
+                        return refuse_target(&home, layout, &refusal);
+                    }
                 }
                 match target::check_build_dir(&home, layout, &checked.id) {
                     Err(refusal) => return refuse_target(&home, layout, &refusal),
@@ -1032,7 +1036,7 @@ pub fn run_with(
     // now, between its registry writes. Take it shared again for this one.
     if let Some((layout, checked, command, mode)) = after
         && let Err(error) = shared_lease(&home, &checked.id, &layout.target).and_then(|_lease| {
-            crate::lease::claim_outputs(&home, &checked.id, &layout.target, None)?;
+            let _claim = crate::lease::claim_outputs(&home, &checked.id, &layout.target, None)?;
             target::record(&home, &layout, &checked, &command, kache_on, identity, mode)
         })
     {
@@ -1098,9 +1102,8 @@ fn own_exe() -> Option<PathBuf> {
 #[derive(Debug, Default)]
 struct Locks {
     files: Vec<(File, PathBuf)>,
-    /// The target's lease (phase 05), held shared: the holder keeps it with
-    /// the slots, but it has no slot record to publish.
-    lease: Option<File>,
+    /// The shared target lease followed by this invocation's output claim.
+    lease_files: Vec<File>,
     /// The index of the `seed` slot among `files`, for a seeded build (its
     /// holder runs the seed window).
     seed_window: Option<usize>,
@@ -1570,7 +1573,7 @@ fn nest_or_admit(
                     unclean: std::rc::Rc::default(),
                 },
                 seed_window: None,
-                lease: None,
+                lease_files: Vec::new(),
                 nested: true,
                 nesting_unknown: false,
             });
@@ -2160,7 +2163,7 @@ fn acquire(
 fn hand_off_lease(
     home: &Home,
     mut keeper: holder::Holder,
-    lease: &File,
+    lease_files: &[&File],
     lock_count: usize,
     index: usize,
     survivors: &[(i32, u64)],
@@ -2183,7 +2186,7 @@ fn hand_off_lease(
             ));
             let replaced = own_exe()
                 .ok_or_else(|| std::io::Error::other("cannot locate ferric's own executable"))
-                .and_then(|me| holder::spawn(&me, &[lease]))
+                .and_then(|me| holder::spawn(&me, lease_files))
                 .and_then(|replacement| {
                     // Debug builds only: the replacement fails (its cleanup
                     // and the old holder's fate are under test).
@@ -2193,8 +2196,8 @@ fn hand_off_lease(
                     }
                     Ok(replacement)
                 })
-                .and_then(
-                    |mut replacement| match replacement.linger(1, 0, survivors) {
+                .and_then(|mut replacement| {
+                    match replacement.linger(lease_files.len(), 0, survivors) {
                         Ok(()) => {
                             let new_pid = replacement.process_id();
                             drop(replacement.disconnect());
@@ -2206,8 +2209,8 @@ fn hand_off_lease(
                             let _ = replacement.abandon();
                             Err(error)
                         }
-                    },
-                );
+                    }
+                });
             match replaced {
                 Ok(new_pid) => {
                     events::emit(
@@ -2341,7 +2344,7 @@ fn launch_and_wait(
     let internal = |e: std::io::Error| (exit::INTERNAL, anyhow::Error::from(e));
     let release_events = locks.release_events;
     let unclean = release_events.unclean.clone();
-    let lease = locks.lease;
+    let lease_files = locks.lease_files;
     let (mut locks, mut pools): (Vec<File>, Vec<PathBuf>) = locks.files.into_iter().unzip();
     let me = own_exe();
     let me = me.as_deref();
@@ -2354,9 +2357,9 @@ fn launch_and_wait(
                 anyhow::anyhow!("cannot locate ferric's own executable"),
             )
         })?;
-        // The lease goes last, after the slots: the seed window's index
+        // The lease and claim follow the slots: the seed window's index
         // counts slots only.
-        let refs: Vec<&File> = locks.iter().chain(lease.as_ref()).collect();
+        let refs: Vec<&File> = locks.iter().chain(&lease_files).collect();
         // A holder that did not start cleanly is not reported as released.
         Some(holder::spawn(me, &refs).map_err(|error| {
             unclean.set(true);
@@ -2417,9 +2420,9 @@ fn launch_and_wait(
         before_reap();
         forwarder.retire_and_reap(pid)
     };
-    // The lease is the holder's last lock (see above).
-    let lock_count = locks.len() + usize::from(lease.is_some());
-    let lease_index = lease.as_ref().map(|_| locks.len());
+    // The lease begins the locks retained on hand-off.
+    let lock_count = locks.len() + lease_files.len();
+    let lease_index = (!lease_files.is_empty()).then_some(locks.len());
     // Build processes that outlived an earlier attempt (see the rerun below).
     let carried: std::cell::RefCell<Vec<(i32, u64)>> = std::cell::RefCell::new(Vec::new());
     let release = |keeper: Option<holder::Holder>| {
@@ -2432,7 +2435,7 @@ fn launch_and_wait(
             }
             // Build processes that outlived the root (a cargo that died
             // under a running `rustc`) keep the target's lease: the holder
-            // gives the slots back and keeps only the lease until they are
+            // gives the slots back and keeps the lease and claim until they are
             // gone, so a pruner can't delete under them. The last snapshot
             // of the build's tree can miss one (a member that forked and
             // exited between its scan and its check), so the build's group
@@ -2446,14 +2449,15 @@ fn launch_and_wait(
                     survivors.push((pid, start));
                 }
             }
-            let ended = match (lease_index, lease.as_ref(), root_start.get()) {
-                (Some(index), Some(lease_file), Some(since)) => {
+            let ended = match (lease_index, root_start.get()) {
+                (Some(index), Some(since)) => {
                     let holder = i32::try_from(keeper.process_id()).unwrap_or(0);
                     if survivors.is_empty() && !crate::procinfo::group_has_younger(since, &[holder])
                     {
                         release_holder(home, keeper)
                     } else {
-                        hand_off_lease(home, keeper, lease_file, lock_count, index, &survivors)
+                        let retained: Vec<_> = lease_files.iter().collect();
+                        hand_off_lease(home, keeper, &retained, lock_count, index, &survivors)
                     }
                 }
                 _ => release_holder(home, keeper),
@@ -2487,7 +2491,7 @@ fn launch_and_wait(
         // may be reused by this launch's own pipes).
         let close_fds: Vec<_> = locks
             .iter()
-            .chain(lease.as_ref())
+            .chain(&lease_files)
             .map(File::as_raw_fd)
             .collect();
         // Phase 08: this launch's capture (its pipes become the child's
@@ -2843,7 +2847,7 @@ fn launch_and_wait(
         drop(locks);
         // After the slots and the lease: nothing stays held while the event
         // is written.
-        drop(lease);
+        drop(lease_files);
         drop(release_events);
         return match (launched, status) {
             // A forwarded signal can kill the child before it execs.

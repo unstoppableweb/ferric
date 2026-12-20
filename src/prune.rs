@@ -4325,11 +4325,14 @@ pub fn apply_paced(
             };
         }
     };
-    if let Err(error) = crate::lease::claim_outputs(home, &plan.id, &plan.target, None) {
-        return Outcome::Skipped {
-            reason: format!("output claims: {error}"),
-        };
-    }
+    let _output_claim = match crate::lease::claim_outputs(home, &plan.id, &plan.target, None) {
+        Ok(claim) => claim,
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("output claims: {error}"),
+            };
+        }
+    };
     let kache = match kache_lock(home) {
         Ok(Some(kache)) => kache,
         Ok(None) => {
@@ -4693,7 +4696,8 @@ fn delete(
             };
         }
     };
-    let aside_name = std::ffi::OsString::from(format!(".target.ferric-removing-{suffix}"));
+    let aside_name =
+        std::ffi::OsString::from(format!("{}{suffix}", crate::layout::WHOLE_ASIDE_PREFIX));
     let aside = plan.worktree.join(&aside_name);
     entry.generation += 1;
     entry.state = "deleting".to_owned();
@@ -7675,11 +7679,14 @@ fn finish_one(
             };
         }
     };
-    if let Err(error) = crate::lease::claim_outputs(home, &entry.id, &entry.target, None) {
-        return Outcome::Skipped {
-            reason: format!("output claims: {error}"),
-        };
-    }
+    let _output_claim = match crate::lease::claim_outputs(home, &entry.id, &entry.target, None) {
+        Ok(claim) => claim,
+        Err(error) => {
+            return Outcome::Skipped {
+                reason: format!("output claims: {error}"),
+            };
+        }
+    };
     let kache = match kache_lock(home) {
         Ok(Some(kache)) => kache,
         Ok(None) => {

@@ -646,7 +646,7 @@ pub fn run_holder() -> ExitCode {
                     .ok()
                     .and_then(|held| held.map(|(fd, _)| fd));
                 close_window_fd();
-                for index in (0..count).filter(|&i| i != lease) {
+                for index in 0..lease {
                     let Ok(fd) = libc::c_int::try_from(3 + index) else {
                         continue;
                     };

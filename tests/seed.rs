@@ -730,7 +730,43 @@ fn a_separate_build_dir_decides_whether_a_build_is_new() {
     assert!(!ferric::layout::built(&repo.target(0)));
     let (cold, _) = repo.cold_run(0, &["build"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
     assert!(!cold, "a built build directory's build held `cold`");
+    let (cold, _) = repo.cold_run(0, &["check"], &[("CARGO_BUILD_BUILD_DIR", bd)]);
+    assert!(
+        !cold,
+        "a check ignored its warm environment build directory"
+    );
     assert!(repo.outcomes().is_empty());
+}
+
+#[test]
+fn a_check_lane_change_with_the_same_layout_restarts_admission() {
+    let repo = repo(1, "");
+    fs::create_dir_all(repo.target(0).join("check/debug/.fingerprint")).unwrap();
+    let pause = format!("lease.acquired:{}", repo.sb.root.display());
+    let go = repo.sb.root.join("finish");
+    let mut run = repo.cargo(
+        0,
+        &["check"],
+        &[("FERRIC_TEST_PAUSE", &pause), ("GO", go.to_str().unwrap())],
+    );
+    assert!(wait_until(Duration::from_secs(30), || repo
+        .sb
+        .root
+        .join("lease.acquired.reached")
+        .exists()));
+    assert_eq!(repo.held(Pool::Cold), 0);
+    let cargo = repo.worktrees[0].join(".cargo");
+    fs::create_dir_all(&cargo).unwrap();
+    fs::write(cargo.join("config.toml"), "[build]\nbuild-dir = 'target'\n").unwrap();
+    fs::write(repo.sb.root.join("lease.acquired.go"), "").unwrap();
+    assert!(wait_until(Duration::from_secs(30), || !repo
+        .sb
+        .log_lines()
+        .is_empty()));
+    let cold = repo.held(Pool::Cold);
+    fs::write(go, "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(cold, 1, "stale warm check lane bypassed cold admission");
 }
 
 #[test]

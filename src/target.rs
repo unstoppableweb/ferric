@@ -302,6 +302,9 @@ fn check_path(raw: &Path, path: &Path, worktree: &Path) -> Result<(), Refusal> {
     if !path.starts_with(worktree) {
         return Err(Refusal::OutsideWorktree);
     }
+    if crate::layout::in_whole_aside(worktree, path) {
+        return Err(Refusal::Inspection("reserved target removal path".into()));
+    }
     if let Some(dir) = in_incremental(worktree, path)? {
         return Err(Refusal::InIncremental { dir });
     }

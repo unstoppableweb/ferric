@@ -821,7 +821,7 @@ fn output_claims_block_overlapping_build_directories_until_release() {
         &[("CARGO_BUILD_BUILD_DIR", "different")],
     );
     assert_eq!(same.wait(), Some(0), "{}", same.stderr());
-    for dir in ["shared/cache", "shared", "shared/cache/sub", "different"] {
+    for dir in ["shared/cache", "shared", "shared/cache/sub"] {
         let mut other = sb.cargo(
             &["build", "--target-dir", "two"],
             &[("CARGO_BUILD_BUILD_DIR", dir)],
@@ -829,6 +829,11 @@ fn output_claims_block_overlapping_build_directories_until_release() {
         assert_eq!(other.wait(), Some(87), "concurrent build overlap: {dir}");
         assert!(other.stderr().contains("overlaps active output"));
     }
+    let mut reuse = sb.cargo(
+        &["build", "--target-dir", "two"],
+        &[("CARGO_BUILD_BUILD_DIR", "different")],
+    );
+    assert_eq!(reuse.wait(), Some(0), "a finished sibling blocked reuse");
     fs::write(sb.root.join(format!("{point}.go")), "").unwrap();
     assert_eq!(first.wait(), Some(0), "{}", first.stderr());
     let mut next = sb.cargo(
@@ -891,7 +896,7 @@ fn an_unregistered_active_target_blocks_a_later_build_directory() {
     for dir in ["missing", "missing/sub/out", "MISSING"] {
         fs::create_dir_all(sb.root.join("ws").join(dir).join("debug/.fingerprint")).unwrap();
         let mut later = sb.cargo(&["build"], &[("CARGO_BUILD_BUILD_DIR", dir)]);
-        if dir == "MISSING" && !cfg!(target_os = "macos") {
+        if dir == "MISSING" && !sb.root.join("ws/MISSING/sub").is_dir() {
             assert_eq!(later.wait(), Some(0), "{}", later.stderr());
         } else {
             assert_eq!(
@@ -915,13 +920,32 @@ fn output_claims_fail_closed_on_invalid_shared_state() {
     let mut oversized = b"[]".to_vec();
     oversized.resize(1024 * 1024 + 1, b' ');
     let id = ferric::target::target_id(&sb.root.join("ws/target"));
-    let claim = serde_json::json!({"id":id,"target":sb.root.join("ws/target"),"build":null});
-    let too_many = serde_json::to_vec(&vec![claim; 1025]).unwrap();
-    for bytes in [b"{".as_slice(), b"[{}]", &oversized, &too_many] {
+    let legacy = serde_json::json!({"id":id,"target":sb.root.join("ws/target"),"build":null});
+    let mut claim = legacy.clone();
+    claim["slot"] = 0.into();
+    let too_many = serde_json::to_vec(&vec![claim.clone(); 1025]).unwrap();
+    let legacy = serde_json::to_vec(&[legacy]).unwrap();
+    let missing = serde_json::to_vec(std::slice::from_ref(&claim)).unwrap();
+    claim["slot"] = 1024.into();
+    let invalid = serde_json::to_vec(&[claim]).unwrap();
+    for bytes in [
+        b"{".as_slice(),
+        b"[{}]",
+        &oversized,
+        &too_many,
+        &legacy,
+        &missing,
+        &invalid,
+    ] {
         leases.write_atomic(name, bytes, false).unwrap();
         let mut run = sb.cargo(&["build"], &[]);
         assert_eq!(run.wait(), Some(87), "invalid claims were discarded");
-        assert!(run.stderr().contains("output claims"));
+        let stderr = run.stderr();
+        assert!(stderr.contains("output claims"));
+        assert!(
+            !stderr.contains("build directory"),
+            "misnamed target-only claim"
+        );
         assert_eq!(leases.read_text(name).unwrap().unwrap().as_bytes(), bytes);
     }
     leases.unlink(name).unwrap();
@@ -931,6 +955,26 @@ fn output_claims_fail_closed_on_invalid_shared_state() {
     assert_eq!(run.wait(), Some(87));
     assert!(unchanged(&untouched));
     assert!(sb.log_lines().is_empty());
+}
+
+#[test]
+fn output_claims_require_durable_publication() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut run = sb.cargo(
+        &["build"],
+        &[("FERRIC_TEST_FAULT", "output-claim-sync-error")],
+    );
+    let code = run.wait();
+    assert!(
+        run.stderr()
+            .contains("output claims: injected directory sync error"),
+        "ignored output ledger sync failure"
+    );
+    assert_eq!(code, Some(87));
+    assert!(sb.log_lines().is_empty());
+    let mut retry = sb.cargo(&["build"], &[]);
+    assert_eq!(retry.wait(), Some(0), "{}", retry.stderr());
 }
 
 #[test]
@@ -990,20 +1034,54 @@ fn build_directory_lookup_errors_are_not_missing_components() {
     assert!(sb.log_lines().is_empty());
 }
 
+fn folds_case(sb: &Sandbox) -> bool {
+    fs::create_dir(sb.root.join("ws/case-probe")).unwrap();
+    sb.root.join("ws/CASE-PROBE").is_dir()
+}
+
 #[test]
 fn missing_output_components_respect_platform_case_rules() {
     let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
     checkout(&sb);
+    let expected = if folds_case(&sb) { 87 } else { 0 };
     let mut run = sb.cargo(
         &["build", "--target-dir", "out/sub"],
         &[("CARGO_BUILD_BUILD_DIR", "OUT")],
     );
-    let expected = if cfg!(target_os = "macos") { 87 } else { 0 };
     assert_eq!(
         run.wait(),
         Some(expected),
         "missing output prefix case mismatch"
     );
+    let mut unicode = sb.cargo(
+        &["build", "--target-dir", "caf\u{e9}/sub"],
+        &[("CARGO_BUILD_BUILD_DIR", "cafe\u{301}")],
+    );
+    assert_eq!(
+        unicode.wait(),
+        Some(expected),
+        "Unicode output alias mismatch"
+    );
+}
+
+#[test]
+fn whole_target_asides_are_reserved_for_both_outputs() {
+    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+    checkout(&sb);
+    let mut paths = vec![
+        ".target.ferric-removing-123-4",
+        ".target.ferric-removing-123-4/sub",
+    ];
+    if folds_case(&sb) {
+        paths.push(".TARGET.FERRIC-REMOVING-123-4/sub");
+    }
+    for path in paths {
+        let mut run = sb.cargo(&["build", "--target-dir", path], &[]);
+        assert_eq!(run.wait(), Some(87), "target entered a recovery aside");
+        assert!(run.stderr().contains("reserved target removal path"));
+        refuse_build_dir(&sb, path, "reserved target removal path");
+    }
+    assert!(sb.log_lines().is_empty());
 }
 
 #[test]

@@ -136,7 +136,7 @@ fn option_assignment<'a>(argument: &'a OsStr, name: &str) -> Option<&'a OsStr> {
 pub enum Resolved {
     /// A target ferric always checks but records only when verified.
     Target(TargetLayout),
-    /// Not managed: run with a `build` slot only, never refused. The reason
+    /// Not managed: run with a `build` slot only. The reason
     /// is for event `target.passthrough`: `"no-workspace"`, `"no-git"`,
     /// `"install"`.
     PassThrough(&'static str),
@@ -217,9 +217,8 @@ pub fn resolve_target(
     } else {
         resolve(&invocation, args, &|_| None)
     };
-    // Pass-through is decided first, from the walk-up alone: no workspace,
-    // or no git checkout above it, is never refused, whatever metadata (or
-    // a rustup toolchain install) would do.
+    // Pass through before metadata only for a missing workspace or checkout.
+    // An unreadable, symlinked or special .git is not a missing checkout.
     let Some(candidate) = walkup.workspace.as_deref() else {
         return Resolved::PassThrough("no-workspace");
     };
@@ -742,17 +741,91 @@ pub(crate) fn nearest_git(directory: &Path) -> std::io::Result<Option<&Path>> {
     Ok(None)
 }
 
-pub(crate) fn output_starts_with(path: &Path, prefix: &Path) -> bool {
-    if !cfg!(target_os = "macos") {
-        return path.starts_with(prefix);
+#[cfg(target_os = "macos")]
+fn case_sensitive(parent: &crate::fsat::Dir) -> bool {
+    use std::os::fd::{AsFd, AsRawFd};
+    unsafe { libc::fpathconf(parent.as_fd().as_raw_fd(), libc::_PC_CASE_SENSITIVE) == 1 }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn missing_names_match(left: &OsStr, right: &OsStr, sensitive: bool) -> bool {
+    let left = left.as_encoded_bytes();
+    let right = right.as_encoded_bytes();
+    left == right
+        || (!sensitive
+            && (!left.is_ascii() || !right.is_ascii() || left.eq_ignore_ascii_case(right)))
+}
+
+#[test]
+fn missing_output_names_use_the_parent_volume_rules() {
+    let matches = |left: &str, right: &str, sensitive| {
+        missing_names_match(OsStr::new(left), OsStr::new(right), sensitive)
+    };
+    assert!(!matches("OUT", "out", true), "folded a case-sensitive name");
+    assert!(matches("OUT", "out", false), "missed an ASCII alias");
+    assert!(!matches("out", "other", false));
+    assert!(
+        matches("caf\u{e9}", "cafe\u{301}", false),
+        "missed a Unicode alias"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn volume_prefix(path: &Path, prefix: &Path) -> std::io::Result<bool> {
+    let mut parent = crate::fsat::Dir::open(Path::new("/"))?;
+    let mut pairs = path.iter().zip(prefix).skip(1);
+    while let Some((left, right)) = pairs.next() {
+        let first = parent.ids(left)?;
+        let second = if left == right {
+            first
+        } else {
+            parent.ids(right)?
+        };
+        let (Some((first, true)), Some((second, true))) = (first, second) else {
+            let sensitive = case_sensitive(&parent);
+            return Ok(missing_names_match(left, right, sensitive)
+                && pairs.all(|(part, name)| missing_names_match(part, name, sensitive)));
+        };
+        if first != second {
+            return Ok(false);
+        }
+        parent = parent.child(left)?;
+        if parent.self_stat()?.ids != first {
+            return Ok(true);
+        }
     }
-    let mut parts = path.iter();
-    prefix.iter().all(|name| {
-        parts.next().is_some_and(|part| {
-            part == name
-                || part.to_string_lossy().to_lowercase() == name.to_string_lossy().to_lowercase()
-        })
-    })
+    Ok(true)
+}
+
+pub(crate) fn output_starts_with(path: &Path, prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    if !path.starts_with(prefix) && path.iter().count() >= prefix.iter().count() {
+        return volume_prefix(path, prefix).unwrap_or(true);
+    }
+    path.starts_with(prefix)
+}
+
+pub(crate) const WHOLE_ASIDE_PREFIX: &str = ".target.ferric-removing-";
+
+pub(crate) fn in_whole_aside(worktree: &Path, path: &Path) -> bool {
+    let Some(name) = path
+        .strip_prefix(worktree)
+        .ok()
+        .and_then(|rel| rel.iter().next())
+    else {
+        return false;
+    };
+    let bytes = name.as_encoded_bytes();
+    let prefix = WHOLE_ASIDE_PREFIX.as_bytes();
+    #[cfg(target_os = "macos")]
+    if bytes
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        && !crate::fsat::Dir::open(worktree).is_ok_and(|dir| case_sensitive(&dir))
+    {
+        return true;
+    }
+    bytes.starts_with(prefix)
 }
 
 pub(crate) fn outputs_overlap(first: &Path, second: &Path) -> bool {

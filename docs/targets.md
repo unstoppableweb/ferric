@@ -42,10 +42,13 @@ symlinks, source, worktree boundaries, profile `incremental/` paths
 and moved or unreadable markers. ferric refuses an empty build-directory
 path value (exit 87). When `cargo metadata` succeeds, a reported
 `build_directory` outside the worktree also causes exit 87, including
-a template expanded to a cache path. Only when metadata fails without
-config-bearing arguments does ferric skip a `{...}` template it cannot
-expand. Other `CARGO_BUILD_BUILD_DIR` values still get checked even
-with `--target-dir`.
+a template expanded to a cache path.
+
+If metadata fails, config-bearing arguments prevent fallback. Without
+them, ferric checks `CARGO_BUILD_BUILD_DIR` even with `--target-dir`,
+but skips an unexpanded `{...}` template. If metadata succeeds but
+omits `build_directory`, ferric checks the variable and refuses an
+unexpanded template. With `--config`, it omits that fallback instead.
 
 Only the target gets a lease, marker and registration. A build
 directory can be inside the target, such as `target/check`, or
@@ -57,10 +60,30 @@ Under the target lease, ferric records active output claims in
 `$FERRIC_HOME/leases/`. Across different targets, a separate build
 directory must not overlap an active target or build directory.
 A conflict or unreadable claims file refuses admission (exit 87)
-and makes prune skip the target. A claim can remain until another
-target can take its lease exclusively, including after a crash.
+and makes prune skip the target. Each invocation holds its own claim
+lock. A holder keeps it with the target lease while build processes
+linger. A later check reuses unlocked claims, even after a crash.
+Neither output may use the worktree's `.target.ferric-removing-`
+namespace, which prune reserves for whole-target recovery.
 
-`cargo install <crate>` and commands for crates with no workspace or no git checkout pass through. They take a slot. ferric does not register a target for them.
+On macOS, ferric compares existing directory identities and checks
+the volume's case rules for missing names. When case sensitivity is
+unknown or disabled, non-ASCII names can count as overlaps. On Linux,
+output paths require bytewise name matching. Do not use outputs on
+case-folded directories or case-insensitive mounts such as VFAT or
+exFAT: ferric cannot detect all aliases there.
+
+ferric never discards a damaged, oversized or incompatible claims
+file. To repair it, stop all ferric builds and prunes. Verify that no
+`leases/*.lock` or `leases/output-*.claim` lock is held. Only then
+remove `leases/outputs.json` under `$FERRIC_HOME`. The next build or
+prune that claims an output recreates it. Keep the lock files.
+
+`cargo install <crate>` and commands for crates with no workspace or
+no git checkout pass through. They take a slot. ferric does not
+register a target for them. If the checkout search encounters an
+unreadable, symlinked or special `.git` entry, ferric refuses the
+build rather than assuming that no checkout exists.
 
 ## Target lease status
 
