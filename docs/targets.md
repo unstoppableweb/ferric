@@ -18,16 +18,24 @@ ferric writes `.ferric-target.json` in the target and registers it under
 If the only fallback is `<workspace root>/target`, ferric warns
 (`target.unverified`) and checks and leases that guess. Cargo may write
 elsewhere, so the lease and free-space check may not cover the actual
-output. ferric does not create, seed, mark or register the guess, even if
-the directory exists after the build. It counts a possible use of an
-existing registration without rewriting it.
+output. ferric does not create, mark or register the guess, even if the
+directory exists after the build. For ordinary builds, ferric skips its
+own seed admission and reporting for the guess. This does not disable
+seeding in Kache: the shared config sets `seed_new_targets = true`.
+
+For an existing registration, ferric counts a possible use without
+rewriting the registration. Incremental apply checks the use counter
+against its plan. Whole-target deletion based only on `managed_roots`
+uses the stamp's modification time to recheck the idle threshold.
 
 ferric refuses the build with exit 87 in these cases:
 - The marker names a different path. The target moved or came from a copy.
 - The target belongs to a different worktree or lies outside its worktree, such as a shared `CARGO_TARGET_DIR`.
 - The target is source, contains source, or is a symlink.
 - The command has config-bearing arguments such as `--config` and
-  `cargo metadata` fails.
+  `cargo metadata` fails or omits the target needed for resolution.
+- When metadata fails or omits the target, the effective fallback
+  variable (`CARGO_TARGET_DIR` or `CARGO_BUILD_TARGET_DIR`) is empty.
 
 `cargo install <crate>` and commands for crates with no workspace or no git checkout pass through. They take a slot. ferric does not register a target for them.
 

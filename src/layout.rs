@@ -415,6 +415,9 @@ fn metadata_failure(
         return Resolved::PassThrough("no-workspace");
     };
     let (raw, verified) = match env("CARGO_TARGET_DIR").or_else(|| env("CARGO_BUILD_TARGET_DIR")) {
+        Some(dir) if dir.is_empty() => {
+            return Resolved::Unresolved("the target directory variable is empty".into());
+        }
         Some(dir) => (join_to_cwd(invocation, PathBuf::from(dir)), true),
         None => (workspace.join("target"), false),
     };
