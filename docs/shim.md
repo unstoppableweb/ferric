@@ -178,7 +178,7 @@ A holder keeps its slot until it can prove the build ended. If the shim and buil
 
 A process that ferric cannot inspect can still be running. It blocks release. `ferric slots` applies the same rules. It offers `--release` only for a slot that the command can free. The command kills the holder by its identity, not by a bare pid. It waits up to 5 s for the slot to unlock.
 
-ferric refuses pools on NFS, SMB/CIFS, or FUSE because file locks do not hold across processes there. `ferric doctor` checks for this too.
+ferric refuses pools on NFS, SMB/CIFS, or FUSE because file locks do not hold across processes there. `ferric doctor` checks for this too. On overlayfs whose layers span different filesystems without `xino`, directory and file device IDs can differ, so the read-only census rejects those entries and stays `unknown` (exit 89).
 
 #### Pool formats
 
@@ -216,9 +216,10 @@ in the pool root and `nest/`. It leaves files it cannot verify or open
 for reading and writing (for example, mode `0444` for a normal user).
 
 Automatic cleanup leaves abandoned waiter temporary files in `waiting/`
-in both slot pools and the space queue. A waiter can exit before it
-publishes its file. An unlocked file alone does not prove abandonment:
-a live waiter creates the file before it locks it.
+in all three slot pools (`build`, `cold`, and `seed`) and the space
+queue. A waiter can exit before it publishes its file. An unlocked file
+alone does not prove abandonment: a live waiter creates the file before
+it locks it.
 Stop all writers and prevent new ones from starting. Verify that the
 exact `waiting/.tmp.<pid>.<16 lowercase hex digits>` entry is an abandoned
 regular file with one link, owned by you in a directory you control.
@@ -309,8 +310,8 @@ delivery error:
 - `signal.delivery_transient`: the target is `gone`, the PID now belongs
   to another process (`mismatch`), or the target is a `zombie`.
 - `signal.delivery_failed`: the target is still `running` or the check
-  failed (`error`). Only `error` can include `status_error`, the check's
-  diagnostic limited to 256 UTF-8 bytes.
+  failed (`error`). `error` events always include `status_error`
+  (possibly empty), the check's diagnostic limited to 256 UTF-8 bytes.
 
 Both events keep the signal number (`signal`) and original delivery
 `error`. `pid` identifies the emitting shim, not the target. Use
