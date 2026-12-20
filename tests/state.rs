@@ -1059,7 +1059,7 @@ fn missing_output_components_respect_platform_case_rules() {
     );
     assert_eq!(
         unicode.wait(),
-        Some(expected),
+        Some(if cfg!(target_os = "macos") { 87 } else { 0 }),
         "Unicode output alias mismatch"
     );
 }

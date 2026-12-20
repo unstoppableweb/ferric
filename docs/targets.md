@@ -67,8 +67,8 @@ Neither output may use the worktree's `.target.ferric-removing-`
 namespace, which prune reserves for whole-target recovery.
 
 On macOS, ferric compares existing directory identities and checks
-the volume's case rules for missing names. When case sensitivity is
-unknown or disabled, non-ASCII names can count as overlaps. On Linux,
+the volume's case rules for missing ASCII names. Missing non-ASCII
+names can count as overlaps even on case-sensitive volumes. On Linux,
 output paths require bytewise name matching. Do not use outputs on
 case-folded directories or case-insensitive mounts such as VFAT or
 exFAT: ferric cannot detect all aliases there.
@@ -81,9 +81,9 @@ prune that claims an output recreates it. Keep the lock files.
 
 `cargo install <crate>` and commands for crates with no workspace or
 no git checkout pass through. They take a slot. ferric does not
-register a target for them. If the checkout search encounters an
-unreadable, symlinked or special `.git` entry, ferric refuses the
-build rather than assuming that no checkout exists.
+register a target for them. During the checkout search, ferric
+refuses the build if a `.git` lookup fails for a reason other than
+a missing entry or if `.git` is a symlink or special file.
 
 ## Target lease status
 

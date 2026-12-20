@@ -218,7 +218,7 @@ pub fn resolve_target(
         resolve(&invocation, args, &|_| None)
     };
     // Pass through before metadata only for a missing workspace or checkout.
-    // An unreadable, symlinked or special .git is not a missing checkout.
+    // Refuse .git lookup errors, symlinks and special files.
     let Some(candidate) = walkup.workspace.as_deref() else {
         return Resolved::PassThrough("no-workspace");
     };
@@ -752,8 +752,9 @@ fn missing_names_match(left: &OsStr, right: &OsStr, sensitive: bool) -> bool {
     let left = left.as_encoded_bytes();
     let right = right.as_encoded_bytes();
     left == right
-        || (!sensitive
-            && (!left.is_ascii() || !right.is_ascii() || left.eq_ignore_ascii_case(right)))
+        || !left.is_ascii()
+        || !right.is_ascii()
+        || (!sensitive && left.eq_ignore_ascii_case(right))
 }
 
 #[test]
@@ -767,6 +768,10 @@ fn missing_output_names_use_the_parent_volume_rules() {
     assert!(
         matches("caf\u{e9}", "cafe\u{301}", false),
         "missed a Unicode alias"
+    );
+    assert!(
+        matches("caf\u{e9}", "cafe\u{301}", true),
+        "missed a Unicode alias on a case-sensitive volume"
     );
 }
 
