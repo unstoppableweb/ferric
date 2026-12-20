@@ -5785,10 +5785,21 @@ fn paced_remove(
     pacer: &mut Pacer<'_>,
     progress: &mut ClaimProgress,
 ) -> io::Result<crate::fsat::Removal> {
+    #[cfg(debug_assertions)]
+    let mut charged = false;
     dir.remove_expected_outcome_guarded(
         name,
         ids,
-        Some(&mut |bytes| pacer.step(bytes)),
+        Some(&mut |bytes| {
+            pacer.step(bytes)?;
+            #[cfg(debug_assertions)]
+            if crate::fault::active("paced-fail-after-second-charge")
+                && std::mem::replace(&mut charged, true)
+            {
+                return Err(io::Error::other("injected failure after the second charge"));
+            }
+            Ok(())
+        }),
         None,
         None,
         Some(&mut |bytes| progress.bytes += bytes),
