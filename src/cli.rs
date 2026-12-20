@@ -774,7 +774,7 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             refresh,
             target,
         } => {
-            let hints = hints::load(cfg).ok();
+            let hints = hints::load_for_prune(cfg);
             let resolved_target = target.as_deref().map(crate::report::resolve_target_key);
             let plans = match resolved_target.as_deref() {
                 Some(exact) => crate::prune::plan_exact_target(home, cfg, hints.as_ref(), exact),

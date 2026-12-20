@@ -604,12 +604,13 @@ fn managed(
     if !is_real_dir(t) {
         return Err("target-not-a-real-directory".to_owned());
     }
-    let owned_target = || {
-        crate::fsat::Dir::open(&w)
-            .and_then(|dir| dir.child_owned(std::ffi::OsStr::new("target")))
-            .and_then(|target| target.self_stat().map(|stat| (target, stat.ids)))
+    let owned_target = || -> io::Result<_> {
+        let worktree = crate::fsat::Dir::open(&w)?;
+        let target = worktree.child_owned(std::ffi::OsStr::new("target"))?;
+        let identities = (worktree.self_stat()?.ids, target.self_stat()?.ids);
+        Ok((target, identities))
     };
-    let (owned_dir, owned_ids) =
+    let (owned_dir, (worktree_ids, owned_ids)) =
         owned_target().map_err(|_| "target-not-an-owned-directory".to_owned())?;
     crate::fault::pause("prune.managed-owned");
     // 3a. The marker, and no source at its top: read through the directory
@@ -636,14 +637,18 @@ fn managed(
         }
     }
     // 5. Ownership evidence.
-    let evidence = if let Some(hints) = hints.filter(|h| h.complete && h.fresh(now_ms()))
-        && let Some(listed) = hints.find(&w)
+    let current = hints.filter(|h| h.complete && h.fresh(now_ms()));
+    let evidence = if let Some(listed) = current.and_then(|answer| answer.find(&w))
+        && listed.identity == worktree_ids
     {
         Evidence::Hints(listed.state)
     } else if cfg.managed_roots.iter().any(|root| {
         let root = root.canonicalize().unwrap_or_else(|_| root.clone());
         w.starts_with(&root)
     }) {
+        if let Some(reason) = current.and_then(|answer| answer.fallback_veto(worktree_ids)) {
+            return Err(reason.to_owned());
+        }
         Evidence::ManagedRoots
     } else {
         return Err("no-ownership-evidence".to_owned());
@@ -662,7 +667,7 @@ fn managed(
         }
         // The walk went through the checked directory: the target is still
         // that directory.
-        if owned_target().ok().map(|(_, ids)| ids) != Some(owned_ids) {
+        if owned_target().ok().map(|(_, ids)| ids) != Some((worktree_ids, owned_ids)) {
             return Err("target-changed-during-the-check".to_owned());
         }
     }
@@ -8827,7 +8832,7 @@ pub fn run(
     let hints = if options.incremental {
         None
     } else {
-        crate::hints::load(cfg).ok()
+        crate::hints::load_for_prune(cfg)
     };
     // The incremental sweep deletes in bounded batches, with a pause after
     // each and a cap per UTC day (`crate::pace`). Every other prune is
@@ -8927,7 +8932,7 @@ pub fn run(
             let now = if options.incremental {
                 None
             } else {
-                crate::hints::load(cfg).ok()
+                crate::hints::load_for_prune(cfg)
             };
             results.push((
                 plan.target.clone(),

@@ -152,17 +152,24 @@ impl Lab {
 
     /// A complete, fresh hints answer with these states.
     fn hints(&self, states: &[(&Path, &str)]) -> Hints {
+        self.hints_under(&self.sb.root.join("wt"), states)
+    }
+
+    fn hints_under(&self, root: &Path, states: &[(&Path, &str)]) -> Hints {
+        ferric::hints::parse(&self.hints_wire(root, states).to_string(), "file").unwrap()
+    }
+
+    fn hints_wire(&self, root: &Path, states: &[(&Path, &str)]) -> serde_json::Value {
         let worktrees: Vec<serde_json::Value> = states
             .iter()
             .map(|(path, state)| serde_json::json!({ "path": path, "state": state }))
             .collect();
-        let json = serde_json::json!({
-            "root": self.sb.root.join("wt"),
+        serde_json::json!({
+            "root": root,
             "complete": true,
             "observed_at": ferric::events::now_ms(),
             "worktrees": worktrees,
-        });
-        ferric::hints::parse(&json.to_string(), "file").unwrap()
+        })
     }
 
     fn plan_for(&self, cfg: &Config, hints: Option<&Hints>, target: &Path) -> prune::Plan {
@@ -243,7 +250,7 @@ fn write_hints(lab: &Lab, hints: &Hints) -> PathBuf {
     fs::write(
         &path,
         serde_json::json!({
-            "root": lab.sb.root.join("wt"),
+            "root": hints.roots[0],
             "complete": true,
             "observed_at": ferric::events::now_ms(),
             "worktrees": worktrees,
@@ -252,6 +259,482 @@ fn write_hints(lab: &Lab, hints: &Hints) -> PathBuf {
     )
     .unwrap();
     path
+}
+
+#[test]
+fn hints_bound_future_observations_and_stale_ownership() {
+    let lab = lab(1);
+    lab.build(0);
+    let now = ferric::events::now_ms();
+    let mut hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    hints.observed_at_ms = now + 30_000;
+    assert!(hints.fresh(now));
+    assert!(!hints.fresh(now - 1), "freshness accepted excess skew");
+    hints.observed_at_ms = now + 31_000;
+    assert!(!hints.fresh(now));
+    hints.observed_at_ms = now - 600_000;
+    assert!(hints.fresh(now));
+    assert!(!hints.fresh(now + 1));
+    for observed in [now - 600_001, u64::MAX] {
+        hints.observed_at_ms = observed;
+        let plan = lab.plan_for(&Config::default(), Some(&hints), &lab.target(0));
+        assert_eq!(unmanaged(&plan), "no-ownership-evidence");
+    }
+    assert!(hints.fresh(u64::MAX));
+}
+
+#[test]
+fn hints_reject_dot_components_before_matching_worktrees() {
+    let sandbox = Sandbox::new(1, CARGO);
+    let root = sandbox.root.join("ws");
+    let parse = |base: &Path, checkout: &Path| {
+        let wire = serde_json::json!({
+            "root": base, "complete": true, "observed_at": ferric::events::now_ms(),
+            "worktrees": [{"path": root.join("src"), "state": "live"},
+                          {"path": checkout, "state": "surplus"}],
+        });
+        ferric::hints::parse(&wire.to_string(), "file")
+    };
+    let checkout = root.join("target/debug");
+    assert!(parse(&root, &checkout).unwrap().find(&checkout).is_some());
+    assert!(
+        parse(&sandbox.root.join("./ws"), &checkout).is_err(),
+        "accepted dot in hints root"
+    );
+    assert!(
+        parse(&root, &root.join("target/./debug")).is_err(),
+        "accepted dot in worktree"
+    );
+}
+
+#[test]
+fn hints_reject_the_entire_answer_for_an_invalid_path() {
+    use std::os::unix::fs::symlink;
+
+    let sandbox = Sandbox::new(1, CARGO);
+    let root = sandbox.root.join("ws");
+    let linked = sandbox.root.join("linked");
+    symlink(&root, &linked).unwrap();
+    symlink(root.join("target"), root.join("alias")).unwrap();
+    let outside = sandbox.root.join("ws-other");
+    fs::create_dir(&outside).unwrap();
+    let parse = |base: &Path, path: &Path| {
+        let json = serde_json::json!({
+            "root": base, "complete": true, "observed_at": ferric::events::now_ms(),
+            "worktrees": [{"path": base.join("src"), "state": "surplus"},
+                          {"path": path, "state": "busy"}],
+        });
+        ferric::hints::parse(&json.to_string(), "file")
+    };
+    let hints = parse(&root, &root.join("target/debug")).unwrap();
+    assert!(hints.find(&root.join("target/debug")).is_some());
+    assert!(hints.find(&root.join("alias/debug")).is_none());
+    assert!(parse(&root, &outside).is_err(), "outside worktree accepted");
+    assert!(parse(&root, &root).is_err(), "root used as worktree");
+    assert!(parse(&linked, &linked.join("target")).is_err());
+    assert!(parse(Path::new("ws"), Path::new("ws/target")).is_err());
+    let parent = root.join("src/..");
+    assert!(parse(&parent, &parent.join("target")).is_err());
+    for bad in [
+        "alias/debug",
+        "alias",
+        "src/../target",
+        "../real",
+        "missing",
+        "Cargo.toml",
+    ] {
+        assert!(
+            parse(&root, &root.join(bad)).is_err(),
+            "invalid worktree accepted: {bad}"
+        );
+    }
+    assert!(parse(&root, Path::new("src")).is_err());
+}
+
+fn hints_json(lab: &Lab, command: &str, file: Option<&Path>) -> (i32, serde_json::Value) {
+    hints_json_args(lab, command, file, &[])
+}
+
+fn hints_json_args(
+    lab: &Lab,
+    command: &str,
+    file: Option<&Path>,
+    args: &[&str],
+) -> (i32, serde_json::Value) {
+    let report = lab.sb.root.join("hints-out.json");
+    let mut cmd = lab.sb.command(common::FERRIC);
+    cmd.args([command, "--json"])
+        .args(args)
+        .stdout(fs::File::create(&report).unwrap());
+    if let Some(path) = file {
+        cmd.env(ferric::hints::FILE_ENV, path);
+    }
+    let mut run = Supervised::spawn(cmd).with_deadline(Duration::from_secs(15));
+    let code = run.wait().unwrap();
+    let json = serde_json::from_slice(&fs::read(report).unwrap()).expect("missing JSON report");
+    (code, json)
+}
+
+#[test]
+fn hints_match_worktrees_by_opened_identity() {
+    let lab = lab(1);
+    lab.build(0);
+    let worktree = &lab.worktrees[0];
+    let alias = worktree.with_file_name("W0");
+    let case_sensitive = !alias.exists();
+    if case_sensitive {
+        fs::rename(worktree, &alias).unwrap();
+    }
+    let hints = lab.hints(&[(&alias, "busy")]);
+    if case_sensitive {
+        fs::rename(&alias, worktree).unwrap();
+    }
+    let row = hints.find(worktree).expect("missed worktree identity");
+    assert_eq!(row.state, ferric::hints::State::Busy);
+    let json = serde_json::to_value(&hints).unwrap();
+    assert!(json.get("rejection").is_none());
+    assert!(json.get("root_ids").is_none());
+    assert!(json["worktrees"][0].get("identity").is_none());
+    let target = lab.target(0);
+    let item = target.join("debug/incremental/w-1");
+    fs::create_dir(&item).unwrap();
+    age(&target.join("debug/incremental"), 30);
+    let cfg = lab.cfg();
+    assert_eq!(lab.plan_for(&cfg, None, &target).action, Action::Trim);
+    let plan = lab.plan_for(&cfg, Some(&hints), &target);
+    assert!(
+        matches!(plan.action, Action::Nothing { ref reason } if reason == "hint busy"),
+        "missed busy alias under managed root"
+    );
+    fs::rename(worktree, lab.sb.root.join("saved")).unwrap();
+    fs::create_dir(&alias).unwrap();
+    assert!(
+        hints.find(&alias).is_none(),
+        "accepted replacement directory"
+    );
+}
+
+#[test]
+fn hints_match_case_variants_in_the_root_prefix() {
+    let lab = lab(1);
+    let root = lab.sb.root.join("wt");
+    let alias = lab.sb.root.join("WT/w0");
+    if !alias.try_exists().unwrap() {
+        return;
+    }
+    lab.build(0);
+    let worktree = &lab.worktrees[0];
+    let wire = lab.hints_wire(&root, &[(&alias, "busy")]);
+    let parsed = ferric::hints::parse(&wire.to_string(), "file");
+    assert!(parsed.is_ok(), "rejected root case alias: {parsed:?}");
+    let hints = parsed.unwrap();
+    let target = lab.target(0);
+    fs::create_dir(target.join("debug/incremental/w-1")).unwrap();
+    age(&target.join("debug/incremental"), 30);
+    let cfg = lab.cfg();
+    assert_eq!(lab.plan_for(&cfg, None, &target).action, Action::Trim);
+    let plan = lab.plan_for(&cfg, Some(&hints), &target);
+    assert!(matches!(plan.action, Action::Nothing { reason } if reason == "hint busy"));
+    let wire = lab.hints_wire(&root, &[(worktree, "surplus"), (&alias, "busy")]);
+    assert_eq!(
+        ferric::hints::parse(&wire.to_string(), "file").unwrap_err(),
+        "duplicate worktree entry"
+    );
+}
+
+#[test]
+fn cached_hints_only_veto_after_a_worktree_moves_outside_the_root() {
+    let mut lab = lab(1);
+    let worktree = &lab.worktrees[0];
+    let ids = ferric::target::ids(worktree).unwrap();
+    let surplus = lab.hints(&[(worktree, "surplus")]);
+    let busy = lab.hints(&[(worktree, "busy")]);
+    let outside = lab.sb.root.join("elsewhere");
+    fs::create_dir(&outside).unwrap();
+    let moved = outside.join("w0");
+    git(
+        &lab.main,
+        &[
+            "worktree",
+            "move",
+            worktree.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ferric::target::ids(&moved), Some(ids));
+    lab.worktrees[0] = moved;
+    lab.build(0);
+    let target = lab.target(0);
+    fs::create_dir(target.join("debug/incremental/w-1")).unwrap();
+    age(&target.join("debug/incremental"), 30);
+    let mut cfg = Config::default();
+    let plan = lab.plan_for(&cfg, Some(&surplus), &target);
+    assert!(
+        matches!(plan.action, Action::Nothing { .. }),
+        "cached surplus followed worktree outside root"
+    );
+    assert_eq!(unmanaged(&plan), "no-ownership-evidence");
+    assert!(surplus.find(&lab.worktrees[0]).is_none());
+    cfg.managed_roots.push(outside);
+    assert_eq!(lab.plan_for(&cfg, None, &target).action, Action::Trim);
+    let plan = lab.plan_for(&cfg, Some(&busy), &target);
+    assert!(
+        matches!(plan.action, Action::Nothing { .. }),
+        "lost busy veto after worktree move"
+    );
+    assert_eq!(unmanaged(&plan), "protective hint outside verified root");
+}
+
+#[test]
+fn hints_reject_duplicate_worktree_identities() {
+    let lab = lab(1);
+    let root = lab.sb.root.join("wt");
+    let worktree = &lab.worktrees[0];
+    let mut spellings = vec![
+        worktree.clone(),
+        PathBuf::from(format!("{}//w0/", root.display())),
+    ];
+    let alias = root.join("W0");
+    if alias.exists() {
+        spellings.push(alias);
+    }
+    for spelling in spellings {
+        for (first, second) in [
+            ("busy", "surplus"),
+            ("surplus", "busy"),
+            ("surplus", "surplus"),
+        ] {
+            let wire = lab.hints_wire(&root, &[(worktree, first), (&spelling, second)]);
+            let result = ferric::hints::parse(&wire.to_string(), "file");
+            assert_eq!(
+                result.err().as_deref(),
+                Some("duplicate worktree entry"),
+                "accepted duplicate worktree identity"
+            );
+        }
+    }
+}
+
+#[test]
+fn rejected_hints_preserve_protective_vetoes_under_managed_roots() {
+    let lab = lab(1);
+    lab.build(0);
+    let root = lab.sb.root.join("wt");
+    let worktree = &lab.worktrees[0];
+    let missing = root.join("missing");
+    let target = lab.target(0);
+    fs::create_dir(target.join("debug/incremental/w-1")).unwrap();
+    age(&target.join("debug/incremental"), 30);
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\ndelete_idle_days = 0\n",
+        root.display()
+    ));
+    let file = lab.sb.root.join("hints.json");
+    let delete = ["--target", target.to_str().unwrap(), "--delete"];
+    let plan = |args: &[&str]| {
+        let (code, report) = hints_json_args(&lab, "prune", Some(&file), args);
+        assert_eq!(code, 0, "{report}");
+        report["plans"][0].clone()
+    };
+    let mut wire = lab.hints_wire(&root, &[(worktree, "surplus"), (&missing, "busy")]);
+    fs::write(&file, wire.to_string()).unwrap();
+    assert_eq!(plan(&[])["action"]["kind"], "trim");
+    assert_eq!(plan(&delete)["action"]["kind"], "delete");
+    let cases: &[[(&Path, &str); 2]] = &[
+        [(worktree, "busy"), (&missing, "surplus")],
+        [(&missing, "busy"), (worktree, "failed")],
+        [(worktree, "surplus"), (worktree, "busy")],
+        [(worktree, "busy"), (worktree, "surplus")],
+        [(worktree, "live"), (worktree, "recyclable")],
+        [(worktree, "unknown"), (&missing, "surplus")],
+    ];
+    for rows in cases {
+        wire = lab.hints_wire(&root, rows);
+        fs::write(&file, wire.to_string()).unwrap();
+        let (code, report) = hints_json(&lab, "hints", Some(&file));
+        assert_eq!(code, 1, "{report}");
+        for args in [&[][..], &delete[..]] {
+            let row = plan(args);
+            assert_eq!(
+                row["action"]["kind"], "nothing",
+                "lost protective veto under managed root: {row}"
+            );
+            assert_eq!(
+                row["managed"]["unmanaged"],
+                "protective hint in rejected answer"
+            );
+        }
+    }
+    let (_, checks) = hints_json(&lab, "doctor", Some(&file));
+    assert!(checks.as_array().unwrap().iter().any(|row| {
+        row["name"] == "hints"
+            && row["status"] == "warn"
+            && row["detail"]
+                .as_str()
+                .unwrap()
+                .contains("invalid hints worktree")
+    }));
+    wire["complete"] = false.into();
+    fs::write(&file, wire.to_string()).unwrap();
+    assert_eq!(plan(&[])["action"]["kind"], "trim");
+    wire["complete"] = true.into();
+    wire["observed_at"] = 0.into();
+    fs::write(&file, wire.to_string()).unwrap();
+    assert_eq!(plan(&delete)["action"]["kind"], "delete");
+    lab.sb.config("");
+    let wire = lab.hints_wire(&root, &[(worktree, "surplus"), (&missing, "busy")]);
+    fs::write(&file, wire.to_string()).unwrap();
+    assert_eq!(plan(&[])["managed"]["unmanaged"], "no-ownership-evidence");
+}
+
+#[test]
+fn configured_hints_keep_raw_suffixes_after_tilde_expansion() {
+    let lab = lab(1);
+    let marker = fake_fleet(&lab);
+    write_hints(&lab, &lab.hints(&[(&lab.worktrees[0], "busy")]));
+    let load = |suffix: &str| {
+        lab.sb
+            .config(&format!("[hints]\nfile = \"~/hints.json{suffix}\"\n"));
+        let (code, report) = hints_json(&lab, "hints", None);
+        assert!(!marker.exists(), "configured file fell back to fleet");
+        if code != 0 {
+            assert!(
+                report["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hints file path")
+            );
+        }
+        code
+    };
+    assert_eq!(load(""), 0);
+    assert_eq!(load("/"), 1, "accepted configured trailing slash");
+    assert_eq!(load("/."), 1, "accepted configured trailing dot");
+    assert_eq!(load("/.."), 1);
+}
+
+#[test]
+fn hints_files_reject_links_and_special_files_without_fallback() {
+    use std::os::unix::fs::symlink;
+
+    let lab = lab(1);
+    let marker = fake_fleet(&lab);
+    let file = write_hints(&lab, &lab.hints(&[(&lab.worktrees[0], "surplus")]));
+    let linked = lab.sb.root.join("linked");
+    let parent = lab.sb.root.join("alias");
+    symlink(&file, &linked).unwrap();
+    symlink(&lab.sb.root, &parent).unwrap();
+    let fifo = lab.sb.root.join("fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    lab.sb
+        .config(&format!("[hints]\nfile = \"{}\"\n", linked.display()));
+    let (code, report) = hints_json(&lab, "hints", None);
+    assert!(!marker.exists(), "rejected file fell back to fleet");
+    assert_eq!(code, 1, "linked hints file accepted");
+    assert!(
+        report["error"]
+            .as_str()
+            .unwrap()
+            .contains("can't read hints file")
+    );
+    assert_eq!(
+        hints_json(&lab, "hints", Some(&parent.join("hints.json"))).0,
+        1
+    );
+    let (code, report) = hints_json(&lab, "hints", Some(&fifo));
+    assert_eq!(code, 1);
+    assert!(
+        report["error"].as_str().unwrap().contains("regular file"),
+        "special file reached parser: {report}"
+    );
+    assert_eq!(hints_json(&lab, "hints", Some(&lab.sb.root)).0, 1);
+    for suffix in ["/", "/.", "/.."] {
+        let mut raw = file.as_os_str().to_owned();
+        raw.push(suffix);
+        let (code, _) = hints_json(&lab, "hints", Some(Path::new(&raw)));
+        assert_eq!(code, 1, "accepted hints file suffix {suffix}");
+        assert!(!marker.exists(), "fell back to fleet for {suffix}");
+    }
+    let dotted = lab.sb.root.join("./hints.json");
+    assert_eq!(hints_json(&lab, "hints", Some(&dotted)).0, 1);
+    let hard = lab.sb.root.join("hard");
+    fs::hard_link(file, &hard).unwrap();
+    assert_eq!(hints_json(&lab, "hints", Some(&hard)).0, 0);
+    assert!(!marker.exists());
+}
+
+#[test]
+fn hints_files_reject_oversize_and_truncation_with_diagnostics() {
+    let lab = lab(1);
+    let marker = fake_fleet(&lab);
+    let file = write_hints(&lab, &lab.hints(&[(&lab.worktrees[0], "surplus")]));
+    let mut bytes = fs::read(&file).unwrap();
+    bytes.resize(4 * 1024 * 1024, b' ');
+    fs::write(&file, &bytes).unwrap();
+    assert_eq!(hints_json(&lab, "hints", Some(&file)).0, 0);
+    bytes.push(b' ');
+    fs::write(&file, bytes).unwrap();
+    let (code, report) = hints_json(&lab, "hints", Some(&file));
+    assert_eq!(code, 1, "accepted a valid prefix over the limit");
+    assert!(report["error"].as_str().unwrap().contains("4 MiB"));
+    let (_, checks) = hints_json(&lab, "doctor", Some(&file));
+    let check = checks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "hints")
+        .unwrap();
+    assert_eq!(check["status"], "warn");
+    assert_eq!(check["detail"], report["error"]);
+    for invalid in [b"{\"root\":".as_slice(), b"not JSON", b"\xff"] {
+        fs::write(&file, invalid).unwrap();
+        let (code, report) = hints_json(&lab, "hints", Some(&file));
+        assert_eq!(code, 1);
+        assert!(report["error"].is_string());
+    }
+    assert!(!marker.exists(), "invalid file fell back to fleet");
+}
+
+#[test]
+fn hints_provider_drains_both_streams_and_rejects_oversize() {
+    let lab = lab(1);
+    let marker = fake_fleet(&lab);
+    let file = write_hints(&lab, &lab.hints(&[(&lab.worktrees[0], "surplus")]));
+    let mut bytes = fs::read(file).unwrap();
+    bytes.resize(6 * 1024 * 1024, b' ');
+    fs::write(lab.sb.root.join("large"), bytes).unwrap();
+    let fleet = lab.sb.root.join("real/fleet");
+    fs::write(&fleet, "#!/bin/sh\ncat \"$HOME/hints.json\"\n").unwrap();
+    let (code, report) = hints_json(&lab, "hints", None);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["source"], "fleet");
+    for (stream, script) in [
+        ("output", "cat large"),
+        ("error", "cat large >&2; cat hints.json"),
+    ] {
+        fs::write(
+            &fleet,
+            format!("#!/bin/sh\nset -e\ncd \"$HOME\"\n{script}\necho done >> fleet-called\n"),
+        )
+        .unwrap();
+        let (code, report) = hints_json(&lab, "hints", None);
+        assert!(marker.exists(), "provider did not drain {stream}: {report}");
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(code, 1, "oversize provider {stream} accepted");
+        assert!(
+            report["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{stream}: hints exceed 4 MiB")),
+            "{report}"
+        );
+    }
 }
 
 #[test]
@@ -304,11 +787,14 @@ fn targets_ferric_does_not_manage_are_never_touched() {
 
     let mut cfg = lab.cfg();
     cfg.managed_roots.push(lab.sb.root.clone());
-    let everything_surplus = lab.hints(&[
-        (&lab.worktrees[0], "surplus"),
-        (&lab.worktrees[1], "surplus"),
-        (&lab.main, "surplus"),
-    ]);
+    let everything_surplus = lab.hints_under(
+        &lab.sb.root,
+        &[
+            (&lab.worktrees[0], "surplus"),
+            (&lab.worktrees[1], "surplus"),
+            (&lab.main, "surplus"),
+        ],
+    );
     let plans = prune::plan(&home, &cfg, Some(&everything_surplus), &Options::default());
     assert!(
         plans.iter().all(|p| p.target != stray),
@@ -1050,18 +1536,33 @@ fn whole_target_recovery_checks_the_worktree_when_an_aside_is_missing() {
     let lab = lab(1);
     lab.build(0);
     let (target, aside, pending) = whole_target_recovery_record(&lab);
+    let command = prune_command(&lab, "prune-out.json", "live", &["--apply"], &[]);
     let worktree = &lab.worktrees[0];
     let saved = lab.sb.root.join("saved-worktree");
     fs::rename(worktree, &saved).unwrap();
     let replacement = lab.sb.root.join("replacement-worktree");
     fs::create_dir(&replacement).unwrap();
     std::os::unix::fs::symlink(&replacement, worktree).unwrap();
-    let mut pruner = prune_cli(&lab, "live", &["--apply"], &[]);
+    let mut pruner = Supervised::spawn(command);
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let report = prune_out(&lab);
     assert!(saved.join(aside.file_name().unwrap()).is_dir(), "{report}");
     assert_eq!(pending_of(&lab, &target), Some(pending), "{report}");
-    assert!(report.contains("\"result\": \"skipped\""), "{report}");
+    let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+    let leftover = json["leftovers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["target"] == target.to_str().unwrap())
+        .expect("missing recovery outcome for target");
+    let outcome = &leftover["outcome"];
+    assert_eq!(outcome["result"], "skipped", "{report}");
+    assert!(
+        outcome["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.starts_with("its worktree can't be opened:")),
+        "wrong worktree recovery reason: {report}"
+    );
 }
 
 #[test]
@@ -1831,7 +2332,10 @@ fn nonstandard_targets_and_submodules_are_never_managed() {
 
     let mut cfg = lab.cfg();
     cfg.managed_roots.push(lab.sb.root.clone());
-    let hints = lab.hints(&[(&w, "surplus"), (&lab.main, "surplus"), (&sub, "surplus")]);
+    let hints = lab.hints_under(
+        &lab.sb.root,
+        &[(&w, "surplus"), (&lab.main, "surplus"), (&sub, "surplus")],
+    );
     let home = lab.sb.home();
     let plans = prune::plan(&home, &cfg, Some(&hints), &Options::default());
     for (t, expected) in [
@@ -8855,6 +9359,79 @@ fn the_tree_delete_stops_at_another_file_system() {
     assert!(
         image.mountpoint.join("sentinel").exists(),
         "the delete emptied a mounted file system"
+    );
+}
+
+#[test]
+fn duplicate_hints_after_planning_stop_apply() {
+    let lab = lab(1);
+    lab.build(0);
+    let root = lab.sb.root.join("wt");
+    lab.sb
+        .config(&format!("managed_roots = [\"{}\"]\n", root.display()));
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("prune.planned:{}", pauses.display());
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(reached(&pauses, "prune.planned"), "{}", prune_out(&lab));
+    let worktree = &lab.worktrees[0];
+    let wire = lab.hints_wire(&root, &[(worktree, "surplus"), (worktree, "busy")]);
+    fs::write(lab.sb.root.join("hints.json"), wire.to_string()).unwrap();
+    go(&pauses, "prune.planned");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    assert_eq!(report["plans"][0]["action"]["kind"], "delete");
+    let outcome = &report["results"][0]["outcome"];
+    assert_eq!(outcome["result"], "skipped");
+    assert_eq!(
+        outcome["reason"],
+        "unmanaged (protective hint in rejected answer)"
+    );
+    assert!(lab.target(0).join("debug").is_dir());
+}
+
+#[test]
+fn hints_rejected_after_planning_cannot_authorize_a_delete() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("prune.planned:{}", pauses.display());
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n",
+        lab.sb.root.join("wt").display()
+    ));
+    let mut pruner = prune_cli(
+        &lab,
+        "surplus",
+        &["--apply"],
+        &[("FERRIC_TEST_PAUSE", &spec)],
+    );
+    assert!(reached(&pauses, "prune.planned"), "{}", prune_out(&lab));
+    let file = lab.sb.root.join("hints.json");
+    fs::write(&file, b"{").unwrap();
+    go(&pauses, "prune.planned");
+    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+    let report: serde_json::Value = serde_json::from_str(&prune_out(&lab)).unwrap();
+    assert_eq!(report["plans"][0]["action"]["kind"], "delete");
+    assert_eq!(
+        report["results"][0]["outcome"]["reason"], "its ownership evidence changed since the plan",
+        "ignored rejected hints at apply"
+    );
+    assert!(target.join("debug").is_dir());
+    let (_, dry) = hints_json(&lab, "prune", Some(&file));
+    assert_eq!(dry["plans"][0]["managed"]["evidence"], "managed_roots");
+    lab.sb.config("");
+    let (_, dry) = hints_json(&lab, "prune", Some(&file));
+    assert_eq!(
+        dry["plans"][0]["managed"]["unmanaged"],
+        "no-ownership-evidence"
     );
 }
 

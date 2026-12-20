@@ -1,10 +1,12 @@
 //! Worktree lifecycle hints: from a file in fleet's `WorktreeHints` shape
 //! (`[hints] file` or `FERRIC_HINTS_FILE`, any harness can write it), else
 //! from `fleet wt hints --json`. Advisory: ferric
-//! revalidates before acting on them. See `README.md`, "Worktree hints".
+//! revalidates before acting on them. See `docs/targets.md`, "Worktree hints".
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -13,11 +15,14 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::config::Config;
+use crate::fsat::Dir;
 
 /// The file override variable.
 pub const FILE_ENV: &str = "FERRIC_HINTS_FILE";
 /// Hints older than this are stale (ms).
 pub const FRESH_MS: u64 = 10 * 60 * 1000;
+const FUTURE_SKEW_MS: u64 = 30_000;
+const MAX_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What a worktree is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -40,7 +45,9 @@ pub enum State {
 /// One worktree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Worktree {
-    /// Its checkout directory, canonicalized when it exists.
+    #[serde(skip)]
+    pub(crate) identity: (u64, u64),
+    /// Its absolute checkout directory under the hints root.
     pub path: PathBuf,
     /// Its state.
     pub state: State,
@@ -52,9 +59,19 @@ pub struct Worktree {
     pub recyclable_since_ms: Option<u64>,
 }
 
+impl Worktree {
+    fn protective(&self) -> bool {
+        !matches!(self.state, State::Surplus | State::Recyclable)
+    }
+}
+
 /// Normalized hints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hints {
+    #[serde(skip)]
+    root_ids: (u64, u64),
+    #[serde(skip)]
+    rejection: Option<String>,
     /// `fleet` or `file`.
     pub source: String,
     /// When the answer was taken (ms).
@@ -68,19 +85,40 @@ pub struct Hints {
 }
 
 impl Hints {
-    /// Not older than [`FRESH_MS`] at `now_ms`.
+    /// At most [`FRESH_MS`] old and no more than 30 seconds ahead.
     #[must_use]
     pub fn fresh(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.observed_at_ms) <= FRESH_MS
+            && self.observed_at_ms <= now_ms.saturating_add(FUTURE_SKEW_MS)
     }
 
-    /// The entry for `path` (canonical comparison).
+    /// The entry for the same directory still below the verified root.
     #[must_use]
-    pub fn find(&self, path: &std::path::Path) -> Option<&Worktree> {
-        let path = canonical_if_possible(path);
+    pub fn find(&self, path: &Path) -> Option<&Worktree> {
+        if self.rejection.is_some() {
+            return None;
+        }
+        let depth = self.roots.first()?.iter().count();
+        let identity = worktree_identity(self.root_ids, depth, path).ok()?;
+        self.worktrees.iter().find(|row| row.identity == identity)
+    }
+
+    pub(crate) fn fallback_veto(&self, identity: (u64, u64)) -> Option<&'static str> {
         self.worktrees
             .iter()
-            .find(|worktree| canonical_if_possible(&worktree.path) == path)
+            .find(|row| row.identity == identity && row.protective())?;
+        Some(if self.rejection.is_some() {
+            "protective hint in rejected answer"
+        } else {
+            "protective hint outside verified root"
+        })
+    }
+
+    fn accepted(self) -> Result<Self, String> {
+        match self.rejection {
+            Some(reason) => Err(reason),
+            None => Ok(self),
+        }
     }
 }
 
@@ -101,8 +139,11 @@ struct WireWorktree {
     recyclable_since: Option<i64>,
 }
 
-fn canonical_if_possible(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+fn has_dot_component(path: &Path) -> bool {
+    path.as_os_str()
+        .as_bytes()
+        .split(|byte| *byte == b'/')
+        .any(|part| part == b"." || part == b"..")
 }
 
 /// Parses fleet's `WorktreeHints` JSON (`{root, complete, observed_at,
@@ -111,19 +152,48 @@ fn canonical_if_possible(path: &Path) -> PathBuf {
 ///
 /// # Errors
 ///
-/// Malformed JSON or a missing required field, as a reason string.
+/// Malformed data, a future observation beyond the allowed clock skew,
+/// or a directory that cannot be verified without following links.
 pub fn parse(json: &str, source: &str) -> Result<Hints, String> {
+    parse_at(json, source, crate::events::now_ms())?.accepted()
+}
+
+fn parse_at(json: &str, source: &str, now_ms: u64) -> Result<Hints, String> {
     let wire: WireHints =
         serde_json::from_str(json).map_err(|error| format!("malformed hints JSON: {error}"))?;
     let observed_at_ms = non_negative_timestamp(wire.observed_at, "observed_at")?;
+    if observed_at_ms > now_ms.saturating_add(FUTURE_SKEW_MS) {
+        return Err("hints observed_at is more than 30 seconds in the future".to_owned());
+    }
+    if has_dot_component(&wire.root) {
+        return Err("invalid hints root: path contains . or ..".to_owned());
+    }
+    let root_ids = Dir::open(&wire.root)
+        .and_then(|root| root.self_stat())
+        .map_err(|error| format!("invalid hints root: {error}"))?
+        .ids;
+    let depth = wire.root.iter().count();
     let mut worktrees = Vec::with_capacity(wire.worktrees.len());
+    let mut seen = HashSet::new();
+    let mut rejection = None;
     for worktree in wire.worktrees {
         let recyclable_since_ms = worktree
             .recyclable_since
             .map(|timestamp| non_negative_timestamp(timestamp, "recyclable_since"))
             .transpose()?;
+        let identity = match worktree_identity(root_ids, depth, &worktree.path) {
+            Ok(identity) => identity,
+            Err(reason) => {
+                rejection.get_or_insert(reason);
+                continue;
+            }
+        };
+        if !seen.insert(identity) {
+            rejection.get_or_insert_with(|| "duplicate worktree entry".to_owned());
+        }
         worktrees.push(Worktree {
-            path: canonical_if_possible(&worktree.path),
+            identity,
+            path: worktree.path,
             state: parse_state(&worktree.state),
             project: worktree.project,
             id: worktree.id,
@@ -131,13 +201,45 @@ pub fn parse(json: &str, source: &str) -> Result<Hints, String> {
         });
     }
 
+    if rejection.is_some() {
+        worktrees.retain(Worktree::protective);
+    }
     Ok(Hints {
+        root_ids,
+        rejection,
         source: source.to_owned(),
         observed_at_ms,
         complete: wire.complete,
         roots: vec![wire.root],
         worktrees,
     })
+}
+
+fn worktree_identity(
+    root_ids: (u64, u64),
+    depth: usize,
+    path: &Path,
+) -> Result<(u64, u64), String> {
+    if !path.is_absolute() {
+        return Err("invalid hints worktree: path is not absolute".to_owned());
+    }
+    if has_dot_component(path) {
+        return Err("invalid hints worktree: path contains . or ..".to_owned());
+    }
+    let mut names = path.iter();
+    let prefix: PathBuf = names.by_ref().take(depth).collect();
+    let first = names.next().ok_or("hints worktree is not below its root")?;
+    let invalid = |error| format!("invalid hints worktree {}: {error}", path.display());
+    let ancestor = Dir::open(&prefix).map_err(invalid)?;
+    if ancestor.self_stat().map_err(invalid)?.ids != root_ids {
+        return Err("hints worktree is outside its root".to_owned());
+    }
+    ancestor
+        .child(first)
+        .and_then(|dir| names.try_fold(dir, |parent, name| parent.child(name)))
+        .and_then(|dir| dir.self_stat())
+        .map(|stat| stat.ids)
+        .map_err(invalid)
 }
 
 fn non_negative_timestamp(timestamp: i64, field: &str) -> Result<u64, String> {
@@ -156,14 +258,20 @@ fn parse_state(state: &str) -> State {
     }
 }
 
-/// Loads hints from the first provider that answers, or the reason there
-/// are none (no provider configured or found, malformed, timeout, `fleet`
-/// without `wt hints`).
+/// Loads the selected hints file, or asks fleet only if no file was selected.
 ///
 /// # Errors
 ///
 /// No hints, with the reason.
 pub fn load(cfg: &Config) -> Result<Hints, String> {
+    load_answer(cfg)?.accepted()
+}
+
+pub(crate) fn load_for_prune(cfg: &Config) -> Option<Hints> {
+    load_answer(cfg).ok()
+}
+
+fn load_answer(cfg: &Config) -> Result<Hints, String> {
     let file_override = std::env::var_os(FILE_ENV);
     let path = std::env::var_os("PATH");
     load_with(cfg, file_override.as_deref(), path.as_deref())
@@ -179,9 +287,9 @@ fn load_with(
         .map(PathBuf::from)
         .or_else(|| cfg.hints.file.clone());
     if let Some(file) = file {
-        let json = std::fs::read_to_string(&file)
+        let json = read_file(&file)
             .map_err(|error| format!("can't read hints file {}: {error}", file.display()))?;
-        return parse(&json, "file");
+        return parse_at(&json, "file", crate::events::now_ms());
     }
 
     if cfg.hints.fleet != Some(false)
@@ -191,6 +299,36 @@ fn load_with(
     }
 
     Err("no hints source: set FERRIC_HINTS_FILE or [hints] file, or install a fleet with `wt hints`".to_owned())
+}
+
+fn read_file(path: &Path) -> io::Result<String> {
+    if path.as_os_str().as_bytes().ends_with(b"/") || has_dot_component(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "hints file path contains . or .. or ends in /",
+        ));
+    }
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing hints file name",
+        ));
+    };
+    let file = Dir::open(parent)?.open_file(name, libc::O_RDONLY)?;
+    String::from_utf8(read_bounded(file)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn read_bounded(reader: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hints exceed 4 MiB",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn find_executable(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
@@ -275,7 +413,7 @@ fn load_fleet(fleet: &Path) -> Result<Hints, String> {
 
     let stdout = String::from_utf8(stdout)
         .map_err(|_| "fleet wt hints returned non-UTF-8 output".to_owned())?;
-    parse(&stdout, "fleet")
+    parse_at(&stdout, "fleet", crate::events::now_ms())
 }
 
 fn kill_and_wait(child: &mut crate::sig::ChildGroup) {
@@ -287,13 +425,87 @@ fn kill_and_wait(child: &mut crate::sig::ChildGroup) {
 }
 
 fn read_pipe<R: Read>(mut pipe: R) -> std::io::Result<Vec<u8>> {
-    let mut output = Vec::new();
-    pipe.read_to_end(&mut output)?;
-    Ok(output)
+    let output = read_bounded(&mut pipe);
+    let drained = io::copy(&mut pipe, &mut io::sink());
+    let bytes = output?;
+    drained?;
+    Ok(bytes)
 }
 
 fn join_pipe(reader: thread::JoinHandle<std::io::Result<Vec<u8>>>) -> std::io::Result<Vec<u8>> {
     reader
         .join()
         .unwrap_or_else(|_| Err(std::io::Error::other("fleet output reader panicked")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_read_stops_at_the_first_excess_byte() {
+        let limit = 4 * 1024 * 1024;
+        let mut reader = io::Cursor::new(vec![0; limit + 100]);
+        let error = read_bounded(&mut reader).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            reader.position(),
+            limit as u64 + 1,
+            "read past the sentinel"
+        );
+    }
+
+    #[test]
+    fn pipe_drain_preserves_the_bounded_read_error() {
+        struct BrokenTail {
+            attempted: bool,
+        }
+
+        impl Read for BrokenTail {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.attempted = true;
+                Err(io::Error::other("drain failed"))
+            }
+        }
+
+        let mut tail = BrokenTail { attempted: false };
+        let pipe = io::repeat(0).take(MAX_BYTES + 1).chain(&mut tail);
+        let error = read_pipe(pipe).unwrap_err();
+        assert!(tail.attempted, "pipe was not drained");
+        assert_eq!(
+            error.to_string(),
+            "hints exceed 4 MiB",
+            "lost the first error"
+        );
+    }
+
+    #[test]
+    fn parser_checks_clock_skew_and_wire_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let worktree = root.join("checkout");
+        std::fs::create_dir(&worktree).unwrap();
+        let now = 1_000_000_u64;
+        let mut wire = serde_json::json!({
+            "root": root, "complete": true, "observed_at": now + 30_000,
+            "worktrees": [{"path": worktree, "state": "surplus"}],
+        });
+        parse_at(&wire.to_string(), "file", now)
+            .unwrap()
+            .accepted()
+            .unwrap();
+        wire["observed_at"] = (now + 30_001).into();
+        assert!(
+            parse_at(&wire.to_string(), "file", now).is_err(),
+            "accepted one excess millisecond"
+        );
+        for invalid in [serde_json::json!(-1), serde_json::json!(u64::MAX)] {
+            wire["observed_at"] = invalid.clone();
+            assert!(parse_at(&wire.to_string(), "file", u64::MAX).is_err());
+            wire["observed_at"] = now.into();
+            wire["worktrees"][0]["recyclable_since"] = invalid;
+            assert!(parse_at(&wire.to_string(), "file", now).is_err());
+            wire["worktrees"][0]["recyclable_since"] = serde_json::Value::Null;
+        }
+    }
 }
