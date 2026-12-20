@@ -1018,20 +1018,29 @@ fn delivery_error_event(
 ) -> (&'static str, serde_json::Value) {
     use crate::procinfo::Status;
 
-    let (event, status) = match status {
+    let (event, status_name) = match status {
         Status::Gone => ("signal.delivery_transient", "gone"),
         Status::Mismatch => ("signal.delivery_transient", "mismatch"),
         Status::Zombie => ("signal.delivery_transient", "zombie"),
         Status::Running => ("signal.delivery_failed", "running"),
         Status::Error(_) => ("signal.delivery_failed", "error"),
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "signal": sig,
         "target_pid": target_pid,
         "target_start": target_start,
         "error": error,
-        "status": status,
+        "status": status_name,
     });
+    if let Status::Error(reason) = status {
+        let mut detail = reason.to_string();
+        let mut end = detail.len().min(256);
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        detail.truncate(end);
+        payload["status_error"] = serde_json::Value::String(detail);
+    }
     (event, payload)
 }
 
