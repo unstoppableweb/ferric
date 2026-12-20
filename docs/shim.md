@@ -299,6 +299,36 @@ A cancel comes from a signal to the shim (`kill`), terminal Ctrl-C, terminal Ctr
 
 After the signal pass, ferric scans the tree again until it is stable, for at most 500 ms. After the child exits, ferric allows 1 s for the remaining processes. A final scan reports survivors to stderr and as `signal.survivors`. The contract is signal delivery, not termination. A process can ignore a signal and keep running. ferric reports it.
 
+#### Signal delivery events
+
+During a tree delivery pass, ferric checks each descendant whose signal
+delivery returned an error and logs the result in `events.jsonl`. The
+`status` describes that later check, not necessarily the cause of the
+delivery error:
+
+- `signal.delivery_transient`: the target is `gone`, the PID now belongs
+  to another process (`mismatch`), or the target is a `zombie`.
+- `signal.delivery_failed`: the target is still `running` or the check
+  failed (`error`). Only `error` can include `status_error`, the check's
+  diagnostic limited to 256 UTF-8 bytes.
+
+Both events keep the signal number (`signal`) and original delivery
+`error`. `pid` identifies the emitting shim, not the target. Use
+`target_pid` with `target_start` to identify the target on that host
+(within one boot on Linux). The start value is in microseconds since
+the Unix epoch on macOS and clock ticks since boot on Linux. It is not
+a portable timestamp.
+
+Each failed attempt adds one synchronous status lookup under the shim's
+lifecycle lock (`LIFE`). Results are not cached, so retries add latency.
+Timed rounds, the backstop and the retirement grace period can retry
+delivery, so these are best-effort records of tree delivery calls that
+returned an error, not distinct processes or a complete count (for
+example, a target that is already gone before the send emits no event,
+and failed appends are ignored). Splitting out transient events can
+lower `signal.delivery_failed` counts. Sum both kinds for comparison
+with older logs.
+
 #### Terminal signals
 
 The terminal sends Ctrl-C and Ctrl-Backslash to the shim's whole process group. ferric forwards those signals only to build processes outside the group. Each process gets the signal once.
