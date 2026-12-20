@@ -46,7 +46,7 @@ pub enum State {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Worktree {
     #[serde(skip)]
-    identity: (u64, u64),
+    pub(crate) identity: (u64, u64),
     /// Its absolute checkout directory under the hints root.
     pub path: PathBuf,
     /// Its state.
@@ -59,9 +59,17 @@ pub struct Worktree {
     pub recyclable_since_ms: Option<u64>,
 }
 
+impl Worktree {
+    fn protective(&self) -> bool {
+        !matches!(self.state, State::Surplus | State::Recyclable)
+    }
+}
+
 /// Normalized hints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hints {
+    #[serde(skip)]
+    root_ids: (u64, u64),
     #[serde(skip)]
     rejection: Option<String>,
     /// `fleet` or `file`.
@@ -84,25 +92,26 @@ impl Hints {
             && self.observed_at_ms <= now_ms.saturating_add(FUTURE_SKEW_MS)
     }
 
-    /// The entry for the same directory, opened without following links.
+    /// The entry for the same directory still below the verified root.
     #[must_use]
     pub fn find(&self, path: &Path) -> Option<&Worktree> {
-        if has_dot_component(path) {
-            return None;
-        }
-        let identity = Dir::open(path).ok()?.self_stat().ok()?.ids;
-        self.by_identity(identity)
-    }
-
-    pub(crate) fn by_identity(&self, identity: (u64, u64)) -> Option<&Worktree> {
         if self.rejection.is_some() {
             return None;
         }
+        let depth = self.roots.first()?.iter().count();
+        let identity = worktree_identity(self.root_ids, depth, path).ok()?;
         self.worktrees.iter().find(|row| row.identity == identity)
     }
 
-    pub(crate) fn vetoes_fallback(&self, identity: (u64, u64)) -> bool {
-        self.rejection.is_some() && self.worktrees.iter().any(|row| row.identity == identity)
+    pub(crate) fn fallback_veto(&self, identity: (u64, u64)) -> Option<&'static str> {
+        self.worktrees
+            .iter()
+            .find(|row| row.identity == identity && row.protective())?;
+        Some(if self.rejection.is_some() {
+            "protective hint in rejected answer"
+        } else {
+            "protective hint outside verified root"
+        })
     }
 
     fn accepted(self) -> Result<Self, String> {
@@ -159,7 +168,11 @@ fn parse_at(json: &str, source: &str, now_ms: u64) -> Result<Hints, String> {
     if has_dot_component(&wire.root) {
         return Err("invalid hints root: path contains . or ..".to_owned());
     }
-    let root = Dir::open(&wire.root).map_err(|error| format!("invalid hints root: {error}"))?;
+    let root_ids = Dir::open(&wire.root)
+        .and_then(|root| root.self_stat())
+        .map_err(|error| format!("invalid hints root: {error}"))?
+        .ids;
+    let depth = wire.root.iter().count();
     let mut worktrees = Vec::with_capacity(wire.worktrees.len());
     let mut seen = HashSet::new();
     let mut rejection = None;
@@ -168,7 +181,7 @@ fn parse_at(json: &str, source: &str, now_ms: u64) -> Result<Hints, String> {
             .recyclable_since
             .map(|timestamp| non_negative_timestamp(timestamp, "recyclable_since"))
             .transpose()?;
-        let identity = match worktree_identity(&root, &wire.root, &worktree.path) {
+        let identity = match worktree_identity(root_ids, depth, &worktree.path) {
             Ok(identity) => identity,
             Err(reason) => {
                 rejection.get_or_insert(reason);
@@ -189,9 +202,10 @@ fn parse_at(json: &str, source: &str, now_ms: u64) -> Result<Hints, String> {
     }
 
     if rejection.is_some() {
-        worktrees.retain(|row| !matches!(row.state, State::Surplus | State::Recyclable));
+        worktrees.retain(Worktree::protective);
     }
     Ok(Hints {
+        root_ids,
         rejection,
         source: source.to_owned(),
         observed_at_ms,
@@ -201,20 +215,31 @@ fn parse_at(json: &str, source: &str, now_ms: u64) -> Result<Hints, String> {
     })
 }
 
-fn worktree_identity(root: &Dir, base: &Path, path: &Path) -> Result<(u64, u64), String> {
+fn worktree_identity(
+    root_ids: (u64, u64),
+    depth: usize,
+    path: &Path,
+) -> Result<(u64, u64), String> {
+    if !path.is_absolute() {
+        return Err("invalid hints worktree: path is not absolute".to_owned());
+    }
     if has_dot_component(path) {
         return Err("invalid hints worktree: path contains . or ..".to_owned());
     }
-    let relative = path
-        .strip_prefix(base)
-        .map_err(|_| "hints worktree is outside its root")?;
-    let mut names = relative.iter();
-    let first = names.next().ok_or("hints worktree equals its root")?;
-    root.child(first)
+    let mut names = path.iter();
+    let prefix: PathBuf = names.by_ref().take(depth).collect();
+    let first = names.next().ok_or("hints worktree is not below its root")?;
+    let invalid = |error| format!("invalid hints worktree {}: {error}", path.display());
+    let ancestor = Dir::open(&prefix).map_err(invalid)?;
+    if ancestor.self_stat().map_err(invalid)?.ids != root_ids {
+        return Err("hints worktree is outside its root".to_owned());
+    }
+    ancestor
+        .child(first)
         .and_then(|dir| names.try_fold(dir, |parent, name| parent.child(name)))
         .and_then(|dir| dir.self_stat())
         .map(|stat| stat.ids)
-        .map_err(|error| format!("invalid hints worktree {}: {error}", path.display()))
+        .map_err(invalid)
 }
 
 fn non_negative_timestamp(timestamp: i64, field: &str) -> Result<u64, String> {

@@ -638,15 +638,16 @@ fn managed(
     }
     // 5. Ownership evidence.
     let current = hints.filter(|h| h.complete && h.fresh(now_ms()));
-    let evidence = if let Some(listed) = current.and_then(|answer| answer.by_identity(worktree_ids))
+    let evidence = if let Some(listed) = current.and_then(|answer| answer.find(&w))
+        && listed.identity == worktree_ids
     {
         Evidence::Hints(listed.state)
     } else if cfg.managed_roots.iter().any(|root| {
         let root = root.canonicalize().unwrap_or_else(|_| root.clone());
         w.starts_with(&root)
     }) {
-        if current.is_some_and(|answer| answer.vetoes_fallback(worktree_ids)) {
-            return Err("protective hint in rejected answer".to_owned());
+        if let Some(reason) = current.and_then(|answer| answer.fallback_veto(worktree_ids)) {
+            return Err(reason.to_owned());
         }
         Evidence::ManagedRoots
     } else {

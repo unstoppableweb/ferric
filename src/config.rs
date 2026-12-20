@@ -2,6 +2,8 @@
 //! environment overrides. Pool capacities are not here: they live in
 //! `slots/<pool>/capacity`, so every process agrees on them.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -316,7 +318,14 @@ impl Config {
             .iter()
             .map(|p| expand_tilde(p))
             .collect();
-        cfg.hints.file = cfg.hints.file.as_deref().map(expand_tilde);
+        if let Some(file) = &mut cfg.hints.file
+            && let Some(suffix) = file.as_os_str().as_bytes().strip_prefix(b"~/")
+            && let Some(mut home) = std::env::var_os("HOME").filter(|value| !value.is_empty())
+        {
+            home.push("/");
+            home.push(OsStr::from_bytes(suffix));
+            *file = home.into();
+        }
         Ok(cfg)
     }
 }

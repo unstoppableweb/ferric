@@ -393,6 +393,7 @@ fn hints_match_worktrees_by_opened_identity() {
     assert_eq!(row.state, ferric::hints::State::Busy);
     let json = serde_json::to_value(&hints).unwrap();
     assert!(json.get("rejection").is_none());
+    assert!(json.get("root_ids").is_none());
     assert!(json["worktrees"][0].get("identity").is_none());
     let target = lab.target(0);
     let item = target.join("debug/incremental/w-1");
@@ -411,6 +412,77 @@ fn hints_match_worktrees_by_opened_identity() {
         hints.find(&alias).is_none(),
         "accepted replacement directory"
     );
+}
+
+#[test]
+fn hints_match_case_variants_in_the_root_prefix() {
+    let lab = lab(1);
+    let root = lab.sb.root.join("wt");
+    let alias = lab.sb.root.join("WT/w0");
+    if !alias.try_exists().unwrap() {
+        return;
+    }
+    lab.build(0);
+    let worktree = &lab.worktrees[0];
+    let wire = lab.hints_wire(&root, &[(&alias, "busy")]);
+    let parsed = ferric::hints::parse(&wire.to_string(), "file");
+    assert!(parsed.is_ok(), "rejected root case alias: {parsed:?}");
+    let hints = parsed.unwrap();
+    let target = lab.target(0);
+    fs::create_dir(target.join("debug/incremental/w-1")).unwrap();
+    age(&target.join("debug/incremental"), 30);
+    let cfg = lab.cfg();
+    assert_eq!(lab.plan_for(&cfg, None, &target).action, Action::Trim);
+    let plan = lab.plan_for(&cfg, Some(&hints), &target);
+    assert!(matches!(plan.action, Action::Nothing { reason } if reason == "hint busy"));
+    let wire = lab.hints_wire(&root, &[(worktree, "surplus"), (&alias, "busy")]);
+    assert_eq!(
+        ferric::hints::parse(&wire.to_string(), "file").unwrap_err(),
+        "duplicate worktree entry"
+    );
+}
+
+#[test]
+fn cached_hints_only_veto_after_a_worktree_moves_outside_the_root() {
+    let mut lab = lab(1);
+    let worktree = &lab.worktrees[0];
+    let ids = ferric::target::ids(worktree).unwrap();
+    let surplus = lab.hints(&[(worktree, "surplus")]);
+    let busy = lab.hints(&[(worktree, "busy")]);
+    let outside = lab.sb.root.join("elsewhere");
+    fs::create_dir(&outside).unwrap();
+    let moved = outside.join("w0");
+    git(
+        &lab.main,
+        &[
+            "worktree",
+            "move",
+            worktree.to_str().unwrap(),
+            moved.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(ferric::target::ids(&moved), Some(ids));
+    lab.worktrees[0] = moved;
+    lab.build(0);
+    let target = lab.target(0);
+    fs::create_dir(target.join("debug/incremental/w-1")).unwrap();
+    age(&target.join("debug/incremental"), 30);
+    let mut cfg = Config::default();
+    let plan = lab.plan_for(&cfg, Some(&surplus), &target);
+    assert!(
+        matches!(plan.action, Action::Nothing { .. }),
+        "cached surplus followed worktree outside root"
+    );
+    assert_eq!(unmanaged(&plan), "no-ownership-evidence");
+    assert!(surplus.find(&lab.worktrees[0]).is_none());
+    cfg.managed_roots.push(outside);
+    assert_eq!(lab.plan_for(&cfg, None, &target).action, Action::Trim);
+    let plan = lab.plan_for(&cfg, Some(&busy), &target);
+    assert!(
+        matches!(plan.action, Action::Nothing { .. }),
+        "lost busy veto after worktree move"
+    );
+    assert_eq!(unmanaged(&plan), "protective hint outside verified root");
 }
 
 #[test]
@@ -513,6 +585,32 @@ fn rejected_hints_preserve_protective_vetoes_under_managed_roots() {
     let wire = lab.hints_wire(&root, &[(worktree, "surplus"), (&missing, "busy")]);
     fs::write(&file, wire.to_string()).unwrap();
     assert_eq!(plan(&[])["managed"]["unmanaged"], "no-ownership-evidence");
+}
+
+#[test]
+fn configured_hints_keep_raw_suffixes_after_tilde_expansion() {
+    let lab = lab(1);
+    let marker = fake_fleet(&lab);
+    write_hints(&lab, &lab.hints(&[(&lab.worktrees[0], "busy")]));
+    let load = |suffix: &str| {
+        lab.sb
+            .config(&format!("[hints]\nfile = \"~/hints.json{suffix}\"\n"));
+        let (code, report) = hints_json(&lab, "hints", None);
+        assert!(!marker.exists(), "configured file fell back to fleet");
+        if code != 0 {
+            assert!(
+                report["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hints file path")
+            );
+        }
+        code
+    };
+    assert_eq!(load(""), 0);
+    assert_eq!(load("/"), 1, "accepted configured trailing slash");
+    assert_eq!(load("/."), 1, "accepted configured trailing dot");
+    assert_eq!(load("/.."), 1);
 }
 
 #[test]
