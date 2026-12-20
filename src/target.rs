@@ -330,7 +330,9 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     Ok(Checked {
         id,
         registration_absent,
-        standard: layout.target == layout.workspace.join("target") && !raw_is_symlink(&layout.raw),
+        standard: layout.verified
+            && layout.target == layout.workspace.join("target")
+            && !raw_is_symlink(&layout.raw),
         main_worktree,
         linked_worktree,
         repo,
@@ -456,6 +458,7 @@ fn bump_use_stamp(home: &Home, id: &str) -> io::Result<()> {
 }
 
 /// Write the marker if absent and publish the registry entry atomically.
+/// For a guessed target, only count a possible use of an existing registration.
 /// If the first lookup finds no entry, use create-only mode for every retry.
 /// If cargo must create and tag the target first, defer the write and keep
 /// the mode for the call after the build.
@@ -474,6 +477,28 @@ pub fn record(
     mode: RecordMode,
 ) -> io::Result<Record> {
     let _writer = crate::lease::registry_write(home, &checked.id)?;
+    let is_dir = layout.target.is_dir();
+    let existing_marker = if is_dir {
+        read_marker(&layout.target)?
+    } else {
+        None
+    };
+    if let Some(marker) = &existing_marker
+        && marker.target != layout.target
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("marker names {}: moved or copied", marker.target.display()),
+        ));
+    }
+    if !layout.verified {
+        match stored(home, &checked.id)? {
+            Stored::Absent => {}
+            Stored::Entry(..) => bump_use_stamp(home, &checked.id)?,
+            Stored::Unreadable(why) => return keep_unreadable(home, &checked.id, why),
+        }
+        return Ok(Record::Kept);
+    }
     let mut mode = if checked.registration_absent && matches!(mode, RecordMode::AllowUpdate) {
         RecordMode::CreateOnly
     } else {
@@ -481,7 +506,7 @@ pub fn record(
     };
     let targets = home.targets_dir();
     let registry = targets.join(format!("{}.json", checked.id));
-    if !layout.target.is_dir() {
+    if !is_dir {
         return match stored(home, &checked.id)? {
             Stored::Absent if matches!(mode, RecordMode::CreateOnly) => Ok(Record::Deferred(mode)),
             Stored::Absent => Ok(Record::Kept),
@@ -503,15 +528,6 @@ pub fn record(
         };
     }
 
-    let existing_marker = read_marker(&layout.target)?;
-    if let Some(marker) = &existing_marker
-        && marker.target != layout.target
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("marker names {}: moved or copied", marker.target.display()),
-        ));
-    }
     if existing_marker.is_none() {
         let marker = Marker {
             schema: 1,

@@ -27,6 +27,7 @@ use ferric::slots;
 /// `SLEEP`, and, when `GO` is set, waits for that file before it ends (a
 /// barrier: the test checks what the build holds while it surely runs).
 const CARGO: &str = r#"if case " $* " in *" metadata "*) true ;; *) false ;; esac; then
+  if [ -n "$FAIL_METADATA" ]; then exit 1; fi
   BD="${CARGO_BUILD_BUILD_DIR:-${CARGO_TARGET_DIR:-$PWD/target}}"; case "$BD" in /*) ;; *) BD="$PWD/$BD" ;; esac
   echo "{\"workspace_root\":\"$PWD\",\"target_directory\":\"${CARGO_TARGET_DIR:-$PWD/target}\",\"build_directory\":\"$BD\"}"; exit 0
 fi
@@ -242,6 +243,32 @@ fn a_first_build_is_the_prewarm_and_holds_cold_and_seed_throughout() {
             .iter()
             .any(|o| o.contains("no_eligible_donor"))
     );
+}
+
+#[test]
+fn unverified_fallback_holds_cold_and_the_lease_without_seeding() {
+    let repo = repo(1, "");
+    let go = repo.sb.root.join("go");
+    let mut run = repo.build(0, &[("FAIL_METADATA", "1"), ("GO", go.to_str().unwrap())]);
+    assert!(wait_until(Duration::from_secs(60), || !repo
+        .sb
+        .log_lines()
+        .is_empty()));
+    let cold = repo.held(Pool::Cold);
+    let seed = repo.held(Pool::Seed);
+    let target = repo.target(0);
+    let id = ferric::target::target_id(&target);
+    let lease = ferric::lease::probe_id(&repo.sb.home(), &id).0;
+    fs::write(go, "").unwrap();
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert_eq!(cold, 1);
+    assert_eq!(seed, 0, "a guess must not take a seed slot");
+    assert_eq!(lease, ferric::lease::ProbeState::Busy);
+    assert!(repo.outcomes().is_empty());
+    assert!(target.is_dir());
+    assert!(!target.join(ferric::target::MARKER).exists());
+    let record = repo.sb.home().targets_dir().join(format!("{id}.json"));
+    assert!(!record.exists());
 }
 
 #[test]

@@ -562,6 +562,7 @@ pub fn run_with(
             seed_target = None;
             if let (true, Some((layout, checked)), Some(dir)) =
                 (kache_on, &checked_target, class_dir.as_deref())
+                && layout.verified
                 && dir == layout.target
                 && seed::lane(&layout.target) == "build"
                 && !layout::built(&layout.target)
@@ -808,7 +809,9 @@ pub fn run_with(
             }
             if let Some((layout, checked)) = &checked_target {
                 report.target = Some(layout.target.clone());
-                if let Some(old) = &checked.taken_over {
+                if layout.verified
+                    && let Some(old) = &checked.taken_over
+                {
                     say(format_args!(
                         "taking over target {}: its registered worktree {} is gone or no longer owns it",
                         layout.target.display(),
@@ -1823,7 +1826,17 @@ fn check_target(
         }
         layout::Resolved::Target(found) => match target::check(home, &found) {
             Ok(checked) => {
-                if report && !checked.standard {
+                if report && !found.verified {
+                    say(format_args!(
+                        "cannot verify the target directory; checking {} without marking or registering it",
+                        found.target.display()
+                    ));
+                    events::emit(
+                        home,
+                        "target.unverified",
+                        serde_json::json!({ "target": found.target.display().to_string() }),
+                    );
+                } else if report && !checked.standard {
                     say(format_args!(
                         "target {} is not the workspace target {}/target",
                         found.target.display(),

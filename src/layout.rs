@@ -134,7 +134,7 @@ fn option_assignment<'a>(argument: &'a OsStr, name: &str) -> Option<&'a OsStr> {
 /// What phase 02's authoritative resolution found for a heavy command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {
-    /// A target ferric checks and records.
+    /// A target ferric always checks but records only when verified.
     Target(TargetLayout),
     /// Not managed: run with a `build` slot only, never refused. The reason
     /// is for event `target.passthrough`: `"no-workspace"`, `"no-git"`,
@@ -148,8 +148,10 @@ pub enum Resolved {
 /// A resolved target and where it lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetLayout {
-    /// The path cargo will use, as given or as metadata reported it
-    /// (absolute, not canonicalized), for the symlink check.
+    /// Whether the target comes from the invocation, environment or metadata
+    /// rather than a guess at the workspace default.
+    pub verified: bool,
+    /// The candidate path (absolute, not canonicalized), for the symlink check.
     pub raw: PathBuf,
     /// `raw` canonicalized; if it doesn't exist yet, its nearest existing
     /// ancestor canonicalized with the rest joined on.
@@ -294,7 +296,7 @@ pub fn resolve_target(
             )
         }
     };
-    finish(raw, workspace, build_dir)
+    finish(raw, workspace, build_dir, true)
 }
 
 /// Where a pass-through build writes, as far as the command line and the
@@ -351,7 +353,12 @@ pub fn passthrough_outputs(
 }
 
 /// Canonical workspace, worktree and target for a resolved `raw` target.
-fn finish(raw: PathBuf, workspace: PathBuf, build_dir: Option<PathBuf>) -> Resolved {
+fn finish(
+    raw: PathBuf,
+    workspace: PathBuf,
+    build_dir: Option<PathBuf>,
+    verified: bool,
+) -> Resolved {
     // Normalize trailing separators and `.` components, so `W/target/` is
     // checked as `W/target` (a trailing slash would make lstat follow a
     // symlinked target).
@@ -382,6 +389,7 @@ fn finish(raw: PathBuf, workspace: PathBuf, build_dir: Option<PathBuf>) -> Resol
         }
     };
     Resolved::Target(TargetLayout {
+        verified,
         raw,
         target,
         workspace,
@@ -406,16 +414,16 @@ fn metadata_failure(
     let Some(workspace) = walkup.workspace.clone() else {
         return Resolved::PassThrough("no-workspace");
     };
-    let raw = env("CARGO_TARGET_DIR")
-        .or_else(|| env("CARGO_BUILD_TARGET_DIR"))
-        .map(|t| join_to_cwd(invocation, PathBuf::from(t)))
-        .unwrap_or_else(|| workspace.join("target"));
+    let (raw, verified) = match env("CARGO_TARGET_DIR").or_else(|| env("CARGO_BUILD_TARGET_DIR")) {
+        Some(dir) => (join_to_cwd(invocation, PathBuf::from(dir)), true),
+        None => (workspace.join("target"), false),
+    };
     // A path template (`{...}` anywhere in it) is cargo's to expand: not
     // known here.
     let build_dir = env("CARGO_BUILD_BUILD_DIR")
         .filter(|d| !d.to_string_lossy().contains('{'))
         .map(|d| join_to_cwd(invocation, PathBuf::from(d)));
-    finish(raw, workspace, build_dir)
+    finish(raw, workspace, build_dir, verified)
 }
 
 fn cargo_metadata(
@@ -740,7 +748,8 @@ fn missing_paths_use_the_same_bytes_for_builds_and_probes() {
     let expected = root.join("missing/build");
     let resolved = canonicalize_with_missing(&raw).unwrap();
     assert_eq!(resolved.as_os_str(), expected.as_os_str());
-    let Resolved::Target(layout) = finish(root.join("target"), root.clone(), Some(raw.clone()))
+    let Resolved::Target(layout) =
+        finish(root.join("target"), root.clone(), Some(raw.clone()), true)
     else {
         panic!("resolve separate build directory");
     };
