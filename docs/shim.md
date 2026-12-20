@@ -215,9 +215,10 @@ Under the exclusive ledger, normal cleanup removes stale temporary files
 in the pool root and `nest/`. It leaves files it cannot verify or open
 for reading and writing (for example, mode `0444` for a normal user).
 
-Cleanup skips `waiting/` in both slot pools and the space queue. A waiter
-can exit before it publishes its file. An unlocked file alone does not
-prove abandonment: a live waiter creates the file before it locks it.
+Automatic cleanup leaves abandoned waiter temporary files in `waiting/`
+in both slot pools and the space queue. A waiter can exit before it
+publishes its file. An unlocked file alone does not prove abandonment:
+a live waiter creates the file before it locks it.
 Stop all writers and prevent new ones from starting. Verify that the
 exact `waiting/.tmp.<pid>.<16 lowercase hex digits>` entry is an abandoned
 regular file with one link, owned by you in a directory you control.
