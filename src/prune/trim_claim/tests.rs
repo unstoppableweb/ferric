@@ -58,6 +58,7 @@ fn claimed_entry(worktree: &Path) -> Entry {
         pending: Some(Pending::Claiming {
             previous: Box::new(previous),
             claims: vec![claim],
+            trim_verified: None,
         }),
     }
 }
@@ -275,7 +276,10 @@ fn claim_names_must_match_the_recorded_layout() {
 fn a_matched_trim_item_rejects_a_traversal_component() {
     let (_temp, mut entry, claim) = fixture();
     let parent = entry.target.join("debug/../debug/incremental");
-    let Some(Pending::Claiming { previous, claims }) = &mut entry.pending else {
+    let Some(Pending::Claiming {
+        previous, claims, ..
+    }) = &mut entry.pending
+    else {
         unreachable!()
     };
     let Pending::Trimming { items, .. } = previous.as_mut() else {

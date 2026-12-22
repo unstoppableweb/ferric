@@ -119,7 +119,10 @@ fn bind_claims<'a>(
     pending: &'a Pending,
     work: &mut Work,
 ) -> Result<(TrimClaimVersion, Vec<BoundClaim<'a>>), Hold> {
-    let Pending::Claiming { previous, claims } = pending else {
+    let Pending::Claiming {
+        previous, claims, ..
+    } = pending
+    else {
         return Err(Hold::BadRecord);
     };
     let Pending::Trimming { items, ids } = previous.as_ref() else {
