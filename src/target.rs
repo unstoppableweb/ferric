@@ -150,7 +150,13 @@ pub enum Pending {
         previous: Box<Pending>,
         /// Both locations and the identities checked by the pass.
         claims: Vec<RemovalClaim>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        /// Covers only `claims`, not every item in `previous`. Without proof,
+        /// recovery holds surviving copies, including those with invalid proof.
+        #[serde(
+            default,
+            deserialize_with = "read_trim_verification",
+            skip_serializing_if = "Option::is_none"
+        )]
         trim_verified: Option<TrimVerification>,
     },
     /// An in-use aside copy couldn't be renamed back, because `T` exists
@@ -161,12 +167,24 @@ pub enum Pending {
     },
 }
 
+/// Identities at verification of the claimed trim copies. The proof can
+/// be visible before the registry directory sync makes it durable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrimVerification {
     pub target_id: String,
     pub root_ids: (u64, u64),
     pub reg_id: Option<String>,
+}
+
+fn read_trim_verification<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TrimVerification>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if value.get("reg_id").is_none() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// The recorded locations and identities of one removal claim.
@@ -1095,8 +1113,8 @@ pub struct WriteFailed {
 
 /// Writes `new` as the entry at `path` (the entry `old` is what the registry
 /// holds now), and on ANY error reads the registry back and says what it
-/// holds: absent, unreadable, old or new. `label` names the write in a
-/// trim's record model (`W1` to `W4`); the contract tests fail it by that
+/// holds: absent, unreadable, old or new. `label` names the write (`W1`
+/// to `W4`, `claim` or `trim-verified`). The contract tests fail it by
 /// name, before the registry rename (`record-<label>-before`) or after it,
 /// at the directory sync (`record-<label>-after`), in debug builds only.
 pub(crate) fn write_observed(

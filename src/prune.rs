@@ -5475,14 +5475,15 @@ fn finish_trim_claim(
     let mut intent = before.clone();
     intent.pending = Some(record.clone());
     let expected = serde_json::to_vec(&intent).map_err(|_| changed())?;
-    if before.id != target::target_id(&before.target)
-        || target::read_registry(home, &before.id).as_deref() != Some(expected.as_slice())
-    {
+    if target::read_registry(home, &before.id).as_deref() != Some(expected.as_slice()) {
         return Err(changed());
     }
-    let ids = (before.dev, before.ino);
-    if root_ids != Some(ids) || cargo_lock_root(&before.target, root_ids).is_err() {
+    if cargo_lock_root(&before.target, root_ids).is_err() {
         return Err(ClaimVerifyErr::Record("the trim target changed".to_owned()));
+    }
+    let ids = (before.dev, before.ino);
+    if before.id != target::target_id(&before.target) || root_ids != Some(ids) {
+        return Ok(());
     }
     let mut verified = intent.clone();
     let Some(Pending::Claiming {
