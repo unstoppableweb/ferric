@@ -1005,6 +1005,8 @@ fn a_trim_removal_lock_is_checked_before_the_target_lease() {
     let lease = ferric::lease::shared(&home, &id, || {}).unwrap();
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
     assert_eq!(outcome, trim_busy(), "removal precedes the target lease");
+    lease.unlock().unwrap();
+    lock.unlock().unwrap();
     drop((lease, lock));
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
     assert!(matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
@@ -6988,6 +6990,7 @@ fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
             return first;
         }
         assert!(reached(&pauses, slept));
+        first.unlock().unwrap();
         drop(first);
         go(&pauses, slept);
         hold(next)
@@ -9268,12 +9271,7 @@ fn a_surviving_build_process_keeps_the_target_lease() {
     assert!(prune_out(&lab).contains("lease"), "{}", prune_out(&lab));
     // Once it is gone, the lease is free and the prune goes ahead.
     drop(cleanup);
-    assert!(
-        common::wait_until(Duration::from_secs(10), || {
-            ferric::lease::try_exclusive(&lab.sb.home(), &lab.id(&t)).is_ok_and(|l| l.is_some())
-        }),
-        "the lease stayed after the survivor was gone"
-    );
+    expect_release(&lab);
     let mut pruner = prune_cli(&lab, "surplus", &["--apply"], &[]);
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     assert!(!t.exists(), "{}", prune_out(&lab));
@@ -10782,6 +10780,7 @@ fn a_lease_held_past_the_limit_restarts_admission() {
         ) >= 2),
         "the build never gave up its lease wait"
     );
+    held.unlock().unwrap();
     drop(held);
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
 }
@@ -10975,6 +10974,7 @@ fn a_brief_hold_of_kaches_lock_doesnt_skip_the_prune() {
     held.lock().unwrap();
     let release = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(60));
+        held.unlock().unwrap();
         drop(held);
     });
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
@@ -11142,6 +11142,7 @@ fn the_sweep_skips_a_target_a_build_holds() {
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
     );
+    held.unlock().unwrap();
     drop(held);
     fs::create_dir_all(home.kache_store()).unwrap();
     let kache = fs::OpenOptions::new()
@@ -11160,6 +11161,7 @@ fn the_sweep_skips_a_target_a_build_holds() {
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
     );
+    kache.unlock().unwrap();
     drop(kache);
     // A cargo holds a `.cargo-lock` in the target: skipped too.
     let lock = fs::OpenOptions::new()
@@ -11504,6 +11506,7 @@ fn the_sweep_deletes_in_batches_with_a_pause_after_each() {
                 lease_free.push(
                     ferric::lease::try_exclusive_briefly(&home, &id)
                         .unwrap()
+                        .inspect(|lease| lease.unlock().unwrap())
                         .is_some(),
                 );
                 pauses.push(pause);
@@ -16323,6 +16326,7 @@ fn a_target_with_another_target_inside_its_incremental_dir_is_left() {
         matches!(&outcome, Outcome::Skipped { reason } if reason.contains("overlapping target")),
         "{outcome:?}"
     );
+    held.unlock().unwrap();
     drop(held);
     // Its lease is free, but its marker is inside a dir to delete: left too.
     let outcome = sweep_apply(&lab, &cfg, &plan);
@@ -16649,6 +16653,7 @@ fn an_ancestor_target_with_a_held_lease_leaves_the_target() {
         matches!(&outcome, Outcome::Skipped { reason } if reason.contains("overlapping target")),
         "{outcome:?}"
     );
+    held.unlock().unwrap();
     drop(held);
     // Its lease is free, but its marker is on the way down: left too.
     let outcome = sweep_apply(&lab, &cfg, &plan);

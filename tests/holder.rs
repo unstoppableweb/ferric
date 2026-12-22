@@ -312,6 +312,24 @@ fn shim_killed_before_go_closes_child_and_releases_lock() {
 
 #[test]
 fn repeated_launches_and_failed_exec() {
+    const REPORT: &str = "FERRIC_HOLDER_LAUNCH_REPORT";
+    let Some(report) = std::env::var_os(REPORT) else {
+        let temp = tempfile::tempdir().unwrap();
+        let report = temp.path().join("completed");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "repeated_launches_and_failed_exec",
+                "--test-threads=1",
+            ])
+            .env(REPORT, &report);
+        let mut child = ChildGuard::new(command.spawn().unwrap());
+        let status = child.wait_timeout(Duration::from_secs(30)).unwrap();
+        assert!(status.success(), "launch test exited with {status}");
+        assert!(report.is_file(), "launch test did not finish");
+        return;
+    };
     let started = Instant::now();
     let deadline = started + Duration::from_secs(20);
     let mut holder = HolderGuard::new(
@@ -351,6 +369,7 @@ fn repeated_launches_and_failed_exec() {
         .wait_timeout(deadline.saturating_duration_since(Instant::now()))
         .unwrap();
     assert!(started.elapsed() < Duration::from_secs(20));
+    File::create_new(report).unwrap();
 }
 
 #[test]
