@@ -5401,13 +5401,22 @@ const WORK_LIMIT_HOLD: &str = "work limit reached during post-claim verification
 enum ClaimVerifyErr {
     MarkerOrRead,
     BudgetExhausted,
+    Record(String),
 }
 
 impl ClaimVerifyErr {
-    fn reason(self) -> &'static str {
+    fn reason(&self) -> &str {
         match self {
             Self::MarkerOrRead => MARKER_VETO,
             Self::BudgetExhausted => WORK_LIMIT_HOLD,
+            Self::Record(error) => error,
+        }
+    }
+
+    fn outcome(self, message: String) -> Outcome {
+        match self {
+            Self::Record(_) => Outcome::Failed { error: message },
+            _ => Outcome::Skipped { reason: message },
         }
     }
 }
@@ -5450,6 +5459,62 @@ fn verify_claimed_markers(
     }
     #[cfg(debug_assertions)]
     crate::fault::pause("prune.claim-verified");
+    Ok(())
+}
+
+fn finish_trim_claim(
+    home: &Home,
+    before: &Entry,
+    root_ids: Option<(u64, u64)>,
+    record: &mut Pending,
+    items: &[(&crate::fsat::Dir, &ClaimedCopy, (u64, u64))],
+    work: &mut Work,
+) -> Result<(), ClaimVerifyErr> {
+    verify_claimed_markers(items, work)?;
+    let changed = || ClaimVerifyErr::Record("the trim registration or claim changed".to_owned());
+    let mut intent = before.clone();
+    intent.pending = Some(record.clone());
+    let expected = serde_json::to_vec(&intent).map_err(|_| changed())?;
+    if before.id != target::target_id(&before.target)
+        || target::read_registry(home, &before.id).as_deref() != Some(expected.as_slice())
+    {
+        return Err(changed());
+    }
+    let ids = (before.dev, before.ino);
+    if root_ids != Some(ids) || cargo_lock_root(&before.target, root_ids).is_err() {
+        return Err(ClaimVerifyErr::Record("the trim target changed".to_owned()));
+    }
+    let mut verified = intent.clone();
+    let Some(Pending::Claiming {
+        previous,
+        claims,
+        trim_verified,
+    }) = &mut verified.pending
+    else {
+        return Err(changed());
+    };
+    if !matches!(**previous, Pending::Trimming { .. })
+        || claims.is_empty()
+        || claims.len() != items.len()
+        || trim_verified.is_some()
+    {
+        return Err(changed());
+    }
+    *trim_verified = Some(target::TrimVerification {
+        target_id: before.id.clone(),
+        root_ids: ids,
+        reg_id: before.reg_id.clone(),
+    });
+    let registry = home.targets_dir().join(format!("{}.json", before.id));
+    target::write_observed(&registry, "trim-verified", &intent, &verified).map_err(|failed| {
+        ClaimVerifyErr::Record(format!(
+            "cannot confirm a durable trim verification: {}; {}",
+            failed.error,
+            describe_observed(&failed.observed, &intent)
+        ))
+    })?;
+    *record = verified.pending.expect("verified trim claim");
+    crate::fault::pause("prune.trim-proof-synced");
     Ok(())
 }
 
@@ -5718,6 +5783,7 @@ fn claim_copies(
     let record = Pending::Claiming {
         previous: Box::new(previous.clone()),
         claims: staged.iter().map(|(_, c, _)| c.clone()).collect(),
+        trim_verified: None,
     };
     let mut next = before.clone();
     next.state = state.map_or_else(|| before.state.clone(), str::to_owned);
@@ -5732,7 +5798,7 @@ fn claim_copies(
     }
     crate::fault::pause("prune.claim-recorded");
     let ent = OsStr::new(CLAIM_ENTRY);
-    for (s, (dir_name, c, an)) in specs.iter().zip(&staged) {
+    for (index, (s, (dir_name, c, an))) in specs.iter().zip(&staged).enumerate() {
         let dir =
             s.0.child_owned(dir_name)
                 .map_err(|e| format!("open claim dir: {e}"))?;
@@ -5744,6 +5810,9 @@ fn claim_copies(
         s.0.rename_new_into(an, &dir, ent)
             .map_err(|e| format!("claim {}: {e}", c.aside.display()))?;
         on_move(c);
+        if index == 0 && specs.len() > 1 {
+            crate::fault::pause("prune.claim-first-move");
+        }
     }
     crate::fault::pause("prune.claim-renamed");
     let mut copies = Vec::with_capacity(staged.len());
@@ -7001,13 +7070,20 @@ fn trim(
             match claim_copies(home, entry, None, &cleared, &specs, |claim| {
                 moved.push((claim.claimed.clone(), claim.claim_ids));
             }) {
-                Ok((claimed_rec, copies)) => {
+                Ok((mut claimed_rec, copies)) => {
                     let check: Vec<_> = asides
                         .iter()
                         .zip(&copies)
                         .map(|(a, copy)| (&*renamed[a.0].dir, copy, a.2))
                         .collect();
-                    if let Err(err) = verify_claimed_markers(&check, pass.work) {
+                    if let Err(err) = finish_trim_claim(
+                        home,
+                        entry,
+                        plan.seen.ids,
+                        &mut claimed_rec,
+                        &check,
+                        pass.work,
+                    ) {
                         drop((cargo_locks, overlap, kache, lease, trim_removal));
                         crate::fault::pause("prune.before-held-actions");
                         let reason = err.reason();
@@ -7020,8 +7096,8 @@ fn trim(
                                 format!("{reason}; claimed copy: {}", copy.path.display()),
                             );
                         }
-                        let reason = report_prior(held_claim_message(reason, &copies));
-                        return Outcome::Skipped { reason };
+                        let message = report_prior(held_claim_message(reason, &copies));
+                        return err.outcome(message);
                     }
                     active_record = claimed_rec;
                     for ((idx, _, _), copy) in asides.into_iter().zip(copies) {
@@ -7417,7 +7493,9 @@ pub fn finish_leftovers_paced(
         // (Debug builds, the contract tests: lets a `sweeping` record reach
         // `finish_one`, to test its own refusal.)
         let reach = paced && crate::fault::active("sweep-recovery-reach-finish-one");
-        let outcome = if let Pending::Claiming { previous, claims } = &pending
+        let outcome = if let Pending::Claiming {
+            previous, claims, ..
+        } = &pending
             && !matches!(**previous, Pending::Trimming { .. })
         {
             let locations = claims
@@ -8366,14 +8444,16 @@ fn finish_one(
                 match claim_copies(home, &fresh, None, pending, &specs, |claim| {
                     moved.push((claim.claimed.clone(), claim.claim_ids));
                 }) {
-                    Ok((rec, copies)) => {
+                    Ok((mut rec, copies)) => {
                         let check: Vec<_> = claim_indices
                             .iter()
                             .zip(&copies)
                             .map(|(&i, copy)| (&*found[i].0, copy, found[i].2))
                             .collect();
                         work.release();
-                        if let Err(err) = verify_claimed_markers(&check, &mut work) {
+                        if let Err(err) =
+                            finish_trim_claim(home, &fresh, root_ids, &mut rec, &check, &mut work)
+                        {
                             let reason = err.reason();
                             for (&index, copy) in claim_indices.iter().zip(&copies) {
                                 kept.add(
@@ -8387,9 +8467,7 @@ fn finish_one(
                             kept.emit(home, &entry.target, "finish");
                             let mut notes = vec![head];
                             notes.extend(recovery_notes(&errors, unmatched, &kept));
-                            return Outcome::Skipped {
-                                reason: notes.join("; "),
-                            };
+                            return err.outcome(notes.join("; "));
                         }
                         for (i, copy) in claim_indices.iter().copied().zip(copies) {
                             claimed_copies[i] = Some(copy);
@@ -8723,7 +8801,9 @@ fn finish_one(
         Pending::Conflict { .. } => Outcome::Skipped {
             reason: "a conflict is left for a person".to_owned(),
         },
-        Pending::Claiming { previous, claims } => {
+        Pending::Claiming {
+            previous, claims, ..
+        } => {
             let Pending::Trimming {
                 items: prev_items,
                 ids: prev_ids,
@@ -9522,6 +9602,7 @@ mod tests {
             )
             .unwrap();
         let pending = Pending::Claiming {
+            trim_verified: None,
             previous: Box::new(Pending::Deleting {
                 aside: aside.clone(),
                 dev: ids.0,

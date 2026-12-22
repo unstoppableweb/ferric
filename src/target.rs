@@ -150,6 +150,8 @@ pub enum Pending {
         previous: Box<Pending>,
         /// Both locations and the identities checked by the pass.
         claims: Vec<RemovalClaim>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trim_verified: Option<TrimVerification>,
     },
     /// An in-use aside copy couldn't be renamed back, because `T` exists
     /// again. It is never deleted automatically.
@@ -157,6 +159,14 @@ pub enum Pending {
         /// Where the aside copy is.
         aside: PathBuf,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrimVerification {
+    pub target_id: String,
+    pub root_ids: (u64, u64),
+    pub reg_id: Option<String>,
 }
 
 /// The recorded locations and identities of one removal claim.
