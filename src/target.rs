@@ -423,7 +423,7 @@ pub fn check(home: &Home, layout: &TargetLayout) -> Result<Checked, Refusal> {
     let build_ids = check_build_dir(home, layout, &id)?;
     let (registration_absent, shared) = match stored(home, &id) {
         Ok(Stored::Absent) => (true, None),
-        Ok(Stored::Entry(entry, _)) if entry.worktree != layout.worktree => {
+        Ok(Stored::Entry(entry)) if entry.worktree != layout.worktree => {
             (false, Some(entry.worktree))
         }
         _ => (false, None),
@@ -507,7 +507,7 @@ pub enum Record {
 pub(crate) fn admission_record(home: &Home, id: &str) -> (u64, bool) {
     match stored(home, id) {
         Ok(Stored::Absent) => (0, true),
-        Ok(Stored::Entry(entry, _)) => (entry.generation, false),
+        Ok(Stored::Entry(entry)) => (entry.generation, false),
         Ok(Stored::Unreadable(_)) | Err(_) => (0, false),
     }
 }
@@ -629,7 +629,7 @@ pub fn record(
         return match stored(home, &checked.id)? {
             Stored::Absent if matches!(mode, RecordMode::CreateOnly) => Ok(Record::Deferred(mode)),
             Stored::Absent => Ok(Record::Kept),
-            Stored::Entry(entry, _) => {
+            Stored::Entry(entry) => {
                 bump_use_stamp(home, &checked.id)?;
                 let deferred = if keeps_registration(&mode, &entry) {
                     RecordMode::MarkerOnly
@@ -686,11 +686,11 @@ pub fn record(
                 mode = RecordMode::CreateOnly;
                 None
             }
-            Stored::Entry(entry, _) if keeps_registration(&mode, &entry) => {
+            Stored::Entry(entry) if keeps_registration(&mode, &entry) => {
                 bump_use_stamp(home, &checked.id)?;
                 return Ok(Record::Kept);
             }
-            Stored::Entry(entry, _) => Some(*entry),
+            Stored::Entry(entry) => Some(*entry),
             Stored::Unreadable(why) => return keep_unreadable(home, &checked.id, why),
         };
         let first_seen_ms = previous
@@ -751,7 +751,7 @@ pub fn record(
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 crate::fault::pause("target.record-before-conflict-read");
                 match stored(home, &checked.id)? {
-                    Stored::Entry(_, _) => {
+                    Stored::Entry(_) => {
                         bump_use_stamp(home, &checked.id)?;
                         return Ok(Record::Kept);
                     }
@@ -1111,49 +1111,7 @@ pub struct WriteFailed {
     pub error: io::Error,
 }
 
-/// Writes `new` as the entry at `path` (the entry `old` is what the registry
-/// holds now), and on ANY error reads the registry back and says what it
-/// holds: absent, unreadable, old or new. `label` names the write (`W1`
-/// to `W4`, `claim` or `trim-verified`). The contract tests fail it by
-/// name, before the registry rename (`record-<label>-before`) or after it,
-/// at the directory sync (`record-<label>-after`), in debug builds only.
-pub(crate) fn write_observed(
-    path: &Path,
-    label: &str,
-    old: &Entry,
-    new: &Entry,
-) -> Result<(), WriteFailed> {
-    #[cfg(debug_assertions)]
-    {
-        let key = label.to_ascii_lowercase();
-        if crate::fault::active(&format!("record-{key}-before")) {
-            return Err(WriteFailed {
-                observed: observe(path, old, new),
-                error: io::Error::other("injected write error before the rename"),
-            });
-        }
-        if crate::fault::active(&format!("record-{key}-unreadable")) {
-            // The write fails and the read-back cannot tell what the registry
-            // holds. Simulated: nothing is written, and no path is touched.
-            return Err(WriteFailed {
-                observed: Observed::Unreadable(
-                    "the read-back was injected as unreadable".to_owned(),
-                ),
-                error: io::Error::other("injected write error with an unreadable read-back"),
-            });
-        }
-        if crate::fault::active(&format!("record-{key}-after")) {
-            crate::fsat::FAIL_NEXT_DIR_SYNC.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    #[cfg(not(debug_assertions))]
-    let _ = label;
-    write_atomic_json(path, new).map_err(|error| WriteFailed {
-        observed: observe(path, old, new),
-        error,
-    })
-}
-
+#[cfg(debug_assertions)]
 /// The state of the entry file at `path`, read back: [`Observed`].
 fn observe(path: &Path, old: &Entry, new: &Entry) -> Observed {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -1195,8 +1153,8 @@ pub(crate) fn registry(home: &Home) -> io::Result<crate::fsat::Dir> {
 pub(crate) enum Stored {
     /// No entry (the registry or the file does not exist).
     Absent,
-    /// The decoded entry and its original bytes.
-    Entry(Box<Entry>, Vec<u8>),
+    /// The decoded entry.
+    Entry(Box<Entry>),
     /// A file is there, but it can't be read or decoded: a fixed reason (no
     /// system error text, no value from the record).
     Unreadable(&'static str),
@@ -1227,7 +1185,7 @@ pub(crate) fn stored(home: &Home, id: &str) -> io::Result<Stored> {
     Ok(match dir.read_text(name) {
         Ok(None) => Stored::Absent,
         Ok(Some(text)) => match serde_json::from_str::<Entry>(&text) {
-            Ok(entry) => Stored::Entry(Box::new(entry), text.into_bytes()),
+            Ok(entry) => Stored::Entry(Box::new(entry)),
             Err(_) => Stored::Unreadable("the record can't be decoded"),
         },
         Err(_) => Stored::Unreadable("the record can't be read"),

@@ -33,24 +33,6 @@ enum Hold {
     Mixed,
 }
 
-impl Hold {
-    fn reason(&self) -> &'static str {
-        match self {
-            Self::BadRecord => "invalid trim record",
-            Self::BadPath => "invalid trim claim path",
-            Self::Overlap => "claim paths or identities overlap",
-            Self::Identity => "a recorded identity does not match",
-            Self::UnexpectedEntry => "the claim directory has an unexpected entry",
-            Self::ReadError => "cannot verify claim paths",
-            Self::WorkLimit => "claim inspection reaches the work limit",
-            Self::Aside => "an aside remains",
-            Self::Private => "a private removal name remains",
-            Self::Unversioned => "an unversioned copy remains",
-            Self::Mixed => "claim versions differ",
-        }
-    }
-}
-
 impl From<io::Error> for Hold {
     fn from(_: io::Error) -> Self {
         Self::ReadError
@@ -328,52 +310,6 @@ fn classify_trim_claim(
         return Err(Hold::Unversioned);
     }
     Ok(locations)
-}
-
-pub(super) fn recovery_hold(entry: &Entry, pending: &Pending, work: &mut Work) -> Option<String> {
-    let Pending::Claiming { claims, .. } = pending else {
-        return Some(Hold::BadRecord.reason().to_owned());
-    };
-    if claims.is_empty() {
-        return Some("The trim claim has no recorded paths.".to_owned());
-    }
-    let mut paths = Vec::new();
-    let reason = match classify_trim_claim(entry, pending, work) {
-        Ok(locations) if locations.iter().all(|location| *location == Location::Gone) => {
-            return None;
-        }
-        Ok(_) => "trim claim removal is not available",
-        Err(hold) => {
-            if !matches!(
-                hold,
-                Hold::BadRecord | Hold::BadPath | Hold::Overlap | Hold::Mixed | Hold::WorkLimit
-            ) {
-                for claim in claims {
-                    paths.push(claim.claimed.display().to_string());
-                    if hold == Hold::Aside {
-                        paths.push(claim.aside.display().to_string());
-                    }
-                    if hold == Hold::Private {
-                        if let Some(name) = &claim.copy_rm {
-                            paths.push(claim.claimed.with_file_name(name).display().to_string());
-                        }
-                        if let Some(name) = &claim.dir_rm {
-                            paths.push(claim.aside.with_file_name(name).display().to_string());
-                        }
-                    }
-                }
-            }
-            hold.reason()
-        }
-    };
-    let details = if paths.is_empty() {
-        String::new()
-    } else {
-        format!(" {}.", paths.join(", "))
-    };
-    Some(format!(
-        "removal claim held: {reason}.{details} Do not delete or move these paths by hand."
-    ))
 }
 
 #[cfg(test)]

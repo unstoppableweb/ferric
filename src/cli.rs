@@ -662,39 +662,13 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
             incremental,
             json,
         } => {
-            // Its probes (`kache gc`) must stay waitable.
             let _ = crate::launch::make_children_waitable();
             let options = crate::prune::Options {
                 target,
                 delete,
                 incremental,
             };
-            // A paced pass holds the machine-wide sweep lock, as the
-            // background sweep does: one writer of the day's record.
-            // The opt-in first: without it, nothing is locked (the typed
-            // error, as `prune::run` gives it).
-            if incremental && apply && !cfg.prune.incremental_delete {
-                return Err(anyhow::Error::new(crate::prune::DeleteOff));
-            }
-            let _sweep_lock = if incremental && apply {
-                let Some(lock) = crate::sweep::lock(home)? else {
-                    anyhow::bail!(
-                        "another incremental sweep runs (it holds prune-sweep.lock): \
-                         try again when it ends"
-                    );
-                };
-                Some(lock)
-            } else {
-                None
-            };
-            let gc = || {
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-                match crate::kachecli::gc(home, cfg, deadline) {
-                    Ok(figures) => serde_json::to_value(figures).ok(),
-                    Err(error) => Some(serde_json::json!({ "error": error.to_string() })),
-                }
-            };
-            crate::prune::run(home, cfg, &options, apply, json, &in_use, &gc)
+            crate::prune::run(home, cfg, &options, apply, json, &in_use, &|| None)
         }
         Command::TestSpawnSuspended {
             exec,
