@@ -4954,7 +4954,10 @@ fn the_sweep_worker_refuses_to_run_without_the_shims_mark() {
     lab.build(0);
     let t = lab.target(0);
     fill(&t);
-    write_sweep_config(&lab, 0);
+    lab.sb.config(&format!(
+        "managed_roots = [\"{}\"]\n[prune]\nincremental_idle_hours = 0\nincremental_delete = false\n",
+        lab.sb.root.join("wt").display()
+    ));
     let mut cmd = lab.sb.command(common::FERRIC);
     cmd.arg("prune-sweep").env("FERRIC_PRUNE_SWEEP", "1");
     if cfg!(not(target_os = "macos")) {
@@ -4967,6 +4970,9 @@ fn the_sweep_worker_refuses_to_run_without_the_shims_mark() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(events(&lab, "prune.incremental_plan"), 0);
+    plan_only_worker(&lab);
+    assert_eq!(events(&lab, "prune.incremental_plan"), 1);
     assert_eq!(events(&lab, "prune.incremental"), 0);
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")

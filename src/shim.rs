@@ -743,7 +743,8 @@ pub fn run_with(
                     drop(lease);
                     drop(std::mem::take(&mut locks));
                     say(format_args!(
-                        "{} was pruned during admission; admitting it again",
+                        "the observed registration generation or directory identity of {} \
+                         changed during admission; admitting it again",
                         layout.target.display()
                     ));
                     events::emit(
@@ -1936,9 +1937,8 @@ fn refuse_target(home: &Home, found: &layout::TargetLayout, refusal: &target::Re
             found.raw.display()
         ),
         target::Refusal::InIncremental { dir } => format!(
-            "refusing to build into {t}: it is inside {}, a cargo profile's incremental dir, \
-             which ferric's incremental sweep cleans; use a target dir outside every \
-             incremental/ dir",
+            "refusing to build into {t}: it is inside {}, a Cargo profile's incremental dir; \
+             use a target dir outside every incremental/ dir",
             dir.display()
         ),
         target::Refusal::AdmissionLimit => format!(

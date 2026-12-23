@@ -31,7 +31,7 @@ planned action rather than switching rules.
 
 ### Actions by hint state
 
-| State | Allowed action |
+| State | Planned action |
 |---|---|
 | `surplus` | Delete the whole target. |
 | `recyclable` | Trim all of `incremental/` and `incremental.kache-auto/`, plus aged items. |
@@ -43,9 +43,9 @@ Incremental entries qualify as aged after `[prune] incremental_days` (2). A `.dS
 ### The incremental sweep
 
 Cargo never deletes old incremental sessions. An agent's worktree can grow without a limit.
-**Deletion is off by default.** The sweep only plans and reports unless you set `[prune] incremental_delete = true`. This setting controls every incremental delete, including the background sweep and `--apply`. `--apply` alone deletes nothing. Nothing in ferric enables the setting. Enabling it is a separate change with its own gate.
+**Removal is off.** The sweep only plans and reports. Ferric refuses `--apply` with either setting of `[prune] incremental_delete`.
 
-`ferric prune --incremental [--json] [--apply]` deletes only directories on the allowlist for a managed target. The target must meet at least one of these conditions:
+`ferric prune --incremental [--json]` lists only directories on the allowlist as candidates for a managed target. The target must meet at least one of these conditions:
 
 - No build for `[prune] incremental_idle_hours` (4).
 - Incremental data over `incremental_cap_gib` (20), even if the target is not idle.
@@ -125,17 +125,19 @@ Apply walks each aged or sweep item through the descriptor that the rename uses.
 Some file systems can report a different inode in a directory listing than in `stat`. One example is overlayfs without `xino`. Hard links on APFS are unverified. The strict walks fail and the trim stops when the inode differs.
 A file system with one-second timestamps cannot show changes within one second by time alone. The lease, Kache's lock, the `.cargo-lock` check, and the process scan guard that window.
 
-The sweep operates only on `W/target`. It never sweeps a custom root from `CARGO_TARGET_DIR` or `--target-dir`. At build admission, ferric refuses a target inside a Cargo profile's `incremental/` with exit 87. The sweep can clean that directory.
+The sweep operates only on `W/target`. It never sweeps a custom root from `CARGO_TARGET_DIR` or `--target-dir`. At build admission, ferric refuses a target inside a Cargo profile's `incremental/` with exit 87.
 The sweep takes the lease of every registered target that overlaps a candidate, or leaves the target alone. An overlap means either path is inside the other. A ferric target marker in a candidate or on the way down from `W/target` also makes the sweep leave the whole target alone.
 The sweep never deletes a whole target. It never touches `deps/` or other items outside the allowlist. It never follows a symlink.
 
 The sweep uses the same locks as other trims. It takes the target lease and Kache's `target-use.lock` exclusively, with a brief bounded retry for each (about 180 ms). If either lock stays busy, ferric skips the target. No build can start while ferric holds the locks.
 Under the locks, ferric checks that no build used the target since the plan. Apply skips an unreadable use counter, and the sweep also checks the counter from its start. Idle checks use the newer of the recorded last use time and the counter file's modification time. It scans the target root and the directories at depths 1 to 3 for `.cargo-lock` files, takes each one without waiting, and keeps them until the renamed copies are verified. Just before the record it scans the target again, and after the renames it checks the held locks once more. It also checks the processes that run from the items. It then renames the directories aside and deletes them.
-Without `--apply`, the sweep previews its actions. Deletion also requires the opt-in. The plan explains each selection. For each target that the sweep acts on, `prune.incremental` lists the planned directories and an upper bound on the bytes freed. The sweep never runs `kache gc`.
+The plan explains each selection. The sweep never runs `kache gc`.
 
 ### Background sweep
 
-After a heavy build, the shim starts the hidden `ferric prune-sweep` command in the background. It sweeps every target ferric knows, not only the target of the build. Without the opt-in, it only plans. It logs one `prune.incremental_plan` event for each target. The event lists each candidate directory with its bytes and files. It lists each refused path with its reason.
+After a heavy build, the shim can start the hidden `ferric prune-sweep` command in the background. With `[prune] incremental_delete = true`, the shim does not start the worker. The worker also refuses to run if it reads `true` at startup.
+
+The worker only plans and reports. It checks all registered targets, not only the target of the build. It logs one `prune.incremental_plan` event for each target. The event lists each candidate directory with its bytes and files. It lists each refused path with its reason.
 
 The sweep does not run the live hints provider (`fleet wt hints`). It uses only `managed_roots` evidence. Leases still protect every target. The detached worker does not wait for or stop a child process of its own. It runs under these limits:
 
@@ -145,7 +147,7 @@ The sweep does not run the live hints provider (`fleet wt hints`). It uses only 
 - In its own session at nice 10, with no input or output. The plan-only sweep throttles disk I/O on macOS.
 - Never from a nested build or after a signal stops a build or a cancel ends it.
 
-The shim does not wait for the worker. The worker sends no signals. ferric does not install a LaunchAgent or another service to start it. The background sweep and `--apply` run only on macOS. To disable the sweep, set `[prune] incremental_sweep = false` or `FERRIC_PRUNE_SWEEP=0`. `prune.sweep_started` records a spawn. `prune.sweep_claimed` records a worker that took the lock. `prune.sweep_failed` names the stage that failed.
+The shim does not wait for the worker. The worker sends no signals. ferric does not install a LaunchAgent or another service to start it. The background sweep runs only on macOS. To disable the sweep, set `[prune] incremental_sweep = false` or `FERRIC_PRUNE_SWEEP=0`. `prune.sweep_started` records a spawn. `prune.sweep_claimed` records a worker that took the lock. `prune.sweep_failed` names the stage that failed.
 
 ### Delete limits
 
@@ -162,7 +164,7 @@ Before it deletes the first file, ferric reserves the full batch allowance. If t
 ferric leaves a target alone if one file exceeds the batch limit. Set `incremental_limits_allowance = true` to permit larger batches, a higher daily cap, or a shorter pause. Without that setting, ferric uses the default and prints a warning. ferric logs each batch as `prune.batch`.
 
 ferric pauses only after it releases the target locks. Builds do not wait for these pauses. Both kinds of run take `prune-sweep.lock`. A manual `--apply` fails while the background sweep runs. The lock, hourly stamp, and daily record live in `FERRIC_HOME`. Like slots, these limits apply per home. Use one `FERRIC_HOME` per machine.
-The worker checks the settings that disable it again at startup. It runs only with the shim mark. To delete by hand, run `ferric prune --incremental --apply`.
+The worker checks the settings that disable it again at startup. It runs only with the shim mark.
 
 ### Plan and recovery records
 
@@ -223,13 +225,13 @@ The cutover contract for this record model is in [Upgrade ferric](operations.md#
 Each target has a lease, `$FERRIC_HOME/leases/<id>.lock`. ferric never deletes it. The build takes a shared lease after its slots. The holder keeps the lease. The pruner takes an exclusive lease and Kache's `target-use.lock`. For each lock, it makes up to 10 attempts, 20 ms apart (about 180 ms of retries). If either lock stays busy, the pruner skips the target for this pass.
 
 Before it takes the lease, a trim writer tries `$FERRIC_HOME/leases/<id>.trim` once. Contention skips the target. An error opening this file or an I/O error taking the lock fails the target.
-If prune removes the target during the lease wait, the build releases all locks. It enters admission again as a new target. The lease wait lasts at most 60 s. Then the build returns its slots (`lease.wait_timeout`) and enters admission again. A stopped or stuck pruner cannot keep the slots.
+If the observed registration generation or target directory identity changes during admission, the build releases its locks and starts admission again. The lease wait lasts at most 60 s. Then the build returns its slots (`lease.wait_timeout`) and enters admission again.
 
 #### Surviving build processes
 
 If Cargo dies while processes it started still run, the holder returns the slots at once. For example, a `rustc` process can survive. The holder keeps the lease while a survivor or a process in the build group still runs. This is a lingering lease.
 The shim first takes the last tree snapshot. It then checks the build's process group. A group member that started with or after the build counts. An unreadable member also counts. A member that forks and exits between the snapshot and its check cannot by itself release the lease.
-On macOS, one `proc_listpids` call reads the group. Linux reads `/proc` one process at a time and does not have that guarantee. [Prune apply currently runs only on macOS](#linux-limit).
+On macOS, one `proc_listpids` call reads the group. Linux reads `/proc` one process at a time and does not have that guarantee.
 
 The lingering holder leaves the group. It queries the kernel with one atomic call (`kill(-group, 0)`). A sequence of forks and exits cannot escape that check by occurring between scans. Only `ESRCH` means empty. Any other error, including inspection failure, counts as running.
 Before it leaves the group, the holder reads the leader's pid and start time to identify it. The kernel does not give a new process a pid that a group still uses. A new process with that number proves the old group is empty. The new group does not count. If the holder cannot leave the old group, it stays and keeps the lease.
@@ -265,6 +267,6 @@ Each destructive step uses a directory descriptor and checks the identity of wha
 ### Linux limit
 
 An unreadable path for a process of this user counts as in use. Linux hides the paths of a non-dumpable process, such as `systemd --user` or `ssh-agent`. Thus the process check on most Linux hosts would force each delete or trim to restore the item or skip it. It fails closed and deletes nothing.
-`ferric prune --apply` also refuses on any OS other than macOS before it deletes an item or finishes a leftover. The dry run still reports.
+Ferric refuses `prune --apply` on all platforms. The dry run still reports.
 
 On macOS, ferric can see each process executable. If libproc returns 0 with errno set, ferric treats it as in use. A list that omits the scanning process also counts as in use.
