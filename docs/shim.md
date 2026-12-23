@@ -121,7 +121,7 @@ Run `ferric prewarm --wait` before starting builds in many worktrees. It exits 0
 - The registry has an eligible `active` donor for that repo and the compiler Cargo would run there. It uses the seeding admission rules.
 - Kache's store has entries.
 
-A record alone is not sufficient. It can remain after prune removes the donor or Kache collects the store. The command exits 1 on timeout. The default timeout is 3600 s.
+A record alone is not sufficient. It can remain after the donor is removed or Kache collects the store. The command exits 1 on timeout. The default timeout is 3600 s.
 
 ### The slot ledger
 
@@ -243,7 +243,7 @@ before correcting such a directory.
 ferric refuses symlinks at `slots/<pool>`, `targets/`, or `leases/` (`O_NOFOLLOW`). A symlink at `FERRIC_HOME` or `slots/` still works. ferric resolves each once as a trusted parent.
 
 **Do not grant a directory to a sandbox yet.** A process with write access to a pool directory can race the single-link check. It can remove a hard link's name in the pool just after ferric opens the file. A grant requires further design.
-Never grant `targets/`, `leases/`, or their parents to a sandbox. Prune trusts these directories for recovery. A replacement lease file can make the build and the pruner use different locks.
+Never grant `targets/`, `leases/`, or their parents to a sandbox. Ferric trusts these directories for registrations and leases. A replacement lease file can make two processes use different locks.
 
 ### The free-space floor
 

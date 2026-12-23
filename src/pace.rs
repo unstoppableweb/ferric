@@ -187,10 +187,7 @@ pub struct DayCapReached;
 
 impl std::fmt::Display for DayCapReached {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "the day's cap of incremental deletes is reached ([prune] incremental_day_gib): \
-             a pass on a later UTC day finishes it",
-        )
+        f.write_str("the day's cap of incremental deletes is reached ([prune] incremental_day_gib)")
     }
 }
 
