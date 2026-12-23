@@ -7654,6 +7654,10 @@ fn trim_verification_requires_the_complete_batch() {
             ("prune.claim-renamed", 2),
             ("prune.claim-verified", 2),
             ("prune.trim-proof-synced", 2),
+            ("prune.before-first-delete", 2),
+            ("prune.before-trim-cleanup-lease", 2),
+            ("prune.before-claim-dir-remove", 2),
+            ("prune.before-next-cleanup-lease", 2),
         ] {
             let lab = lab(1);
             let target = cleanup_copies(&lab, recovery, 2);
@@ -7669,7 +7673,12 @@ fn trim_verification_requires_the_complete_batch() {
                 panic!("expected trim intent at {point}");
             };
             assert_eq!(claims.len(), 2);
-            if point == "prune.trim-proof-synced" {
+            let removed = match point {
+                "prune.before-trim-cleanup-lease" | "prune.before-claim-dir-remove" => 1,
+                "prune.before-next-cleanup-lease" => 2,
+                _ => 0,
+            };
+            if point == "prune.trim-proof-synced" || point.starts_with("prune.before-") {
                 let proof = trim_verified.as_ref().expect("missing durable batch proof");
                 let entry = ferric::target::entry(&lab.sb.home(), &lab.id(&target)).unwrap();
                 assert_eq!(proof.target_id, lab.id(&target));
@@ -7684,13 +7693,18 @@ fn trim_verification_requires_the_complete_batch() {
                 lab.build(0);
             }
             let result = finish_leftovers_after_the_lock(&lab);
+            if removed == claims.len() {
+                assert!(pending_of(&lab, &target).is_none(), "{point}: {result:?}");
+                continue;
+            }
             assert!(
                 matches!(result, Outcome::Skipped { ref reason } if reason.contains("removal claim held")),
                 "{point}: {result:?}"
             );
             assert_eq!(pending_of(&lab, &target).as_ref(), Some(&record), "{point}");
             for (index, claim) in claims.iter().enumerate() {
-                assert_eq!(claim.claimed.is_file(), index < moved, "{point}");
+                let present = (removed..moved).contains(&index);
+                assert_eq!(claim.claimed.is_file(), present, "{point}");
                 assert_eq!(claim.aside.is_file(), index >= moved, "{point}");
             }
         }
@@ -8410,20 +8424,29 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
     let target = lab.target(0);
     let dir = target.join("debug/incremental/w-0");
     fs::create_dir_all(dir.join("s")).unwrap();
-    for n in 0..40 {
+    for n in 0..16 {
         fs::write(dir.join(format!("s/e{n}")), b"x").unwrap();
     }
     age(&dir, 30);
-    let before = held_tree(&dir);
-    assert_eq!(before.len(), 41);
+    let pauses = lab.sb.root.join("pauses");
+    fs::create_dir(&pauses).unwrap();
+    let spec = format!("prune.claim-renamed:{}", pauses.display());
     let env = [
-        ("FERRIC_TEST_WORK_LIMIT", "180"),
+        ("FERRIC_TEST_WORK_LIMIT", "150"),
+        ("FERRIC_TEST_PAUSE", spec.as_str()),
         ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
     ];
     let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
+    assert!(reached(&pauses, "prune.claim-renamed"));
+    let claimed = claimed_path(&lab, &target);
+    for index in 16..80 {
+        fs::write(claimed.join(format!("s/e{index}")), b"x").unwrap();
+    }
+    let before = held_tree(&claimed);
+    assert_eq!(before.len(), 81);
+    go(&pauses, "prune.claim-renamed");
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     let report = prune_out(&lab);
-    let claimed = claimed_path(&lab, &target);
     assert_work_limit_hold(&report, &claimed);
     assert_eq!(held_tree(&claimed), before, "ordinary held files");
     assert_skipped_trim(&lab, &dir, "work limit reached", Some(&claimed));
@@ -14919,6 +14942,7 @@ fn a_whole_target_delete_needs_room_for_all_the_lock_checks() {
     );
     assert_ne!(all, one * 3 + lock_scan_dirs(&t, 0).0 * 2);
     let (report, trace) = delete_with_limit(&lab, all - 1);
+    assert!(report.contains(&format!("need {all} entries")), "{report}");
     assert_eq!(ferric::target::ids(&t), Some(old), "T was moved: {report}");
     assert!(!trace.contains("prune.aside-renamed"), "{trace}");
     assert!(report.contains("for all the checks"), "{report}");
@@ -19240,4 +19264,71 @@ fn held_cause_counts_come_from_the_structured_causes_not_from_the_text() {
         .last()
         .unwrap_or_else(|| panic!("no leftover event: {report}"));
     assert!(line.contains("\"held_causes\":null"), "{line}");
+}
+
+#[test]
+fn nested_lock_names_keep_renamed_copies() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let all = pass_target(&target, &["aarch64-apple-darwin/debug"], 2);
+    let parent = all[0].parent().unwrap();
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        fs::write(trim_asides(parent)[0].join(".cargo-build-lock"), []).unwrap();
+    });
+    assert!(report.contains("put back"), "nested sweep lock: {report}");
+    assert!(trim_asides(parent).is_empty());
+    assert_sweep_left_whole(&lab, &target, &all, &report);
+    let (_, old, report) = trim_with_faults(&lab, "", Some("prune.trim-renamed"), &|dir, _| {
+        fs::write(trim_asides(dir)[0].join("s/.cargo-x-lock"), []).unwrap();
+    });
+    assert!(old.join("s/.cargo-x-lock").exists(), "{report}");
+}
+
+#[test]
+fn nested_lock_keeps_the_recovery_batch() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let lab = lab(1);
+    lab.build(0);
+    let (target, first, second) = two_copy_retained_record(&lab);
+    fs::set_permissions(second.join("inner"), fs::Permissions::from_mode(0o700)).unwrap();
+    let lock = fs::File::create(second.join("inner/.cargo-artifact-lock")).unwrap();
+    lock.try_lock().unwrap();
+    let record = pending_of(&lab, &target);
+    let result = finish_leftovers_after_the_lock(&lab);
+    lock.unlock().unwrap();
+    assert!(first.is_dir(), "nested recovery lock: {result:?}");
+    assert!(second.join("inner/data").is_file());
+    assert_eq!(pending_of(&lab, &target), record);
+}
+
+#[test]
+fn trim_reserves_the_last_claim_inventory() {
+    for recovery in [false, true] {
+        let lab = lab(1);
+        let target = cleanup_copies(&lab, recovery, if recovery { 2 } else { 1 });
+        if !recovery {
+            fs::create_dir(target.join("debug/deps/empty.dSYM")).unwrap();
+        }
+        let record = pending_of(&lab, &target);
+        let scan = (1..1000u64)
+            .find(|limit| prune::walk_cargo_lock_held(&target, *limit).is_ok())
+            .unwrap();
+        let needed = scan * if recovery { 5 } else { 6 } + 4;
+        let run = |limit: u64| {
+            let limit = limit.to_string();
+            let env = [("FERRIC_TEST_WORK_LIMIT", limit.as_str())];
+            let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
+            assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
+            prune_out(&lab)
+        };
+        let report = run(needed - 1);
+        assert_eq!(pending_of(&lab, &target), record, "short budget: {report}");
+        let deps = target.join("debug/deps");
+        assert_eq!(fs::read_dir(&deps).unwrap().count(), 2, "{report}");
+        let report = run(needed);
+        assert!(pending_of(&lab, &target).is_none(), "{report}");
+        assert_eq!(fs::read_dir(deps).unwrap().count(), 0, "{report}");
+    }
 }

@@ -20,15 +20,15 @@
 //!   LaunchAgent).
 //! - **Safe per target (with the opt-in):** each target goes through `prune::apply`, which
 //!   takes the target's lease and Kache's `target-use.lock` (both
-//!   exclusive, never waited for: a target a build holds is skipped, and a
-//!   build that starts meanwhile can't), checks every `.cargo-lock` and the
+//!   exclusive, with bounded retries), checks Cargo profile locks and the
 //!   processes that run from the items, and deletes only the allowlisted
 //!   `<profile>/incremental/<crate>-<hash>` dirs (`prune::sweep_allowed`).
 //!   Each target is logged (event `prune.incremental`).
 //! - **Bounded:** the deletes run in batches of at most 20 GiB, with a
 //!   pause of at least 120 s after each, and at most 100 GiB per UTC day
 //!   (`crate::pace`; each batch is logged, event `prune.batch`). The pauses
-//!   run after the target's locks are released.
+//!   run without the target lease or Kache lock. Cargo locks stay held
+//!   through removal, including pauses within the pass.
 
 use std::ffi::OsStr;
 use std::io;

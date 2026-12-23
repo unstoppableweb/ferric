@@ -892,6 +892,9 @@ struct Work {
     reserved: u64,
     marker_depth: usize,
     whole_target: bool,
+    lock_entries: u64,
+    lock_dirs: usize,
+    nested_lock: bool,
 }
 
 impl Work {
@@ -903,6 +906,9 @@ impl Work {
             reserved: 0,
             marker_depth: 0,
             whole_target: false,
+            lock_entries: 0,
+            lock_dirs: 0,
+            nested_lock: false,
         }
     }
 
@@ -916,6 +922,14 @@ impl Work {
         }
         self.reserved = self.reserved.saturating_add(n);
         true
+    }
+
+    /// Each claim can add one directory and one entry to both final inventories.
+    fn reserve_claims(&mut self, held: &HeldLocks, count: usize, marker_entries: u64) -> bool {
+        self.reserved = held.looks(self.lock_entries);
+        self.lock_dirs.saturating_add(count) <= LOCK_DIR_LIMIT
+            && self.reserve((count as u64).saturating_mul(2))
+            && self.room_for(self.reserved.saturating_add(marker_entries))
     }
 
     /// Gives the kept back entries to the later check that they were for.
@@ -1673,6 +1687,10 @@ fn holds_marker_under(
         return true;
     }
     let marked = |work: &mut Work, name: &OsStr, ino, hook: &mut dyn FnMut(&str)| {
+        if !matches!(cargo_lock_name(name), Ok(false)) {
+            work.nested_lock = true;
+            return true;
+        }
         if is_marker_name(name) {
             return true;
         }
@@ -3168,8 +3186,8 @@ fn plan_incremental(
         if holds_marker(&item.path, item.ids, &mut work)
             || marker_between(&entry.target, &item.path, &mut work, &mut clean)
         {
-            let reason = "a ferric target marker is inside it, or it changed or could not be \
-                          checked"
+            let reason = "a ferric target marker or Cargo lock is inside it, or it changed \
+                          or could not be checked"
                 .to_owned();
             refused.push(Refused {
                 path: item.path.clone(),
@@ -3351,6 +3369,8 @@ impl HeldLocks {
     ) -> impl FnMut() -> io::Result<()> {
         let mut passed = None;
         move || {
+            // One check covers the pass: removal changes the inventory. The
+            // open locks protect those inodes, not names added after the check.
             match passed {
                 Some(true) => return Ok(()),
                 Some(false) => return Err(cargo_lock_changed()),
@@ -3494,6 +3514,7 @@ fn cargo_lock_probe_hooked(
 
 /// The most `.cargo-lock` files that a trim or a delete holds.
 const CARGO_LOCK_CAP: usize = 256;
+const LOCK_DIR_LIMIT: usize = 50_000;
 
 fn cargo_lock_changed() -> io::Error {
     io::Error::other("the .cargo-lock files changed after the scan")
@@ -3637,6 +3658,7 @@ fn cargo_lock_paths(
 ) -> io::Result<Vec<CargoLockPath>> {
     let mut locks = Vec::new();
     let mut dirs = 0;
+    let start = work.used;
     // The scan stays on the device of the root.
     let root_device = root.self_stat()?.ids.0;
     let mut level: Vec<PathBuf> = vec![PathBuf::new()];
@@ -3682,7 +3704,7 @@ fn cargo_lock_paths(
                     if seen_device(st.ids.0, "lock-scan-other-device") != root_device {
                         return Err(io::Error::other("a mount point is in the target"));
                     }
-                    if depth == MEASURE_DEPTH || dirs + next.len() >= 50_000 {
+                    if depth == MEASURE_DEPTH || dirs + next.len() >= LOCK_DIR_LIMIT {
                         return Err(io::Error::other("too many directories to check"));
                     }
                     next.push(rel.join(name));
@@ -3696,6 +3718,8 @@ fn cargo_lock_paths(
         }
         level = next;
     }
+    work.lock_entries = work.used - start;
+    work.lock_dirs = dirs;
     locks.sort_unstable();
     Ok(locks)
 }
@@ -4050,7 +4074,7 @@ impl<'w> Pass<'w> {
         }
         if marker_through(walk.dir, walk.name, walk.ids, self.work, &mut |_| {}, false) {
             return Err(format!(
-                "a ferric target marker is inside {}, or it can't be checked again",
+                "a ferric target marker or Cargo lock is inside {}, or it can't be checked again",
                 walk.path.display()
             ));
         }
@@ -4651,12 +4675,12 @@ fn delete(
     };
     let scan = work.used;
     let before_record = scan.saturating_add(cargo_locks.locks.len() as u64);
-    if !work.reserve(cargo_locks.looks(scan))
-        || !work.room_for(before_record.saturating_add(2 * cargo_locks.looks(scan)))
-    {
+    let required = before_record.saturating_add(2 * cargo_locks.looks(scan));
+    if !work.reserve(cargo_locks.looks(scan)) || !work.room_for(required) {
         return Outcome::Skipped {
             reason: format!(
-                "a .cargo-lock can't be checked: more than {} entries for all the checks",
+                "a .cargo-lock can't be checked: need {} entries for all the checks (limit {})",
+                scan.saturating_add(required),
                 work.max
             ),
         };
@@ -5388,7 +5412,8 @@ fn remove_claim_dir(worktree: &Path, copy: &ClaimedCopy) -> io::Result<()> {
     remove_claim_dir_in(&w, &copy.dir_name, copy.claim_ids, Some(&copy.dir_rm))
 }
 
-const MARKER_VETO: &str = "a claimed copy holds a ferric target marker or can't be checked";
+const MARKER_VETO: &str =
+    "a claimed copy holds a ferric target marker or Cargo lock or can't be checked";
 const WORK_LIMIT_HOLD: &str = "work limit reached during post-claim verification; \
     claim held until inspection resolves it";
 
@@ -6912,6 +6937,7 @@ fn trim(
     // A marker, another entry, a failed read, the budget, or a root or parent
     // that moved: all of the copies go back (or are held, if one cannot go).
     let mut bad: Option<String> = None;
+    let before_walk = pass.work.used;
     for m in renamed.iter().chain(unsynced.iter()) {
         let here = m.item.path.display();
         let Some((seen, _)) = m.seen else {
@@ -6936,7 +6962,7 @@ fn trim(
                     format!("the renamed copy of {here} isn't the planned entry")
                 }
                 TrimAsideError::MarkerCheck => format!(
-                    "a ferric target marker is inside the renamed copy of {here}, or it \
+                    "a ferric target marker or Cargo lock is inside the renamed copy of {here}, or it \
                      can't be checked"
                 ),
                 TrimAsideError::Read(error) => {
@@ -6946,6 +6972,7 @@ fn trim(
             break;
         }
     }
+    let marker_entries = pass.work.used - before_walk;
     if bad.is_none() {
         crate::fault::trace("prune.verify-walked");
     }
@@ -6961,13 +6988,22 @@ fn trim(
     // The held locks once more, after the renames: the scan of the target
     // finds the same locks, each name leads to the held file, and no
     // directory that had no lock has one now. Any change puts the copies back.
-    pass.work.reserved -= cargo_locks.looks(scan);
+    pass.work.reserved = cargo_locks.looks(scan);
     if bad.is_none()
         && let Err(error) = verify_cargo_locks(&lock_root, &mut *pass.work, &cargo_locks.locks)
     {
         bad = Some(format!(
             "a .cargo-lock can't be checked after the renames: {error}"
         ));
+    }
+    let ordinary_trim = matches!(record, Pending::Trimming { .. }) && !pacer.limited();
+    if bad.is_none()
+        && ordinary_trim
+        && !pass
+            .work
+            .reserve_claims(&cargo_locks, renamed.len(), marker_entries)
+    {
+        bad = Some("work limit reached before trim claim verification".to_owned());
     }
     if let Some(reason) = bad {
         return roll_back(
@@ -7025,7 +7061,6 @@ fn trim(
     let mut claimed_copies: Vec<Option<ClaimedCopy>> = (0..renamed.len()).map(|_| None).collect();
     // Items that the lookup refused before any delete started: nothing is gone.
     let mut refused: Vec<(&Item, String)> = Vec::new();
-    let ordinary_trim = matches!(record, Pending::Trimming { .. }) && !pacer.limited();
     if ordinary_trim && !renamed.is_empty() {
         let mut asides = Vec::new();
         for (idx, m) in renamed.iter().enumerate() {
@@ -7918,9 +7953,14 @@ fn finish_one(
                     };
                 }
             };
-            if !work.room_for(2 * cargo_locks.looks(work.used)) {
+            let required = 2 * cargo_locks.looks(work.used);
+            if !work.room_for(required) {
                 return Outcome::Skipped {
-                    reason: "work limit for Cargo lock checks".to_owned(),
+                    reason: format!(
+                        "Cargo lock checks need {} entries (limit {})",
+                        work.used.saturating_add(required),
+                        work.max
+                    ),
                 };
             }
             if let Some(veto) = check_aside_use(&copy, aside, in_use, &mut work, &cargo_locks.locks)
@@ -8257,6 +8297,11 @@ fn finish_one(
                     verified.push((item, (work.used - before, work.marker_depth)));
                     continue;
                 };
+                if work.nested_lock {
+                    return Outcome::Skipped {
+                        reason: "a trim copy contains a Cargo lock name".to_owned(),
+                    };
+                }
                 let reason = match error {
                     TrimAsideError::Changed => ASIDE_CHANGED,
                     TrimAsideError::MarkerCheck | TrimAsideError::Read(_) => FAILED,
@@ -8371,7 +8416,6 @@ fn finish_one(
             let mut claim_indices = Vec::new();
             let mut refused = Vec::new();
             let lock_error = |error: io::Error| format!("a .cargo-lock can't be checked: {error}");
-            let mut last_scan = 0;
             let mut check_locks = |root: &crate::fsat::Dir| {
                 let before = work.used;
                 let Some(held) = cargo_lock_held_charged(root, &mut work).map_err(lock_error)?
@@ -8395,14 +8439,17 @@ fn finish_one(
                         }
                     }
                 }
-                last_scan = held.looks(scan);
+                let last_scan = held.looks(scan);
                 if !work.room_for((2 * last_scan).saturating_add(marker_entries))
-                    || !work.reserve(last_scan.saturating_add(marker_entries))
+                    || !work.reserve(last_scan)
                 {
                     return Err("work limit reached before trim claim verification".to_owned());
                 }
                 verify_cargo_locks(root, &mut work, &held.locks).map_err(lock_error)?;
                 if !claim_indices.is_empty() {
+                    if !work.reserve_claims(&held, claim_indices.len(), marker_entries) {
+                        return Err("work limit reached before trim claim verification".to_owned());
+                    }
                     probe_claim_descriptors(root, deepest)
                         .map_err(|error| format!("trim claim descriptor check failed: {error}"))?;
                 }
@@ -8473,7 +8520,6 @@ fn finish_one(
                             .zip(&copies)
                             .map(|(&i, copy)| (&*found[i].0, copy, found[i].2))
                             .collect();
-                        work.reserved = last_scan;
                         if let Err(err) =
                             finish_trim_claim(home, &fresh, root_ids, &mut rec, &check, &mut work)
                         {
