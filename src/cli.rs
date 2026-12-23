@@ -165,17 +165,15 @@ enum Command {
         #[arg(last = true, value_name = "CARGO ARGS")]
         cargo: Vec<OsString>,
     },
-    /// Plan (dry run) or apply the pruning of the targets ferric manages
-    /// (phase 05): whole deletes of surplus targets, trims of aged
-    /// incremental state and dSYMs. Runs `kache gc` after a deletion.
+    /// Show a pruning plan. Removal is turned off in this version.
     Prune {
-        /// Carry the plan out (default: dry run, nothing changes).
+        /// Request removal (unavailable in this version).
         #[arg(long)]
         apply: bool,
         /// Only this target. It never overrides the managed predicate.
         #[arg(long, value_name = "T")]
         target: Option<PathBuf>,
-        /// With --target and `managed_roots` evidence only: delete the
+        /// With --target and `managed_roots` evidence only: plan to delete the
         /// whole target if it is idle long enough ([prune] delete_idle_days).
         #[arg(long, requires = "target")]
         delete: bool,
@@ -328,6 +326,10 @@ pub fn run() -> ExitCode {
             return ExitCode::from(u8::try_from(code).unwrap_or(exit::USAGE));
         }
     };
+
+    if matches!(cli.command, Command::Prune { apply: true, .. }) {
+        return report_error(crate::prune::DeleteOff.into());
+    }
 
     if let Command::Kache { args } = &cli.command
         && !kachecmd::allowed(args)
@@ -803,12 +805,10 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
         Command::PruneSweep => {
             // The off switches, read again with this worker's own config: a
             // switch turned off after the build started stops the sweep.
-            if std::env::var_os(crate::sweep::WORKER_ENV).is_none_or(|v| v != "1") {
-                anyhow::bail!(
-                    "`ferric {}` is the background sweep, which the shim starts after a \
-                     build; to delete by hand, run `ferric prune --incremental --apply`",
-                    crate::sweep::SUBCOMMAND
-                );
+            if cfg.prune.incremental_delete
+                || std::env::var_os(crate::sweep::WORKER_ENV).is_none_or(|v| v != "1")
+            {
+                return Ok(report_error(crate::prune::DeleteOff.into()));
             }
             if !crate::sweep::enabled(cfg) {
                 return Ok(ExitCode::SUCCESS);
@@ -822,9 +822,7 @@ fn execute(home: &Home, cfg: &Config, command: Command) -> anyhow::Result<ExitCo
                 return Ok(ExitCode::SUCCESS);
             };
             crate::events::emit(home, "prune.sweep_claimed", serde_json::json!({}));
-            // Deletion is opt-in ([prune] incremental_delete, off by
-            // default): without it the worker only plans and reports.
-            let apply = cfg.prune.incremental_delete;
+            let apply = false;
             // Low disk priority too, not only CPU (nice 10): the hourly walk
             // must not slow builds. Only the plan-only pass:
             // the opt-in deletes keep their normal priority.

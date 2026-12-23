@@ -738,6 +738,7 @@ fn hints_provider_drains_both_streams_and_rejects_oversize() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_surplus_target_is_deleted_and_its_entry_says_so() {
     let lab = lab(1);
     lab.build(0);
@@ -819,10 +820,7 @@ fn targets_ferric_does_not_manage_are_never_touched() {
         stray.join("debug").is_dir(),
         "an unregistered target was deleted"
     );
-    assert!(
-        !lab.target(0).exists(),
-        "the managed surplus target wasn't deleted"
-    );
+    assert!(lab.target(0).exists(), "the managed surplus target changed");
 }
 
 #[test]
@@ -916,6 +914,7 @@ fn a_symlinked_or_nonstandard_target_is_never_managed() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn prune_checks_active_build_directories_and_reclaims_abandoned_claims() {
     let lab = lab(1);
     lab.build(0);
@@ -982,7 +981,7 @@ fn a_target_whose_lease_a_build_holds_is_skipped() {
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     let held = ferric::lease::shared(&home, &lab.id(&t), || {}).unwrap();
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
-    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(t.join("debug").is_dir());
     drop(held);
 }
@@ -990,6 +989,7 @@ fn a_target_whose_lease_a_build_holds_is_skipped() {
 const TRIM_BUSY: &str = "another pruner holds the trim removal lock";
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_removal_lock_is_checked_before_the_target_lease() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, false, 1);
@@ -1032,13 +1032,14 @@ fn a_busy_trim_removal_lock_prevents_publication() {
     let cfg = lab.cfg();
     let plan = lab.plan_for(&cfg, Some(&hints), &target);
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
-    assert_eq!(outcome, trim_busy(), "ordinary trim must skip a busy lock");
+    assert_eq!(outcome, Outcome::DeleteOff);
     unchanged();
     assert_eq!(pending_of(&lab, &target), None);
     assert_eq!(fs::read(&plan.items[0].path).unwrap(), b"copy");
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_removal_locks_are_independent_per_target() {
     let lab = lab(2);
     let first = cleanup_copies(&lab, false, 1);
@@ -1071,14 +1072,13 @@ fn a_trim_removal_lock_open_error_stops_the_pass() {
     let name = format!("{}.trim", lab.id(&target));
     leases.make_child(name.as_ref()).unwrap();
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
-    assert!(
-        matches!(outcome, Outcome::Failed { error } if error.starts_with("trim removal lock:"))
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     unchanged();
     assert_eq!(fs::read(&plan.items[0].path).unwrap(), b"copy");
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_removal_lock_io_error_is_not_contention() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, true, 1);
@@ -1131,12 +1131,10 @@ fn a_held_cargo_lock_stops_the_whole_target_rename() {
         .open(t.join("debug/.cargo-lock"))
         .unwrap();
     lock.lock().unwrap();
+    assert!(prune::walk_cargo_lock_held(&t, 0).unwrap());
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(
         t.join("debug").is_dir(),
         "a target with a held .cargo-lock was deleted"
@@ -1161,12 +1159,10 @@ fn a_held_cargo_lock_in_the_target_root_stops_the_whole_target_rename() {
         .open(t.join(".cargo-lock"))
         .unwrap();
     lock.lock().unwrap();
+    assert!(prune::walk_cargo_lock_held(&t, 0).unwrap());
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(t.join("debug").is_dir(), "{outcome:?}");
 }
 
@@ -1183,12 +1179,13 @@ fn a_held_cargo_lock_in_the_target_root_stops_the_trim() {
         .open(t.join(".cargo-lock"))
         .unwrap();
     lock.lock().unwrap();
-    let report = sweep_cli(&lab, &[]);
-    assert!(report.contains("holds a .cargo-lock"), "{report}");
-    assert_sweep_left_whole(&lab, &t, &all, &report);
+    assert!(prune::walk_cargo_lock_held(&t, 0).unwrap());
+    refused(&lab, &["prune", "--incremental", "--apply"]);
+    assert!(all[0].join("s/f").is_file());
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_cargo_lock_that_appears_after_the_scan_stops_the_trim() {
     let lab = lab(1);
     lab.build(0);
@@ -1205,6 +1202,7 @@ fn a_cargo_lock_that_appears_after_the_scan_stops_the_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_held_cargo_lock_that_is_replaced_after_the_scan_stops_the_trim() {
     let lab = lab(1);
     lab.build(0);
@@ -1222,6 +1220,7 @@ fn a_held_cargo_lock_that_is_replaced_after_the_scan_stops_the_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_held_cargo_lock_that_is_replaced_after_the_renames_puts_the_trim_back() {
     let lab = lab(1);
     lab.build(0);
@@ -1241,6 +1240,7 @@ fn a_held_cargo_lock_that_is_replaced_after_the_renames_puts_the_trim_back() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_lock_in_a_directory_that_appears_after_the_renames_puts_the_trim_back() {
     let lab = lab(1);
     lab.build(0);
@@ -1256,6 +1256,7 @@ fn a_lock_in_a_directory_that_appears_after_the_renames_puts_the_trim_back() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_profile_that_appears_after_the_scan_with_a_lock_stops_the_trim() {
     let lab = lab(1);
     lab.build(0);
@@ -1272,6 +1273,7 @@ fn a_profile_that_appears_after_the_scan_with_a_lock_stops_the_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_cargo_lock_that_changes_after_the_rename_puts_the_target_back() {
     let lab = lab(1);
     lab.build(0);
@@ -1303,6 +1305,7 @@ fn a_cargo_lock_that_changes_after_the_rename_puts_the_target_back() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_profile_created_before_the_verify_of_the_renamed_copy_puts_the_target_back() {
     let lab = lab(1);
     lab.build(0);
@@ -1334,6 +1337,7 @@ fn a_profile_created_before_the_verify_of_the_renamed_copy_puts_the_target_back(
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn another_directory_at_the_aside_name_is_never_put_back_as_the_target() {
     for source in [false, true] {
         let lab = lab(1);
@@ -1374,6 +1378,7 @@ fn another_directory_at_the_aside_name_is_never_put_back_as_the_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn another_directory_at_the_aside_name_after_the_checks_is_never_put_back_as_the_target() {
     let lab = lab(1);
     lab.build(0);
@@ -1412,6 +1417,7 @@ fn another_directory_at_the_aside_name_after_the_checks_is_never_put_back_as_the
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_source_check_looks_in_the_directory_that_was_checked() {
     let lab = lab(1);
     lab.build(0);
@@ -1461,6 +1467,7 @@ fn the_source_check_looks_in_the_directory_that_was_checked() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_rename_that_cannot_be_made_durable_goes_back_before_the_locks_are_let_go() {
     let lab = lab(1);
     lab.build(0);
@@ -1525,6 +1532,7 @@ fn a_rename_that_cannot_be_made_durable_goes_back_before_the_locks_are_let_go() 
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_leftover_copy_is_not_removed_before_the_worktree_directory_is_synced() {
     let lab = lab(1);
     lab.build(0);
@@ -1590,6 +1598,7 @@ fn whole_target_recovery_record(lab: &Lab) -> (PathBuf, PathBuf, ferric::target:
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_recovery_checks_the_worktree_when_an_aside_is_missing() {
     let lab = lab(1);
     lab.build(0);
@@ -1624,6 +1633,7 @@ fn whole_target_recovery_checks_the_worktree_when_an_aside_is_missing() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_recovery_keeps_the_record_when_the_absence_sync_fails() {
     let lab = lab(1);
     lab.build(0);
@@ -1642,6 +1652,7 @@ fn whole_target_recovery_keeps_the_record_when_the_absence_sync_fails() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_recovery_checks_the_absent_name_at_clear() {
     let lab = lab(1);
     lab.build(0);
@@ -1677,6 +1688,7 @@ const UNCONFIRMED_TRIM_CLAIM: &str = "the record update could not be confirmed. 
     do not delete or move its paths by hand";
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_recovery_distinguishes_a_changed_record_from_a_present_copy() {
     let lab = lab(1);
     lab.build(0);
@@ -1700,6 +1712,7 @@ fn whole_target_recovery_distinguishes_a_changed_record_from_a_present_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn recovery_skips_the_clear_when_the_registration_is_absent() {
     for trim in [false, true] {
         let lab = lab(1);
@@ -1736,6 +1749,7 @@ fn recovery_skips_the_clear_when_the_registration_is_absent() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_recovery_checks_the_worktree_before_removal() {
     let lab = lab(1);
     lab.build(0);
@@ -1773,6 +1787,7 @@ fn whole_target_recovery_checks_the_worktree_before_removal() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_recovery_keeps_the_copy_when_the_mount_list_fails() {
     let lab = lab(1);
     lab.build(0);
@@ -1816,6 +1831,7 @@ fn a_leftover_copy_with_more_locks_than_the_cap_is_still_probed() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_in_use_copy_is_renamed_back_and_a_recreated_target_is_a_conflict() {
     let lab = lab(2);
     lab.build(0);
@@ -1867,6 +1883,7 @@ fn an_in_use_copy_is_renamed_back_and_a_recreated_target_is_a_conflict() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn two_pruners_delete_once() {
     // Two pruners at the same time: the first holds its locks (paused)
     // while the second runs its whole pass. Exactly one deletes.
@@ -1909,6 +1926,7 @@ fn two_pruners_delete_once() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_leftover_aside_is_finished_only_from_its_record() {
     let lab = lab(2);
     lab.build(0);
@@ -1971,6 +1989,7 @@ fn a_leftover_aside_is_finished_only_from_its_record() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_removes_only_aged_items() {
     let lab = lab(1);
     lab.build(0);
@@ -2108,6 +2127,7 @@ impl Drop for Squatter {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_build_waiting_on_a_delete_is_admitted_again_into_a_fresh_target() {
     // The pruner holds the lease (paused after taking its locks). A build
     // of w0 begins admission and waits on the lease. The pruner deletes
@@ -2170,6 +2190,7 @@ fn a_build_waiting_on_a_delete_is_admitted_again_into_a_fresh_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_build_after_a_prune_is_admitted_at_once() {
     let lab = lab(1);
     lab.build(0);
@@ -2184,6 +2205,7 @@ fn a_build_after_a_prune_is_admitted_at_once() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_in_use_copy_is_renamed_back_before_a_waiting_build_sees_it() {
     // A process works inside the target. The pruner renames the target
     // aside, finds that process, and renames it back while it still holds
@@ -2225,6 +2247,7 @@ fn an_in_use_copy_is_renamed_back_before_a_waiting_build_sees_it() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn source_that_appears_in_the_aside_copy_stops_the_delete() {
     let lab = lab(1);
     lab.build(0);
@@ -2466,7 +2489,7 @@ fn a_hint_that_changes_after_the_plan_never_becomes_another_action() {
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     assert_eq!(plan.action, Action::Delete);
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(t.join("debug").is_dir(), "a delete ran on changed evidence");
 }
 
@@ -2496,6 +2519,7 @@ fn a_trim_item_used_after_the_plan_is_kept() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn leftover_recovery_honors_protection_and_sets_the_state() {
     let lab = lab(2);
     lab.build(0);
@@ -2550,6 +2574,7 @@ fn leftover_recovery_honors_protection_and_sets_the_state() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_parent_swapped_for_a_symlink_after_the_checks_never_redirects_a_trim() {
     // The trim has checked its items and recorded them. Then a process
     // replaces the item's parent directory with a symlink to an outside
@@ -2585,6 +2610,7 @@ fn a_parent_swapped_for_a_symlink_after_the_checks_never_redirects_a_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_each_aside_before_deletion() {
     for case in [
         "clean",
@@ -2737,6 +2763,7 @@ fn busy(_: &[&Path], _: bool) -> std::io::Result<Option<String>> {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_process_veto_in_trim_recovery_keeps_the_count_of_the_asides_that_stay() {
     let lab = lab(1);
     lab.build(0);
@@ -2798,6 +2825,7 @@ fn a_process_veto_in_trim_recovery_keeps_the_count_of_the_asides_that_stay() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_copy_replaced_after_the_lookup_is_reported_as_not_measured() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2876,6 +2904,7 @@ fn finish_leftovers_after_the_lock(lab: &Lab) -> Outcome {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_leaves_the_copies_while_a_cargo_holds_a_lock() {
     for case in ["profile", "root"] {
         let lab = lab(1);
@@ -2934,6 +2963,7 @@ fn trim_recovery_leaves_the_copies_while_a_cargo_holds_a_lock() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_holds_cargo_locks_through_claim_publication_and_verification() {
     let lab = lab(1);
     lab.build(0);
@@ -2976,6 +3006,7 @@ fn trim_recovery_holds_cargo_locks_through_claim_publication_and_verification() 
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_its_copy_when_the_target_changes() {
     let lab = lab(1);
     lab.build(0);
@@ -3029,6 +3060,7 @@ fn trim_recovery_keeps_its_copy_when_the_target_changes() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_its_copy_when_the_target_path_changes_early() {
     let lab = lab(1);
     lab.build(0);
@@ -3076,6 +3108,7 @@ fn trim_recovery_keeps_its_copy_when_the_target_path_changes_early() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_its_record_when_the_target_changes() {
     let lab = lab(1);
     lab.build(0);
@@ -3125,6 +3158,7 @@ fn trim_recovery_keeps_its_record_when_the_target_changes() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_its_copy_when_the_target_changes_twice() {
     let lab = lab(1);
     lab.build(0);
@@ -3185,6 +3219,7 @@ fn trim_recovery_keeps_its_copy_when_the_target_changes_twice() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_every_copy_when_a_parent_changes() {
     let lab = lab(1);
     lab.build(0);
@@ -3245,6 +3280,7 @@ fn trim_recovery_keeps_every_copy_when_a_parent_changes() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_counts_the_parent_of_every_found_copy() {
     let lab = lab(1);
     lab.build(0);
@@ -3301,6 +3337,7 @@ fn trim_recovery_counts_the_parent_of_every_found_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_the_proof_directory_by_the_final_check() {
     let lab = lab(1);
     lab.build(0);
@@ -3339,6 +3376,7 @@ fn trim_recovery_checks_the_proof_directory_by_the_final_check() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_clears_its_record_when_the_worktree_shows_no_target() {
     let lab = lab(1);
     lab.build(0);
@@ -3368,6 +3406,7 @@ fn trim_recovery_clears_its_record_when_the_worktree_shows_no_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_every_parent_together_at_the_end() {
     let lab = lab(1);
     lab.build(0);
@@ -3432,6 +3471,7 @@ fn trim_recovery_checks_every_parent_together_at_the_end() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_a_proof_inside_the_target_against_the_root() {
     let lab = lab(1);
     lab.build(0);
@@ -3467,6 +3507,7 @@ fn trim_recovery_checks_a_proof_inside_the_target_against_the_root() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_every_missing_name_together_at_the_end() {
     let lab = lab(1);
     lab.build(0);
@@ -3503,6 +3544,7 @@ fn trim_recovery_checks_every_missing_name_together_at_the_end() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_the_proofs_together_under_the_clear() {
     let lab = lab(1);
     lab.build(0);
@@ -3539,6 +3581,7 @@ fn trim_recovery_checks_the_proofs_together_under_the_clear() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_the_parent_of_every_aside() {
     let lab = lab(1);
     lab.build(0);
@@ -3597,6 +3640,7 @@ fn trim_recovery_checks_the_parent_of_every_aside() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_applies_the_root_identity_check_to_a_worktree_proof() {
     let lab = lab(1);
     lab.build(0);
@@ -3692,6 +3736,7 @@ fn trim_claim_record(lab: &Lab, name: &str) -> (PathBuf, PathBuf) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_clears_v2_and_unversioned_claims_after_verified_absence() {
     for name in [
         ".ferric-claim-v2-1111111111111111",
@@ -3723,6 +3768,7 @@ fn trim_recovery_clears_v2_and_unversioned_claims_after_verified_absence() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn returning_copy_blocks_clear() {
     let lab = lab(1);
     lab.build(0);
@@ -3816,6 +3862,7 @@ fn check_claim_hold(lab: &Lab, target: &Path, expected: &str) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_an_unbound_claim() {
     let lab = lab(1);
     let target = two_absent_claims(&lab, false);
@@ -3823,6 +3870,7 @@ fn trim_claim_recovery_holds_an_unbound_claim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_mixed_versions() {
     let lab = lab(1);
     let target = two_absent_claims(&lab, true);
@@ -3830,6 +3878,7 @@ fn trim_claim_recovery_holds_mixed_versions() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_an_unversioned_claim() {
     let lab = lab(1);
     lab.build(0);
@@ -3841,6 +3890,7 @@ fn trim_claim_recovery_holds_an_unversioned_claim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_malformed_reserved_names() {
     for name in [".ferric-claim-v2-short", ".ferric-claim-111111111111111z"] {
         let lab = lab(1);
@@ -3859,6 +3909,7 @@ fn claim_fixture() -> (Lab, PathBuf, PathBuf) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_does_not_clear_after_a_failed_lookup() {
     let (lab, target, _) = claim_fixture();
     let parent = target.join("debug/incremental");
@@ -3870,6 +3921,7 @@ fn trim_claim_recovery_does_not_clear_after_a_failed_lookup() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_duplicate_claims() {
     let (lab, target, _) = claim_fixture();
     let home = lab.sb.home();
@@ -3884,6 +3936,7 @@ fn trim_claim_recovery_holds_duplicate_claims() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_a_replaced_copy() {
     let (lab, target, copy) = claim_fixture();
     fs::rename(&copy, target.join("saved")).unwrap();
@@ -3892,6 +3945,7 @@ fn trim_claim_recovery_holds_a_replaced_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_an_extra_entry() {
     let (lab, target, copy) = claim_fixture();
     fs::write(copy.with_file_name("extra"), b"extra").unwrap();
@@ -3899,6 +3953,7 @@ fn trim_claim_recovery_holds_an_extra_entry() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_at_the_work_limit() {
     let (lab, target, copy) = claim_fixture();
     fs::rename(copy, target.join("saved")).unwrap();
@@ -3945,6 +4000,7 @@ fn claim_recovery_result(lab: &Lab, faults: &str) -> serde_json::Value {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_removes_no_copy_from_a_mixed_batch() {
     let lab = lab(1);
     let target = two_absent_claims(&lab, true);
@@ -3968,6 +4024,7 @@ fn trim_claim_recovery_removes_no_copy_from_a_mixed_batch() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_both_copies_on_a_marker_veto() {
     let (lab, target, _, second) = claim_with_marker_veto();
     let cfg = lab.cfg();
@@ -3981,6 +4038,7 @@ fn trim_claim_recovery_holds_both_copies_on_a_marker_veto() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_a_working_directory_inside_the_copy() {
     let (lab, target, copy) = claim_fixture();
     let cfg = lab.cfg();
@@ -4002,6 +4060,7 @@ fn trim_claim_recovery_holds_a_working_directory_inside_the_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_refuses_a_mount_veto() {
     let (lab, target, _) = claim_fixture();
     let check = intact_claim(&lab, &target);
@@ -4020,6 +4079,7 @@ const SURVIVING_COPY_REASON: &str = "removal claim held: trim claim removal is n
                                      Do not delete or move these paths by hand.";
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_a_surviving_v2_copy_with_a_fixed_reason() {
     let (lab, target, _) = claim_fixture();
     let check = intact_claim(&lab, &target);
@@ -4034,6 +4094,7 @@ fn trim_claim_recovery_holds_a_surviving_v2_copy_with_a_fixed_reason() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_the_record_when_the_full_path_lookup_fails() {
     let lab = lab(1);
     lab.build(0);
@@ -4063,6 +4124,7 @@ fn trim_recovery_keeps_the_record_when_the_full_path_lookup_fails() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_each_opened_directory_against_the_one_seen() {
     let lab = lab(1);
     lab.build(0);
@@ -4104,6 +4166,7 @@ fn trim_recovery_checks_each_opened_directory_against_the_one_seen() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_a_removed_name_at_the_clear() {
     let lab = lab(1);
     lab.build(0);
@@ -4138,6 +4201,7 @@ fn trim_recovery_checks_a_removed_name_at_the_clear() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_a_name_that_the_pass_removed_at_the_clear() {
     let lab = lab(1);
     lab.build(0);
@@ -4171,6 +4235,7 @@ fn trim_recovery_checks_a_name_that_the_pass_removed_at_the_clear() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_the_parent_path_and_the_opened_root_together() {
     let lab = lab(1);
     lab.build(0);
@@ -4206,6 +4271,7 @@ fn trim_recovery_checks_the_parent_path_and_the_opened_root_together() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_a_record_that_is_another_one_at_the_clear() {
     let lab = lab(1);
     lab.build(0);
@@ -4249,6 +4315,7 @@ fn trim_recovery_reports_a_record_that_is_another_one_at_the_clear() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_the_cause_of_a_directory_that_cannot_be_synced() {
     let lab = lab(1);
     lab.build(0);
@@ -4273,6 +4340,7 @@ fn trim_recovery_reports_the_cause_of_a_directory_that_cannot_be_synced() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_a_refused_delete_as_kept() {
     let lab = lab(1);
     lab.build(0);
@@ -4316,6 +4384,7 @@ fn trim_recovery_reports_a_refused_delete_as_kept() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_reports_a_refused_delete_as_kept() {
     let lab = lab(1);
     lab.build(0);
@@ -4341,6 +4410,7 @@ fn a_trim_reports_a_refused_delete_as_kept() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_a_copy_whose_size_is_not_known() {
     let lab = lab(1);
     lab.build(0);
@@ -4401,6 +4471,7 @@ fn trim_files(dir: &Path, empty: bool) -> [u64; 2] {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_counts_a_delete_that_failed_after_it_started() {
     check_failed_trim_recovery(false);
     check_failed_trim_recovery(true);
@@ -4441,6 +4512,7 @@ fn check_failed_trim_recovery(empty: bool) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_zero_byte_progress_before_a_skipped_copy() {
     use ferric::target::Pending;
 
@@ -4505,6 +4577,7 @@ fn trim_recovery_keeps_zero_byte_progress_before_a_skipped_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_a_refused_item_whose_entry_is_missing() {
     let lab = lab(1);
     lab.build(0);
@@ -4542,6 +4615,7 @@ fn trim_recovery_keeps_a_refused_item_whose_entry_is_missing() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_a_copy_when_removal_is_refused() {
     let lab = lab(1);
     lab.build(0);
@@ -4572,6 +4646,7 @@ fn trim_recovery_keeps_a_copy_when_removal_is_refused() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_keeps_a_copy_when_removal_is_refused() {
     let lab = lab(1);
     lab.build(0);
@@ -4593,6 +4668,7 @@ fn a_trim_keeps_a_copy_when_removal_is_refused() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_a_copy_with_an_incomplete_measurement() {
     let lab = lab(1);
     lab.build(0);
@@ -4618,6 +4694,7 @@ fn trim_recovery_keeps_a_copy_with_an_incomplete_measurement() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_a_copy_when_its_entries_cannot_be_listed() {
     let lab = lab(1);
     lab.build(0);
@@ -4643,6 +4720,7 @@ fn trim_recovery_keeps_a_copy_when_its_entries_cannot_be_listed() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_a_copy_when_no_entry_was_removed() {
     let lab = lab(1);
     lab.build(0);
@@ -4677,6 +4755,7 @@ fn trim_recovery_keeps_a_copy_when_no_entry_was_removed() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_no_bytes_for_an_absent_copy() {
     let lab = lab(1);
     lab.build(0);
@@ -4706,6 +4785,7 @@ fn trim_recovery_reports_no_bytes_for_an_absent_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_reports_no_bytes_for_an_absent_copy() {
     let lab = lab(1);
     lab.build(0);
@@ -4720,6 +4800,7 @@ fn a_trim_reports_no_bytes_for_an_absent_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_reports_no_bytes_for_a_failed_rename() {
     let lab = lab(1);
     lab.build(0);
@@ -4736,6 +4817,7 @@ fn a_trim_reports_no_bytes_for_a_failed_rename() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_recovery_counts_bytes_from_an_incomplete_measurement() {
     let lab = lab(1);
     lab.build(0);
@@ -4775,6 +4857,7 @@ fn whole_target_recovery_counts_bytes_from_an_incomplete_measurement() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_a_busy_lease_at_the_clear() {
     let lab = lab(1);
     lab.build(0);
@@ -4811,6 +4894,7 @@ fn trim_recovery_reports_a_busy_lease_at_the_clear() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_a_clear_that_the_registry_refuses() {
     let lab = lab(1);
     lab.build(0);
@@ -4832,6 +4916,7 @@ fn trim_recovery_reports_a_clear_that_the_registry_refuses() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_a_clear_that_is_not_durable() {
     let lab = lab(1);
     lab.build(0);
@@ -4856,6 +4941,7 @@ fn trim_recovery_reports_a_clear_that_is_not_durable() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_checks_a_copy_directly_under_the_target_too() {
     let lab = lab(1);
     lab.build(0);
@@ -4904,6 +4990,7 @@ fn trim_recovery_checks_a_copy_directly_under_the_target_too() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_no_copy_is_left() {
     let lab = lab(1);
     lab.build(0);
@@ -4947,6 +5034,7 @@ fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_no_copy_is_left
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reuses_parent_descriptors_for_siblings_under_fd_limit() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, true, 160);
@@ -4970,6 +5058,7 @@ fn trim_recovery_reuses_parent_descriptors_for_siblings_under_fd_limit() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_every_copy_when_a_parent_cannot_be_opened() {
     let lab = lab(1);
     lab.build(0);
@@ -5015,6 +5104,7 @@ fn trim_recovery_keeps_every_copy_when_a_parent_cannot_be_opened() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_the_parent_is_gone() {
     let lab = lab(1);
     lab.build(0);
@@ -5131,6 +5221,7 @@ fn trim_recovery_never_follows_a_symlinked_parent() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_reports_the_items_it_could_not_move() {
     let lab = lab(1);
     lab.build(0);
@@ -5184,7 +5275,7 @@ fn an_explicit_delete_needs_the_target_idle_at_apply_time() {
     // A build ran after the plan.
     set_last_used(ferric::events::now_ms());
     let outcome = prune::apply(&home, &cfg, None, &plan, &idle);
-    assert!(matches!(outcome, Outcome::Skipped { .. }), "{outcome:?}");
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(t.join("debug").is_dir());
 }
 
@@ -5220,14 +5311,12 @@ fn managed_roots_delete_keeps_a_target_with_a_fresh_use_stamp() {
     let fresh = prune::plan(&home, &cfg, None, &options).remove(0);
     assert_ne!(fresh.action, Action::Delete);
     let outcome = prune::apply(&home, &cfg, None, &plan, &idle);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason == "it was used within [prune] delete_idle_days"),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(target.join("debug").is_dir());
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn leftover_recovery_honors_target_and_a_returned_binary_keeps_its_dsym() {
     let lab = lab(2);
     lab.build(0);
@@ -5292,6 +5381,7 @@ fn leftover_recovery_honors_target_and_a_returned_binary_keeps_its_dsym() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_that_freed_some_bytes_still_runs_kache_gc() {
     // Two aged items. One's directory can't be written, so its rename
     // fails. The other is trimmed. The pass freed bytes, so `kache gc`
@@ -5326,6 +5416,7 @@ fn a_trim_that_freed_some_bytes_still_runs_kache_gc() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_directory_swapped_in_under_the_aside_name_is_never_emptied() {
     // The delete checked its aside copy. Before it opens the copy to empty
     // it, a process moves the copy away and puts W/src under its name. The
@@ -5370,6 +5461,7 @@ fn directories_are_never_opened_through_a_symlinked_parent() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_directory_swapped_in_below_the_aside_is_never_emptied() {
     // The delete is emptying its aside copy. Just before it opens the
     // copy's `debug` directory, a process moves `debug` away and puts W/src
@@ -5405,6 +5497,7 @@ fn a_directory_swapped_in_below_the_aside_is_never_emptied() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_file_aside_that_became_a_directory_is_never_emptied() {
     // A trim renamed an orphan `.dsym.tar` file aside. Before it unlinks
     // the file, a process puts W/src under that name. A file is only ever
@@ -5455,6 +5548,7 @@ fn assert_claiming(lab: &Lab, target: &Path, expected: &ferric::target::Pending,
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_second_pruner_leaves_the_active_removal_record() {
     let lab = lab(1);
     lab.build(0);
@@ -5493,6 +5587,7 @@ fn a_second_pruner_leaves_the_active_removal_record() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_second_pruner_keeps_the_trim_claim_until_cleanup_finishes() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, false, 1);
@@ -5521,6 +5616,7 @@ fn a_second_pruner_keeps_the_trim_claim_until_cleanup_finishes() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_removal_stays_locked_through_the_record_update() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, false, 1);
@@ -5543,6 +5639,7 @@ fn trim_removal_stays_locked_through_the_record_update() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_second_pruner_keeps_trimming_recovery_exclusive() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, true, 1);
@@ -5553,6 +5650,7 @@ fn a_second_pruner_keeps_trimming_recovery_exclusive() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_second_pruner_keeps_claim_recovery_exclusive() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, false, 1);
@@ -5616,6 +5714,7 @@ fn check_recovery_clear(lab: &Lab, target: &Path, trimming: bool) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_prune_keeps_a_directory_at_the_original_aside_name() {
     use ferric::target::Pending;
 
@@ -5701,16 +5800,19 @@ fn check_interrupted_claim(point: &str, moved: bool) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn interrupted_claim_after_intent_stays_for_a_person() {
     check_interrupted_claim("prune.claim-recorded", false);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn interrupted_claim_after_rename_stays_for_a_person() {
     check_interrupted_claim("prune.claim-renamed", true);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn failed_claim_sync_preserves_the_record_and_both_locations() {
     let lab = lab(1);
     lab.build(0);
@@ -5745,6 +5847,7 @@ fn failed_claim_sync_preserves_the_record_and_both_locations() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_reports_partial_when_clear_fails() {
     let lab = lab(1);
     lab.build(0);
@@ -5769,6 +5872,7 @@ fn whole_target_delete_reports_partial_when_clear_fails() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_keeps_a_replaced_claim_directory() {
     let lab = lab(1);
     lab.build(0);
@@ -5807,6 +5911,7 @@ fn whole_target_delete_keeps_a_replaced_claim_directory() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_stops_when_the_claim_directory_moves_aside() {
     let lab = lab(1);
     lab.build(0);
@@ -5841,6 +5946,7 @@ fn whole_target_delete_stops_when_the_claim_directory_moves_aside() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_skips_stale_conflict_when_claim_moves_during_git_scan() {
     let lab = lab(1);
     lab.build(0);
@@ -5878,6 +5984,7 @@ fn whole_target_delete_skips_stale_conflict_when_claim_moves_during_git_scan() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_keeps_claim_when_copy_vanishes_before_remove() {
     let lab = lab(1);
     lab.build(0);
@@ -5914,6 +6021,7 @@ fn whole_target_delete_keeps_claim_when_copy_vanishes_before_remove() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_stops_when_worktree_moves_before_removal() {
     let lab = lab(1);
     lab.build(0);
@@ -5956,6 +6064,7 @@ fn whole_target_delete_stops_when_worktree_moves_before_removal() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_keeps_unrelated_empty_dir_at_copy_name() {
     let lab = lab(1);
     lab.build(0);
@@ -5992,6 +6101,7 @@ fn whole_target_delete_keeps_unrelated_empty_dir_at_copy_name() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_recovery_refuses_absence_in_replacement_worktree_and_legacy_record() {
     let lab = lab(2);
     lab.build(0);
@@ -6040,6 +6150,7 @@ fn whole_target_recovery_refuses_absence_in_replacement_worktree_and_legacy_reco
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_refusal_before_first_unlink_counts_zero_bytes() {
     let lab = lab(1);
     lab.build(0);
@@ -6068,6 +6179,7 @@ fn whole_target_delete_refusal_before_first_unlink_counts_zero_bytes() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_claim_fsync_failure_prevents_moving_aside() {
     let lab = lab(1);
     lab.build(0);
@@ -6092,6 +6204,7 @@ fn whole_target_claim_fsync_failure_prevents_moving_aside() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_keeps_a_file_at_the_original_aside_name() {
     use ferric::target::Pending;
 
@@ -6177,11 +6290,13 @@ fn check_private_trim_name(recovery: bool) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_holds_a_private_directory_at_clear_retry() {
     check_private_trim_name(false);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trimming_recovery_holds_a_private_directory_at_clear() {
     check_private_trim_name(true);
 }
@@ -6209,6 +6324,7 @@ fn two_copy_retained_record(lab: &Lab) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_errors_report_each_retained_copy_once() {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
@@ -6287,6 +6403,7 @@ fn trim_claim_errors_report_each_retained_copy_once() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_failure_does_not_measure_a_copy_under_a_replaced_parent() {
     let lab = lab(1);
     lab.build(0);
@@ -6321,6 +6438,7 @@ fn trim_claim_failure_does_not_measure_a_copy_under_a_replaced_parent() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_two_claimed_copies_and_one_aside() {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -6373,6 +6491,7 @@ fn trim_recovery_reports_two_claimed_copies_and_one_aside() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_restores_trimming_record_for_retained_copy() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -6411,6 +6530,7 @@ fn trim_recovery_restores_trimming_record_for_retained_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_the_claim_when_the_retained_parent_sync_fails() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -6468,6 +6588,7 @@ fn trim_recovery_keeps_the_claim_when_the_retained_parent_sync_fails() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_claiming_when_retained_restore_fails() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -6512,6 +6633,7 @@ fn trim_recovery_keeps_claiming_when_retained_restore_fails() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_refuses_claimed_directory_with_marker_added_after_claim() {
     let lab = lab(1);
     lab.build(0);
@@ -6531,6 +6653,7 @@ fn ordinary_trim_refuses_claimed_directory_with_marker_added_after_claim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn paced_ordinary_trim_keeps_trimming_record_when_budget_defers_copy() {
     let lab = lab(1);
     lab.build(0);
@@ -6603,6 +6726,7 @@ fn unchanged_registration(lab: &Lab, target: &Path) -> impl FnOnce() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_progress_at_an_unconfirmed_record_update() {
     for case in ["absent", "cleared", "removed", "empty", "retained"] {
         let lab = lab(1);
@@ -6743,26 +6867,31 @@ fn check_trim_cleanup_after_clear(case: CleanupClear) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_leaves_the_empty_directory_when_recovery_clears_the_claim() {
     check_trim_cleanup_after_clear(CleanupClear::Apply);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reports_the_removed_copy_when_another_pruner_clears_the_claim() {
     check_trim_cleanup_after_clear(CleanupClear::Recovery);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_a_missing_registration_during_cleanup() {
     check_trim_cleanup_after_clear(CleanupClear::MissingRegistration);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_reports_a_missing_registry_during_cleanup() {
     check_trim_cleanup_after_clear(CleanupClear::MissingRegistry);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reports_the_record_of_another_trim() {
     let point = "prune.before-trim-cleanup-lease";
     check_other_trim(point, false);
@@ -6770,6 +6899,7 @@ fn trim_cleanup_reports_the_record_of_another_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reports_a_pending_record_at_the_final_check() {
     check_other_trim("prune.before-trim-record-update", false);
 }
@@ -6829,6 +6959,7 @@ fn check_other_trim(point: &str, sync_error: bool) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reports_a_pending_record_for_an_unclaimed_aside() {
     check_unclaimed_aside(false);
     check_unclaimed_aside(true);
@@ -6881,6 +7012,7 @@ fn check_unclaimed_aside(marked: bool) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_holds_the_target_lease_during_directory_removal() {
     let lab = lab(1);
     lab.build(0);
@@ -6943,16 +7075,19 @@ fn check_busy_trim_cleanup(recovery: bool, contents: &[u8]) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_keeps_the_claim_when_the_target_lease_is_busy() {
     check_busy_trim_cleanup(true, b"data");
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reports_an_empty_file_removal_when_busy() {
     check_busy_trim_cleanup(false, b"");
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reports_an_empty_recovery_copy_when_busy() {
     check_busy_trim_cleanup(true, b"");
 }
@@ -7083,51 +7218,61 @@ fn check_cleanup_pass(recovery: bool, check: CleanupCheck) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_shares_one_retry_window() {
     check_cleanup_pass(false, CleanupCheck::Busy);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_shares_one_recovery_retry_window() {
     check_cleanup_pass(true, CleanupCheck::Busy);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_retries_when_the_second_lease_is_busy() {
     check_cleanup_pass(false, CleanupCheck::BusyAfterMatch);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_retries_when_the_second_recovery_lease_is_busy() {
     check_cleanup_pass(true, CleanupCheck::BusyAfterMatch);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_skips_the_wait_after_a_successful_retry() {
     check_cleanup_pass(false, CleanupCheck::BusyAfterRetry);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_skips_the_wait_after_a_successful_recovery_retry() {
     check_cleanup_pass(true, CleanupCheck::BusyAfterRetry);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reuses_an_unchanged_registration() {
     check_cleanup_pass(false, CleanupCheck::Stable);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reuses_an_unchanged_recovery_registration() {
     check_cleanup_pass(true, CleanupCheck::Stable);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_decodes_for_a_distinct_equal_record() {
     check_cleanup_pass(true, CleanupCheck::EqualRecord);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reports_parent_sync_errors_with_and_without_a_busy_lease() {
     for busy in [false, true] {
         let lab = lab(1);
@@ -7220,16 +7365,19 @@ fn assert_cleanup_read_error(outcome: &serde_json::Value, event: &serde_json::Va
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reports_a_registry_open_error() {
     check_cleanup_open_error(true);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_reports_a_registration_open_error() {
     check_cleanup_open_error(false);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_cleanup_checks_the_registration_again_between_copies() {
     for case in ["changed", "missing", "malformed", "read", "stat", "mtime"] {
         let lab = lab(1);
@@ -7345,6 +7493,7 @@ fn trim_cleanup_checks_the_registration_again_between_copies() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_directory_removal_uses_recorded_private_name() {
     let lab = lab(1);
     lab.build(0);
@@ -7405,16 +7554,19 @@ fn assert_skipped_trim(lab: &Lab, path: &Path, reason: &str, claim: Option<&Path
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_marker_in_second_claimed_copy_leaves_both_copies_intact() {
     check_trim_marker_actions(false, false);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_reports_a_refused_item_with_held_copies() {
     check_trim_marker_actions(true, false);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_reports_a_failed_item_with_held_copies() {
     check_trim_marker_actions(false, true);
 }
@@ -7431,6 +7583,7 @@ fn assert_claim_prefix(claimed: &Path, prefix: &str) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_and_recovery_publish_v2_before_rename() {
     for recovery in [false, true] {
         let lab = lab(1);
@@ -7464,6 +7617,7 @@ fn ordinary_trim_and_recovery_publish_v2_before_rename() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_verification_requires_the_complete_batch() {
     for recovery in [false, true] {
         for (point, moved) in [
@@ -7516,6 +7670,7 @@ fn trim_verification_requires_the_complete_batch() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_verification_write_errors_keep_every_copy() {
     for recovery in [false, true] {
         for (fault, observed) in [
@@ -7564,6 +7719,7 @@ fn trim_verification_write_errors_keep_every_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_verification_rechecks_the_registration_and_root() {
     for recovery in [false, true] {
         for replace in ["registration", "intent", "root"] {
@@ -7659,16 +7815,19 @@ fn trim_with_stale_registration(recovery: bool) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_with_stale_registration() {
     trim_with_stale_registration(false);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_with_stale_registration() {
     trim_with_stale_registration(true);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn invalid_trim_verification_keeps_the_claim_visible() {
     use serde_json::json;
 
@@ -7886,6 +8045,7 @@ fn check_live_claim_failure(
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_distinguishes_empty_and_unmeasured_asides_on_stage_failure() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, false, 1);
@@ -7931,6 +8091,7 @@ fn ordinary_trim_distinguishes_empty_and_unmeasured_asides_on_stage_failure() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_reports_the_moved_prefix_of_eligible_asides() {
     use ferric::target::Pending;
 
@@ -8016,11 +8177,13 @@ fn ordinary_trim_reports_the_moved_prefix_of_eligible_asides() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_withholds_bytes_for_a_replaced_unmoved_aside() {
     check_unmoved_aside_replacement(false);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_withholds_bytes_for_an_unmoved_aside_under_a_replaced_parent() {
     check_unmoved_aside_replacement(true);
 }
@@ -8088,6 +8251,7 @@ fn check_unmoved_aside_replacement(replace_parent: bool) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_rechecks_claim_and_entry_identities_before_reporting_bytes() {
     let lab = lab(1);
     let target = cleanup_copies(&lab, false, 3);
@@ -8188,6 +8352,7 @@ fn claim_with_marker_veto() -> (Lab, PathBuf, PathBuf, PathBuf) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_marker_in_second_claimed_copy_reports_marker_veto_and_keeps_both() {
     let (lab, target, c0, c1) = claim_with_marker_veto();
     let record = pending_of(&lab, &target);
@@ -8222,6 +8387,7 @@ fn assert_work_limit_hold(report: &str, claimed: &Path) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
     let lab = lab(1);
     lab.build(0);
@@ -8267,6 +8433,7 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
     let lab = lab(1);
     lab.build(0);
@@ -8346,6 +8513,7 @@ fn assert_retryable_trim(lab: &Lab, cmd: std::process::Command, reason: &str) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_counts_absence_proofs_toward_the_parent_cap() {
     for missing_first in [false, true] {
         let lab = lab(1);
@@ -8377,6 +8545,7 @@ fn trim_recovery_counts_absence_proofs_toward_the_parent_cap() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_trimming_when_claim_verification_exceeds_work_limit() {
     let lab = lab(1);
     lab.build(0);
@@ -8394,6 +8563,7 @@ fn trim_recovery_keeps_trimming_when_claim_verification_exceeds_work_limit() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_trimming_when_claim_verification_lacks_descriptors() {
     let lab = lab(1);
     lab.build(0);
@@ -8415,6 +8585,7 @@ fn trim_recovery_keeps_trimming_when_claim_verification_lacks_descriptors() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_clears_absent_claim_and_refuses_replaced_parent() {
     let lab = lab(1);
     lab.build(0);
@@ -8484,6 +8655,7 @@ fn trim_claim_recovery_clears_absent_claim_and_refuses_replaced_parent() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_restores_trimming_when_an_earlier_aside_was_refused() {
     let lab = lab(1);
     lab.build(0);
@@ -8528,6 +8700,7 @@ fn ordinary_trim_restores_trimming_when_an_earlier_aside_was_refused() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_claim_recovery_holds_survivors_and_accepts_only_verified_empty_directories() {
     use std::os::unix::fs::PermissionsExt as _;
     let lab = lab(1);
@@ -8613,6 +8786,7 @@ fn trim_claim_recovery_holds_survivors_and_accepts_only_verified_empty_directori
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_restore_preserves_active_state_from_concurrent_build() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -8649,6 +8823,7 @@ fn trim_recovery_restore_preserves_active_state_from_concurrent_build() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_clears_claiming_when_an_earlier_item_was_skipped() {
     let lab = lab(1);
     lab.build(0);
@@ -8681,6 +8856,7 @@ fn ordinary_trim_clears_claiming_when_an_earlier_item_was_skipped() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_restore_excludes_already_absent_aside() {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -8713,6 +8889,7 @@ fn trim_recovery_restore_excludes_already_absent_aside() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_claim_records_private_removal_names_and_restores_on_enotempty() {
     let lab = lab(1);
     lab.build(0);
@@ -8783,6 +8960,7 @@ fn whole_target_claim_records_private_removal_names_and_restores_on_enotempty() 
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_recovery_refuses_present_aside_in_replacement_worktree() {
     let lab = lab(1);
     lab.build(0);
@@ -8817,6 +8995,7 @@ fn whole_target_recovery_refuses_present_aside_in_replacement_worktree() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_stops_between_directory_levels_when_worktree_moves() {
     let lab = lab(1);
     lab.build(0);
@@ -8865,6 +9044,7 @@ fn whole_target_delete_stops_between_directory_levels_when_worktree_moves() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_clear_retry_keeps_not_durable_observation() {
     let lab = lab(1);
     lab.build(0);
@@ -8927,6 +9107,7 @@ fn whole_target_delete_clear_retry_keeps_not_durable_observation() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_clear_retry_reports_not_cleared_when_no_write_lands() {
     let lab = lab(1);
     lab.build(0);
@@ -8974,6 +9155,7 @@ fn whole_target_clear_retry_reports_not_cleared_when_no_write_lands() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_clear_reads_the_registration_once_before_the_first_write() {
     let lab = lab(1);
     lab.build(0);
@@ -9019,6 +9201,7 @@ fn whole_target_clear_reads_the_registration_once_before_the_first_write() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_clear_retry_requires_the_same_registration_bytes() {
     let lab = lab(1);
     lab.build(0);
@@ -9052,6 +9235,7 @@ fn whole_target_clear_retry_requires_the_same_registration_bytes() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_clear_requires_the_pending_claim() {
     let point = "prune.before-clear-record";
     for case in ["different", "none", "absent", "recovery"] {
@@ -9107,6 +9291,7 @@ fn whole_target_clear_requires_the_pending_claim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_claim_prepub_cleanup_reports_error() {
     let lab = lab(1);
     lab.build(0);
@@ -9171,6 +9356,7 @@ fn whole_target_claim_prepub_cleanup_reports_error() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_clear_unreadable_uses_claim_wording_and_forget_refuses() {
     let lab = lab(2);
     lab.build(0);
@@ -9194,6 +9380,7 @@ fn assert_one_cleanup_sync(pauses: &Path) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn claim_staging_failure_syncs_the_cleanup_parent_once() {
     for (trim, recovery) in [(false, false), (false, true), (true, false), (true, true)] {
         let lab = lab(1);
@@ -9215,6 +9402,7 @@ fn claim_staging_failure_syncs_the_cleanup_parent_once() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn claim_cleanup_sync_failure_keeps_the_record_and_counts_the_copy() {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -9273,6 +9461,7 @@ fn claim_cleanup_sync_failure_keeps_the_record_and_counts_the_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_post_publish_claim_dir_failure_syncs_parent() {
     let lab = lab(1);
     lab.build(0);
@@ -9301,6 +9490,7 @@ fn whole_target_post_publish_claim_dir_failure_syncs_parent() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_delete_refuses_clear_when_private_dir_name_exists() {
     for point in ["prune.before-clear-pending", "prune.before-clear-record"] {
         for recovery in [false, true] {
@@ -9352,6 +9542,7 @@ fn whole_target_delete_refuses_clear_when_private_dir_name_exists() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn claim_open_failure_reports_the_unverified_directory() {
     let lab = lab(1);
     lab.build(0);
@@ -9391,6 +9582,7 @@ fn claim_open_failure_reports_the_unverified_directory() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn whole_target_claim_staging_sync_failure_leaves_no_orphan_claim_dir() {
     let lab = lab(1);
     lab.build(0);
@@ -9415,6 +9607,7 @@ fn whole_target_claim_staging_sync_failure_leaves_no_orphan_claim_dir() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_delete_that_fails_partway_still_runs_kache_gc() {
     let lab = lab(1);
     lab.build(0);
@@ -9476,6 +9669,7 @@ fn a_permission_error_never_clears_a_leftover_record() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn ordinary_trim_reports_partial_progress_and_runs_gc_only_for_freed_bytes() {
     check_ordinary_trim_progress(false);
     check_ordinary_trim_progress(true);
@@ -9569,20 +9763,12 @@ fn a_surviving_build_process_keeps_the_target_lease() {
         slots::usage(&lab.sb.pool(Pool::Build)).is_ok_and(|u| u.held.is_empty()),
         "the slots stayed with the survivor"
     );
-    let mut pruner = prune_cli(&lab, "surplus", &["--apply"], &[]);
-    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
-    assert!(
-        t.join("debug/held").exists(),
-        "deleted under a surviving build process: {}",
-        prune_out(&lab)
-    );
-    assert!(prune_out(&lab).contains("lease"), "{}", prune_out(&lab));
-    // Once it is gone, the lease is free and the prune goes ahead.
+    assert!(!lease_free(&lab, &t));
+    refused(&lab, &["prune", "--apply"]);
+    assert!(t.join("debug/held").exists());
     drop(cleanup);
     expect_release(&lab);
-    let mut pruner = prune_cli(&lab, "surplus", &["--apply"], &[]);
-    assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
-    assert!(!t.exists(), "{}", prune_out(&lab));
+    refused(&lab, &["prune", "--apply"]);
 }
 
 /// A small disk image attached (no window: `-nobrowse`) at a directory,
@@ -9668,10 +9854,7 @@ fn a_mount_inside_a_target_is_never_deleted_through() {
     let late = Image::attach(&scratch, &lab.target(1).join("debug/mnt"));
     fs::write(late.mountpoint.join("sentinel"), "keep").unwrap();
     let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &late_plan, &idle);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.starts_with("mount-point")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(
         lab.target(1).join("debug").is_dir(),
         "the target moved: {outcome:?}"
@@ -9737,6 +9920,7 @@ fn the_tree_delete_stops_at_another_file_system() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn duplicate_hints_after_planning_stop_apply() {
     let lab = lab(1);
     lab.build(0);
@@ -9770,6 +9954,7 @@ fn duplicate_hints_after_planning_stop_apply() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn hints_rejected_after_planning_cannot_authorize_a_delete() {
     let lab = lab(1);
     lab.build(0);
@@ -9810,6 +9995,7 @@ fn hints_rejected_after_planning_cannot_authorize_a_delete() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn hints_that_change_before_the_apply_stop_it() {
     // The plan sees `surplus`. Before the apply, the harness marks the
     // worktree `busy`. The CLI reads the hints again and must not delete.
@@ -9837,6 +10023,7 @@ fn hints_that_change_before_the_apply_stop_it() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_delete_record_and_the_aside_rename_are_synced_in_order() {
     let lab = lab(1);
     lab.build(0);
@@ -9875,6 +10062,7 @@ fn the_delete_record_and_the_aside_rename_are_synced_in_order() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_unreadable_mount_list_fails_closed() {
     let lab = lab(1);
     lab.build(0);
@@ -9928,6 +10116,7 @@ fn a_target_replaced_during_the_deep_check_is_left_alone() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_deep_walk_stops_at_a_depth_it_can_hold() {
     let lab = lab(1);
     lab.build(0);
@@ -9943,6 +10132,7 @@ fn the_deep_walk_stops_at_a_depth_it_can_hold() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_deep_walk_budget_counts_the_entries_that_are_listed() {
     let lab = lab(1);
     lab.build(0);
@@ -10038,6 +10228,7 @@ fn an_oversized_marker_is_refused() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_mount_list_is_read_after_the_walk_for_a_checkout() {
     // A checkout inside the target stops the plan at the walk. The mount
     // list, which is read after the walk, is not asked.
@@ -10060,6 +10251,7 @@ fn the_mount_list_is_read_after_the_walk_for_a_checkout() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_failed_git_lookup_fails_closed() {
     let lab = lab(1);
     lab.build(0);
@@ -10085,6 +10277,7 @@ fn a_failed_git_lookup_fails_closed() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_rename_that_isnt_durable_keeps_its_record() {
     // The rename aside succeeds, but its directory sync fails (injected):
     // the item is not deleted, and the trim record stays.
@@ -10514,6 +10707,7 @@ fn a_failed_replacement_leaves_the_stopped_holder_with_the_lease() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn recovery_keeps_the_record_when_it_cant_sync_a_gone_aside() {
     // A pruner died after recording a delete, before its rename. The aside
     // is gone (never made). Recovery may clear the record only once the
@@ -10551,6 +10745,7 @@ fn recovery_keeps_the_record_when_it_cant_sync_a_gone_aside() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_keeps_the_record_when_it_cant_sync_a_gone_aside() {
     // A trim record whose aside is already gone: recovery may clear it only
     // after syncing that aside's directory. With the sync failing
@@ -10808,6 +11003,7 @@ fn a_new_leader_of_the_group_number_ends_the_group_watch() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn trim_recovery_syncs_the_nearest_directory_of_a_gone_parent() {
     // A trim record whose aside's whole directory is gone: recovery may
     // clear it only after syncing the nearest directory that still exists.
@@ -10881,6 +11077,7 @@ fn a_failed_group_list_keeps_the_lease() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_failed_process_list_counts_as_in_use() {
     // The process list fails the way libproc reports it: 0, with errno set
     // (injected; on Linux, an empty list). That proves nothing about who
@@ -10938,7 +11135,7 @@ fn prune_apply_refuses_on_another_os() {
         &[("FERRIC_TEST_FAULT", faults)],
     );
     assert_ne!(pruner.wait(), Some(0), "--apply ran on another OS");
-    assert!(pruner.stderr().contains("macOS only"), "no clear error");
+    assert!(pruner.stderr().contains(REMOVAL_OFF), "no clear error");
     assert!(t.join("debug").is_dir(), "deleted on another OS");
     assert!(
         ferric::target::entry(&home, &id).unwrap().pending.is_some(),
@@ -10971,6 +11168,7 @@ fn aside_copy(lab: &Lab) -> PathBuf {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_checkout_that_appears_in_the_copy_after_the_locks_is_kept() {
     // The plan's deep walk found no `.git`. After the locks are released,
     // before the delete, a nested checkout appears in the aside copy (a
@@ -11031,12 +11229,10 @@ fn a_held_cargo_lock_at_depth_three_stops_the_whole_target_rename() {
         .open(profile.join(".cargo-lock"))
         .unwrap();
     lock.lock().unwrap();
+    assert!(prune::walk_cargo_lock_held(&t, 0).unwrap());
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(t.join("debug").is_dir(), "deleted under a depth-3 cargo");
 }
 
@@ -11051,6 +11247,7 @@ fn a_fifo_cargo_lock_never_hangs_the_pruner() {
     let fifo = std::ffi::CString::new(t.join("debug/.cargo-lock").to_str().unwrap()).unwrap();
     // SAFETY: a valid C string and mode.
     assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(prune::walk_cargo_lock_held(&t, 0).is_err());
     let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
     let cfg = lab.cfg();
     let home = lab.sb.home();
@@ -11062,10 +11259,7 @@ fn a_fifo_cargo_lock_never_hangs_the_pruner() {
     let outcome = receiver
         .recv_timeout(Duration::from_secs(10))
         .expect("the pruner hung on a FIFO");
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains(".cargo-lock can't be checked")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(t.join("debug").is_dir());
 }
 
@@ -11094,6 +11288,7 @@ fn a_lease_held_past_the_limit_restarts_admission() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_failed_conflict_write_is_retried() {
     // The aside copy is in use (source appeared in it) and T exists again,
     // so the copy is a conflict. Its first two registry writes fail
@@ -11128,6 +11323,7 @@ fn a_failed_conflict_write_is_retried() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_dangling_dsym_link_doesnt_stop_the_trim() {
     // cargo's `T/debug/w.dSYM` is a symlink into `deps`. Its target is gone
     // (an earlier pass trimmed it), so the link dangles. The process scan
@@ -11168,6 +11364,173 @@ fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
     found
 }
 
+const REMOVAL_OFF: &str = "Removal is turned off in this version";
+
+fn removal_lab() -> Lab {
+    let lab = lab(1);
+    lab.build(0);
+    fill(&lab.target(0));
+    write_sweep_config(&lab, 0);
+    lab
+}
+
+fn check_unchanged(lab: &Lab, request: impl FnOnce()) {
+    let state = || (snapshot(lab.sb.home().root()), snapshot(&lab.worktrees[0]));
+    let before = state();
+    request();
+    assert_eq!(events(lab, "prune.gc"), 0);
+    assert!(state() == before, "request changed the tree or records");
+}
+
+fn refused(lab: &Lab, args: &[&str]) {
+    let mut command = lab.sb.command(common::FERRIC);
+    command
+        .args(args)
+        .env("FERRIC_PRUNE_SWEEP", "1")
+        .env(ferric::sweep::WORKER_ENV, "1")
+        .env("FERRIC_TEST_FAULT", "prune-any-os");
+    check_unchanged(lab, || {
+        let output = command.output().unwrap();
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "expected refusal");
+        assert!(text.contains(REMOVAL_OFF), "expected refusal: {text}");
+        assert!(text.contains("finished worktree") && text.contains("cargo clean"));
+    });
+}
+
+#[test]
+fn removal_off_cli_apply() {
+    let lab = removal_lab();
+    refused(&lab, &["prune", "--apply"]);
+    lab.sb.config("[");
+    refused(&lab, &["prune", "--apply"]);
+}
+
+#[test]
+fn removal_off_cli_delete() {
+    let lab = removal_lab();
+    let target = lab.target(0);
+    let path = target.to_str().unwrap();
+    refused(&lab, &["prune", "--target", path, "--delete", "--apply"]);
+    lab.sb.config("[");
+    refused(&lab, &["prune", "--target", path, "--delete", "--apply"]);
+}
+
+#[test]
+fn removal_off_cli_incremental() {
+    let lab = removal_lab();
+    refused(&lab, &["prune", "--incremental", "--apply", "--json"]);
+}
+
+#[test]
+fn removal_off_worker() {
+    refused(&removal_lab(), &["prune-sweep"]);
+}
+
+#[test]
+fn removal_off_worker_start() {
+    let lab = removal_lab();
+    if std::env::var_os("FERRIC_TEST_SWEEP_START").is_none() {
+        let output = lab
+            .sb
+            .command(std::env::current_exe().unwrap())
+            .args(["--exact", "removal_off_worker_start"])
+            .env("FERRIC_TEST_SWEEP_START", "1")
+            .env("FERRIC_PRUNE_SWEEP", "1")
+            .env("FERRIC_TEST_FAULT", "prune-any-os")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "worker start: {output:?}");
+        return;
+    }
+    check_unchanged(&lab, || {
+        let absent = lab.sb.root.join("absent");
+        ferric::sweep::maybe_start(&lab.sb.home(), &sweep_cfg(&lab, 0, 20), &absent);
+    });
+}
+
+#[test]
+fn removal_off_run() {
+    let lab = removal_lab();
+    let mut cfg = lab.cfg();
+    cfg.hints.fleet = Some(false);
+    check_unchanged(&lab, || {
+        let gc = || -> Option<serde_json::Value> { panic!("unexpected gc") };
+        let result = prune::run(
+            &lab.sb.home(),
+            &cfg,
+            &Options::default(),
+            true,
+            true,
+            &idle,
+            &gc,
+        );
+        assert!(result.is_err_and(|error| error.is::<prune::DeleteOff>()));
+    });
+}
+
+#[test]
+fn removal_off_apply() {
+    let lab = removal_lab();
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let hints = lab.hints(&[(&lab.worktrees[0], "surplus")]);
+    let whole = lab.plan_for(&cfg, Some(&hints), &lab.target(0));
+    let sweep = sweep_plan(&lab, &cfg, &lab.target(0));
+    for plan in [whole, sweep] {
+        check_unchanged(&lab, || {
+            let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
+            assert_eq!(outcome, Outcome::DeleteOff, "expected apply refusal");
+        });
+    }
+}
+
+#[test]
+fn removal_off_apply_paced() {
+    let lab = removal_lab();
+    let home = lab.sb.home();
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let plan = sweep_plan(&lab, &cfg, &lab.target(0));
+    let mut pacer =
+        ferric::pace::Pacer::new(&home, ferric::pace::Limits::from_config(&cfg.prune).0);
+    check_unchanged(&lab, || {
+        let result = prune::apply_paced(&home, &cfg, None, &plan, &idle, &mut pacer);
+        assert_eq!(result, Outcome::DeleteOff, "expected paced refusal");
+    });
+}
+
+#[test]
+fn removal_off_finish() {
+    let lab = removal_lab();
+    let (target, _, _) = one_copy_record(&lab);
+    check_unchanged(&lab, || {
+        let result =
+            prune::finish_leftovers(&lab.sb.home(), &lab.cfg(), &Options::default(), &idle);
+        assert_eq!(result, [(target, Outcome::DeleteOff)]);
+    });
+}
+
+#[test]
+fn removal_off_finish_paced() {
+    let (lab, target, _) = claim_fixture();
+    let home = lab.sb.home();
+    let cfg = sweep_cfg(&lab, 0, 20);
+    let mut pacer =
+        ferric::pace::Pacer::new(&home, ferric::pace::Limits::from_config(&cfg.prune).0);
+    check_unchanged(&lab, || {
+        let result =
+            prune::finish_leftovers_paced(&home, &cfg, &Options::default(), &idle, &mut pacer);
+        assert_eq!(result, [(target, Outcome::DeleteOff)]);
+    });
+}
+
+#[test]
+fn removal_off_restart() {
+    let (lab, _, _) = claim_fixture();
+    refused(&lab, &["prune", "--apply"]);
+    lab.sb.config("[");
+    refused(&lab, &["prune", "--apply"]);
+}
+
 #[test]
 fn a_cli_dry_run_changes_nothing() {
     // Without `--apply`, the prune only reads: no lease or lock file, no
@@ -11178,6 +11541,7 @@ fn a_cli_dry_run_changes_nothing() {
     let before = (snapshot(&home), snapshot(&lab.worktrees[0]));
     let mut dry = prune_cli(&lab, "surplus", &[], &[]);
     assert_eq!(dry.wait(), Some(0), "{}", dry.stderr());
+    assert!(prune_out(&lab).contains(REMOVAL_OFF));
     assert!(
         prune_out(&lab).contains("\"applied\": false"),
         "{}",
@@ -11189,6 +11553,7 @@ fn a_cli_dry_run_changes_nothing() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_occupied_aside_name_stops_the_delete() {
     // The aside name is taken already (a fixed name, injected; the real
     // names are random). The aside rename never replaces it: the delete
@@ -11220,6 +11585,7 @@ fn an_occupied_aside_name_stops_the_delete() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_delete_undo_write_failure_reports_the_error_and_keeps_the_record() {
     for rename_back in [false, true] {
         let lab = lab(1);
@@ -11261,6 +11627,7 @@ fn a_delete_undo_write_failure_reports_the_error_and_keeps_the_record() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_brief_hold_of_kaches_lock_doesnt_skip_the_prune() {
     // Kache's `target-use.lock` is held for a few milliseconds (a child that
     // a fork gave a copy of it, until it execs). That is no Kache build: the
@@ -11406,6 +11773,7 @@ fn the_sweep_selects_only_an_idle_or_over_cap_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_sweep_deletes_only_whole_incremental_dirs() {
     let lab = lab(1);
     lab.build(0);
@@ -11442,10 +11810,7 @@ fn the_sweep_skips_a_target_a_build_holds() {
     // A build holds the target's lease: skipped, nothing deleted.
     let held = ferric::lease::shared(&home, &lab.id(&t), || {}).unwrap();
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason == "a build holds the target's lease"),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
@@ -11461,10 +11826,7 @@ fn the_sweep_skips_a_target_a_build_holds() {
         .unwrap();
     kache.lock().unwrap();
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason == "a Kache build holds target-use.lock"),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
@@ -11481,10 +11843,7 @@ fn the_sweep_skips_a_target_a_build_holds() {
     lock.lock().unwrap();
     let plan = sweep_plan(&lab, &cfg, &t);
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason == "a cargo holds a .cargo-lock"),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
@@ -11492,6 +11851,7 @@ fn the_sweep_skips_a_target_a_build_holds() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_sweep_leaves_a_candidate_with_a_running_executable() {
     use std::process::Stdio;
 
@@ -11545,6 +11905,7 @@ fn running_executable_holder() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_background_sweep_never_deletes_a_whole_target() {
     let lab = lab(2);
     lab.build(0);
@@ -11680,6 +12041,7 @@ fn the_worker_rejects_unmanaged_targets_before_walking_them() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_build_starts_the_background_sweep_at_most_once_an_hour() {
     // w1's target is idle (the limit is 0 h); a build in w0 starts the
     // sweep, which sweeps every target ferric knows, w1's included.
@@ -11787,6 +12149,7 @@ fn two_files() -> u64 {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_sweep_deletes_in_batches_with_a_pause_after_each() {
     let lab = lab(1);
     lab.build(0);
@@ -11839,6 +12202,7 @@ fn the_sweep_deletes_in_batches_with_a_pause_after_each() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_day_cap_stops_the_delete_and_recovery_leaves_the_rest_for_a_person() {
     let lab = lab(1);
     lab.build(0);
@@ -12193,6 +12557,7 @@ fn a_marker_walk_holds_a_marker_for_every_change_during_the_scan() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_item_whose_age_cannot_be_read_is_never_aged_even_at_a_zero_cutoff() {
     let lab = lab(1);
     lab.build(0);
@@ -12380,10 +12745,11 @@ fn a_file_larger_than_the_pacers_batch_stops_the_item_before_the_rename() {
         .filter(|e| e.file_name().to_string_lossy().contains("ferric-trim"))
         .collect();
     assert!(asides.is_empty(), "{outcome:?}: an aside was made");
-    assert!(!matches!(outcome, Outcome::Done { .. }), "{outcome:?}");
+    assert_eq!(outcome, Outcome::DeleteOff);
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_change_under_an_aged_item_after_the_locks_keeps_it() {
     let lab = lab(1);
     lab.build(0);
@@ -12419,6 +12785,7 @@ fn a_change_under_an_aged_item_after_the_locks_keeps_it() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_item_whose_walk_saw_another_entry_is_not_selected() {
     let lab = lab(1);
     lab.build(0);
@@ -12447,6 +12814,7 @@ fn an_item_whose_walk_saw_another_entry_is_not_selected() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_item_whose_deep_walk_at_apply_saw_another_entry_is_kept() {
     let lab = lab(1);
     lab.build(0);
@@ -12501,10 +12869,7 @@ fn one_candidate_that_fails_the_locked_check_leaves_the_whole_sweep() {
     };
     let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || 1_000 * DAY_MS, |_| {});
     let outcome = prune::apply_paced(&home, &cfg, None, &plan, &idle, &mut pacer);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.starts_with("left alone: ")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     // Both stay where they were, with no aside, and no record was written.
     assert!(small.join("s/f").is_file() && big.join("s/f").is_file());
     let asides = fs::read_dir(t.join("debug/incremental"))
@@ -12518,6 +12883,7 @@ fn one_candidate_that_fails_the_locked_check_leaves_the_whole_sweep() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_marker_added_after_applys_first_scan_leaves_the_sweep() {
     let lab = lab(1);
     lab.build(0);
@@ -12743,6 +13109,7 @@ fn an_ancestor_is_listed_once_per_apply_and_fails_closed() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_non_dir_item_that_changes_after_the_locked_walks_first_read_is_kept() {
     let lab = lab(1);
     lab.build(0);
@@ -12827,6 +13194,7 @@ fn assert_whole_sweep_left(lab: &Lab, t: &Path, a: &Path, report: &str) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_candidate_swapped_before_the_identity_check_leaves_the_whole_sweep() {
     let lab = lab(1);
     lab.build(0);
@@ -12843,6 +13211,7 @@ fn a_candidate_swapped_before_the_identity_check_leaves_the_whole_sweep() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_work_limit_under_the_locks_is_for_the_whole_target_not_per_item() {
     let lab = lab(1);
     lab.build(0);
@@ -12895,6 +13264,7 @@ fn the_work_limit_under_the_locks_is_for_the_whole_target_not_per_item() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_candidate_swapped_before_the_locks_leaves_the_whole_sweep() {
     let lab = lab(1);
     lab.build(0);
@@ -12958,6 +13328,7 @@ fn sweep_cli_within(lab: &Lab, envs: &[(&str, &str)], deadline: Duration) -> Str
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_pass_selects_what_the_planner_selected_over_several_parents() {
     let lab = lab(1);
     lab.build(0);
@@ -12971,6 +13342,7 @@ fn the_pass_selects_what_the_planner_selected_over_several_parents() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_pass_keeps_one_descriptor_per_parent_not_one_per_candidate() {
     let lab = lab(1);
     lab.build(0);
@@ -12988,6 +13360,7 @@ fn the_pass_keeps_one_descriptor_per_parent_not_one_per_candidate() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_target_with_more_parent_dirs_than_the_cap_waits_for_the_next_pass() {
     let lab = lab(1);
     lab.build(0);
@@ -13004,6 +13377,7 @@ fn a_target_with_more_parent_dirs_than_the_cap_waits_for_the_next_pass() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_ancestor_that_changes_between_two_items_is_listed_again() {
     let lab = lab(1);
     lab.build(0);
@@ -13059,6 +13433,7 @@ fn assert_sweep_left_whole(lab: &Lab, t: &Path, all: &[PathBuf], report: &str) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_target_root_replaced_after_the_seal_check_leaves_the_whole_target() {
     let lab = lab(1);
     lab.build(0);
@@ -13080,6 +13455,7 @@ fn a_target_root_replaced_after_the_seal_check_leaves_the_whole_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_target_root_replaced_after_the_lock_recheck_leaves_the_whole_target() {
     let lab = lab(1);
     lab.build(0);
@@ -13099,6 +13475,7 @@ fn a_target_root_replaced_after_the_lock_recheck_leaves_the_whole_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_entry_swapped_at_its_name_right_before_the_rename_is_never_moved() {
     let lab = lab(1);
     lab.build(0);
@@ -13155,6 +13532,7 @@ fn an_entry_swapped_at_its_name_right_before_the_rename_is_never_moved() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_target_swapped_right_before_the_whole_target_rename_is_never_moved() {
     let lab = lab(1);
     lab.build(0);
@@ -13222,6 +13600,7 @@ fn a_target_swapped_right_before_the_whole_target_rename_is_never_moved() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_undo_that_fails_before_the_replacement_is_reported_as_failed_and_keeps_the_record() {
     let lab = lab(1);
     lab.build(0);
@@ -13264,6 +13643,7 @@ fn an_undo_that_fails_before_the_replacement_is_reported_as_failed_and_keeps_the
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_undo_that_is_replaced_but_not_durable_is_reported_as_not_durable() {
     let lab = lab(1);
     lab.build(0);
@@ -13320,6 +13700,7 @@ fn trim_asides(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_marker_written_between_the_record_and_the_rename_rolls_the_sweep_back() {
     let lab = lab(1);
     lab.build(0);
@@ -13338,6 +13719,7 @@ fn a_marker_written_between_the_record_and_the_rename_rolls_the_sweep_back() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_marker_written_into_a_renamed_copy_is_found_and_the_sweep_goes_back() {
     let lab = lab(1);
     lab.build(0);
@@ -13355,6 +13737,7 @@ fn a_marker_written_into_a_renamed_copy_is_found_and_the_sweep_goes_back() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_foreign_entry_moved_by_a_swap_is_put_back_and_never_deleted() {
     let lab = lab(1);
     lab.build(0);
@@ -13384,6 +13767,7 @@ fn a_foreign_entry_moved_by_a_swap_is_put_back_and_never_deleted() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_foreign_file_moved_by_a_swap_in_an_ordinary_trim_is_put_back_and_never_deleted() {
     let lab = lab(1);
     lab.build(0);
@@ -13416,6 +13800,7 @@ fn a_foreign_file_moved_by_a_swap_in_an_ordinary_trim_is_put_back_and_never_dele
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_held_record_that_cannot_be_written_never_lets_recovery_delete_the_copy() {
     let lab = lab(1);
     lab.build(0);
@@ -13513,6 +13898,7 @@ fn promotion_sync_failure(lab: &Lab, held_fault: &str) -> (PathBuf, String) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_promotion_that_fails_after_its_rename_still_ends_with_a_durable_hold() {
     let lab = lab(1);
     lab.build(0);
@@ -13543,6 +13929,7 @@ fn a_promotion_that_fails_after_its_rename_still_ends_with_a_durable_hold() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_promotion_that_fails_after_its_rename_and_no_hold_can_be_written_says_so() {
     let lab = lab(1);
     lab.build(0);
@@ -13556,6 +13943,7 @@ fn a_promotion_that_fails_after_its_rename_and_no_hold_can_be_written_says_so() 
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_failed_identity_read_right_after_a_rename_rolls_the_sweep_back() {
     let lab = lab(1);
     lab.build(0);
@@ -13582,6 +13970,7 @@ fn a_failed_identity_read_right_after_a_rename_rolls_the_sweep_back() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_finishable_record_names_only_the_copies_that_were_moved() {
     let lab = lab(1);
     lab.build(0);
@@ -13719,6 +14108,7 @@ fn a_failed_record_write_is_read_back_as_absent_unreadable_old_or_new() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn w1_fails_before_the_registry_rename_and_the_old_record_stays() {
     let lab = lab(1);
     lab.build(0);
@@ -13731,6 +14121,7 @@ fn w1_fails_before_the_registry_rename_and_the_old_record_stays() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn w1_fails_after_the_registry_rename_and_the_active_record_is_restored() {
     let lab = lab(1);
     lab.build(0);
@@ -13746,6 +14137,7 @@ fn w1_fails_after_the_registry_rename_and_the_active_record_is_restored() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn w1_fails_after_the_registry_rename_and_the_restore_fails_too_so_the_outcome_says_how_to_clear_it()
  {
     let lab = lab(1);
@@ -13768,6 +14160,7 @@ fn w1_fails_after_the_registry_rename_and_the_restore_fails_too_so_the_outcome_s
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn w2_fails_before_the_registry_rename_and_every_copy_goes_back() {
     let lab = lab(1);
     lab.build(0);
@@ -13781,6 +14174,7 @@ fn w2_fails_before_the_registry_rename_and_every_copy_goes_back() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn w3_fails_after_the_registry_rename_and_the_outcome_names_the_record_that_was_read_back() {
     let lab = lab(1);
     lab.build(0);
@@ -13820,6 +14214,7 @@ fn w3_fails_after_the_registry_rename_and_the_outcome_names_the_record_that_was_
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn w4_fails_before_the_registry_rename_and_the_record_stays_with_a_way_to_clear_it() {
     let lab = lab(1);
     lab.build(0);
@@ -13846,6 +14241,7 @@ fn w4_fails_before_the_registry_rename_and_the_record_stays_with_a_way_to_clear_
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn w4_fails_after_the_registry_rename_and_the_clear_is_visible_but_not_durable() {
     let lab = lab(1);
     lab.build(0);
@@ -13866,6 +14262,7 @@ fn w4_fails_after_the_registry_rename_and_the_clear_is_visible_but_not_durable()
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_held_reason_names_the_cause_of_each_copy() {
     let lab = lab(1);
     lab.build(0);
@@ -13920,6 +14317,7 @@ fn the_held_reason_names_the_cause_of_each_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_parent_sync_failure_lists_only_the_copy_whose_parent_failed() {
     // Two copies, two parents (debug and release): the first restored parent's
     // sync fails (one time), the second must still be synced and not listed.
@@ -13993,6 +14391,7 @@ fn a_parent_sync_failure_lists_only_the_copy_whose_parent_failed() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_ordinary_trims_record_cannot_be_finished_by_recovery_until_the_verify_passed() {
     let lab = lab(1);
     lab.build(0);
@@ -14024,6 +14423,7 @@ fn an_ordinary_trims_record_cannot_be_finished_by_recovery_until_the_verify_pass
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_copy_whose_old_name_is_taken_stays_held_and_the_others_go_back() {
     let lab = lab(1);
     lab.build(0);
@@ -14062,6 +14462,7 @@ fn a_copy_whose_old_name_is_taken_stays_held_and_the_others_go_back() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_rename_whose_sync_failed_is_put_back_with_the_others() {
     let lab = lab(1);
     lab.build(0);
@@ -14099,6 +14500,7 @@ fn a_rename_whose_sync_failed_is_put_back_with_the_others() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_verify_that_runs_out_of_budget_rolls_the_sweep_back() {
     let lab = lab(1);
     lab.build(0);
@@ -14146,6 +14548,7 @@ fn a_verify_that_runs_out_of_budget_rolls_the_sweep_back() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_unchanged_tree_never_rolls_back_for_the_lock_checks() {
     let lab = lab(1);
     lab.build(0);
@@ -14240,6 +14643,7 @@ fn a_held_record_decodes_as_sweeping_in_an_older_ferric_and_stays_through_a_buil
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_marker_added_to_an_ancestor_after_its_listing_stops_the_sweep_at_the_end() {
     let lab = lab(1);
     lab.build(0);
@@ -14256,6 +14660,7 @@ fn a_marker_added_to_an_ancestor_after_its_listing_stops_the_sweep_at_the_end() 
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_marker_added_inside_a_candidate_after_its_walk_stops_the_sweep_at_the_end() {
     let lab = lab(1);
     lab.build(0);
@@ -14273,6 +14678,7 @@ fn a_marker_added_inside_a_candidate_after_its_walk_stops_the_sweep_at_the_end()
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_marker_added_inside_an_aged_item_after_its_walk_stops_an_ordinary_trim() {
     let lab = lab(1);
     lab.build(0);
@@ -14314,6 +14720,7 @@ fn a_marker_added_inside_an_aged_item_after_its_walk_stops_an_ordinary_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_failed_final_lookup_of_a_candidate_leaves_the_whole_target() {
     let lab = lab(1);
     lab.build(0);
@@ -14327,6 +14734,7 @@ fn a_failed_final_lookup_of_a_candidate_leaves_the_whole_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_ancestor_marker_added_during_the_candidate_reads_stops_the_sweep() {
     let lab = lab(1);
     lab.build(0);
@@ -14343,6 +14751,7 @@ fn an_ancestor_marker_added_during_the_candidate_reads_stops_the_sweep() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_target_root_replaced_during_the_pass_leaves_the_whole_target() {
     let lab = lab(1);
     lab.build(0);
@@ -14375,6 +14784,7 @@ fn a_target_root_replaced_during_the_pass_leaves_the_whole_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_parent_swapped_during_the_final_marker_reads_is_found_before_the_record() {
     let lab = lab(1);
     lab.build(0);
@@ -14405,6 +14815,7 @@ fn a_parent_swapped_during_the_final_marker_reads_is_found_before_the_record() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_ancestor_must_match_while_its_markers_are_read() {
     let lab = lab(1);
     lab.build(0);
@@ -14448,6 +14859,7 @@ fn an_ancestor_must_match_while_its_markers_are_read() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_aged_regular_file_is_still_trimmed_after_the_final_marker_read() {
     let lab = lab(1);
     lab.build(0);
@@ -14469,6 +14881,7 @@ fn an_aged_regular_file_is_still_trimmed_after_the_final_marker_read() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_parent_swapped_after_the_last_verdict_is_found_before_the_record() {
     let lab = lab(1);
     lab.build(0);
@@ -14523,6 +14936,7 @@ fn a_parent_swapped_after_the_last_verdict_is_found_before_the_record() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_aside_name_the_file_system_cannot_take_is_refused_before_the_record() {
     let lab = lab(1);
     lab.build(0);
@@ -14558,17 +14972,10 @@ fn the_cargo_lock_scan_fails_closed_on_a_dir_it_cannot_list() {
     let direct = prune::walk_cargo_lock_held(&t, 0);
     fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(direct.is_err(), "{direct:?}");
-    // Closed after the plan (at `prune.planned`, so the plan stays managed):
-    // the scan at apply can't list it, and the sweep leaves the whole target.
-    write_sweep_config(&lab, 0);
-    let report = sweep_with_pause(&lab, "prune.planned", &|| {
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o311)).unwrap();
-    });
-    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    refused(&lab, &["prune", "--incremental", "--apply"]);
     for dir in &all {
-        assert!(dir.join("s/f").is_file(), "{}: {report}", dir.display());
+        assert!(dir.join("s/f").is_file());
     }
-    assert!(report.contains(".cargo-lock can't be checked"), "{report}");
     // The scan counts against the budget too.
     let steady = lab.sb.root.join("scan-budget");
     fs::create_dir_all(steady.join("a/b")).unwrap();
@@ -14607,6 +15014,7 @@ fn the_budget_stays_exhausted_and_charges_the_name_checks() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_ordinary_trim_past_the_parent_cap_leaves_the_whole_target() {
     let lab = lab(1);
     lab.build(0);
@@ -14637,6 +15045,7 @@ fn an_ordinary_trim_past_the_parent_cap_leaves_the_whole_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn many_candidates_in_one_dir_fit_the_budget_when_each_dir_is_listed_once() {
     let lab = lab(1);
     lab.build(0);
@@ -14695,21 +15104,16 @@ fn a_whole_target_delete_leaves_a_target_whose_lock_scan_is_over_the_limit() {
     for n in 0..20 {
         fs::write(t.join(format!("debug/f{n}")), b"x").unwrap();
     }
-    let (report, trace) = delete_with_limit(&lab, 5);
-    assert_eq!(ferric::target::ids(&t), Some(old), "T was moved: {report}");
-    assert!(report.contains("can't be checked"), "{report}");
-    // A skip BEFORE the rename: no aside was made (a rename and a rename
-    // back would leave the same final state), no record, no new generation.
-    assert!(!trace.contains("prune.aside-renamed"), "{trace}");
-    assert!(report.contains("\"skipped\""), "{report}");
-    assert!(!report.contains("renamed_back"), "{report}");
+    assert!(prune::walk_cargo_lock_held(&t, 5).is_err());
+    refused(&lab, &["prune", "--apply"]);
+    assert_eq!(ferric::target::ids(&t), Some(old));
     let entry = ferric::target::entry(&lab.sb.home(), &id).unwrap();
-    assert_eq!(entry.state, "active", "{report}");
-    assert_eq!(entry.generation, generation, "{report}");
-    assert!(entry.pending.is_none(), "{:?}", entry.pending);
+    assert_eq!(entry.generation, generation);
+    assert!(entry.pending.is_none());
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_whole_target_delete_needs_room_for_all_the_lock_checks() {
     let lab = lab(1);
     lab.build(0);
@@ -14747,6 +15151,7 @@ fn a_whole_target_delete_needs_room_for_all_the_lock_checks() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_sweep_checks_the_mount_table_for_each_candidate_before_renaming() {
     let lab = lab(1);
     lab.build(0);
@@ -14816,11 +15221,13 @@ fn assert_cargo_lock_is_held(whole: bool, point: &str) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_trim_holds_cargo_locks_at_the_rename() {
     assert_cargo_lock_is_held(false, "prune.trim-renaming");
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_whole_target_delete_holds_cargo_locks_at_the_rename() {
     assert_cargo_lock_is_held(true, "prune.delete-recorded");
 }
@@ -14874,11 +15281,13 @@ fn assert_no_rename_under_late_cargo(whole: bool, point: &str, marker: &str) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_trim_never_renames_under_a_late_cargo_holder() {
     assert_no_rename_under_late_cargo(false, "prune.pass-done", "prune.trim-renamed");
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_whole_target_delete_never_renames_under_a_late_cargo_holder() {
     assert_no_rename_under_late_cargo(true, "prune.delete-recorded", "prune.aside-renamed");
 }
@@ -14894,24 +15303,13 @@ fn a_target_with_too_many_cargo_locks_is_not_renamed() {
         fs::create_dir(&profile).unwrap();
         fs::write(profile.join(".cargo-lock"), []).unwrap();
     }
-    let trace = lab.sb.root.join("trace");
-    let envs = [("FERRIC_TEST_TRACE", trace.to_str().unwrap())];
-    let report = sweep_cli(&lab, &envs);
-    assert!(candidate.is_dir(), "{report}");
-    assert!(report.contains("too many locks to hold"), "{report}");
-    let mut prune = prune_cli(&lab, "surplus", &["--apply"], &envs);
-    assert_eq!(prune.wait(), Some(0), "{}", prune.stderr());
-    let report = prune_out(&lab);
-    assert!(candidate.is_dir(), "{report}");
-    assert!(report.contains("too many locks to hold"), "{report}");
-    let trace = fs::read_to_string(trace).unwrap_or_default();
-    assert!(
-        !trace.contains("prune.trim-renamed") && !trace.contains("prune.aside-renamed"),
-        "{trace}"
-    );
+    assert!(prune::walk_cargo_lock_held(&target, 0).is_err());
+    refused(&lab, &["prune", "--apply"]);
+    assert!(candidate.join("s/f").is_file());
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_listing_error_after_a_good_open_stops_the_lock_scan() {
     let lab = lab(1);
     lab.build(0);
@@ -14927,6 +15325,7 @@ fn a_listing_error_after_a_good_open_stops_the_lock_scan() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_read_error_in_a_dir_stops_the_lock_scan() {
     let lab = lab(1);
     lab.build(0);
@@ -14943,6 +15342,7 @@ fn a_read_error_in_a_dir_stops_the_lock_scan() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_directory_on_another_device_stops_the_lock_scan_of_a_trim() {
     let lab = lab(1);
     lab.build(0);
@@ -14959,6 +15359,7 @@ fn a_directory_on_another_device_stops_the_lock_scan_of_a_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_directory_on_another_device_stops_the_lock_scan_of_a_delete() {
     let lab = lab(1);
     lab.build(0);
@@ -14983,6 +15384,7 @@ fn a_directory_on_another_device_stops_the_lock_scan_of_a_delete() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_directory_on_another_device_stops_the_lock_open_of_a_trim() {
     let lab = lab(1);
     lab.build(0);
@@ -14999,6 +15401,7 @@ fn a_directory_on_another_device_stops_the_lock_open_of_a_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_directory_on_another_device_stops_the_lock_open_of_a_delete() {
     let lab = lab(1);
     lab.build(0);
@@ -15023,6 +15426,7 @@ fn a_directory_on_another_device_stops_the_lock_open_of_a_delete() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_directory_on_another_device_below_the_first_level_stops_the_lock_open_of_a_trim() {
     let lab = lab(1);
     lab.build(0);
@@ -15042,6 +15446,7 @@ fn a_directory_on_another_device_below_the_first_level_stops_the_lock_open_of_a_
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_directory_on_another_device_below_the_first_level_stops_the_lock_open_of_a_delete() {
     let lab = lab(1);
     lab.build(0);
@@ -15066,6 +15471,7 @@ fn a_directory_on_another_device_below_the_first_level_stops_the_lock_open_of_a_
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_lock_file_on_another_device_stops_the_lock_scan_of_a_trim() {
     let lab = lab(1);
     lab.build(0);
@@ -15083,6 +15489,7 @@ fn a_lock_file_on_another_device_stops_the_lock_scan_of_a_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_lock_file_on_another_device_stops_the_lock_scan_of_a_delete() {
     let lab = lab(1);
     lab.build(0);
@@ -15108,6 +15515,7 @@ fn a_lock_file_on_another_device_stops_the_lock_scan_of_a_delete() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_listed_lock_file_on_another_device_stops_the_lock_scan_of_a_trim() {
     let lab = lab(1);
     lab.build(0);
@@ -15128,6 +15536,7 @@ fn a_listed_lock_file_on_another_device_stops_the_lock_scan_of_a_trim() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_listed_lock_file_on_another_device_stops_the_lock_scan_of_a_delete() {
     let lab = lab(1);
     lab.build(0);
@@ -15178,6 +15587,7 @@ fn lock_checks_after_scan(t: &Path, scan: u64) -> u64 {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_second_lock_scan_of_a_delete_is_charged_to_the_same_budget() {
     let lab = lab(1);
     lab.build(0);
@@ -15290,6 +15700,7 @@ fn a_name_that_only_another_dir_looks_for_is_not_kept() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_allowlist_check_that_cannot_finish_says_so_and_not_that_the_plan_is_wrong() {
     let lab = lab(1);
     lab.build(0);
@@ -15551,6 +15962,7 @@ fn the_limits_hold_to_their_defaults_without_the_allowance() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_full_day_stops_the_cli_apply() {
     let lab = lab(1);
     lab.build(0);
@@ -15598,11 +16010,8 @@ fn a_manual_apply_stops_while_a_sweep_holds_the_lock() {
     let held = ferric::sweep::lock(&lab.sb.home()).unwrap().unwrap();
     let mut run = prune_cli(&lab, "idle", &["--incremental", "--apply"], &[]);
     assert_ne!(run.wait(), Some(0));
-    assert!(
-        run.stderr().contains("another incremental sweep runs"),
-        "{}",
-        run.stderr()
-    );
+    let text = run.stderr();
+    assert!(text.contains(REMOVAL_OFF), "{text}");
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
@@ -15654,6 +16063,7 @@ fn register_custom(lab: &Lab, i: usize, root: &Path) -> PathBuf {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_incremental_pass_never_finishes_an_ordinary_prunes_leftover() {
     let lab = lab(1);
     lab.build(0);
@@ -15716,6 +16126,7 @@ fn an_incremental_pass_never_finishes_an_ordinary_prunes_leftover() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_plan_changed_after_the_planner_made_it_is_never_applied() {
     let lab = lab(1);
     lab.build(0);
@@ -15761,7 +16172,7 @@ fn a_plan_changed_after_the_planner_made_it_is_never_applied() {
 }
 
 #[test]
-fn a_changed_plan_is_skipped_first_at_every_entry_with_the_opt_in_off_and_on() {
+fn a_changed_plan_is_refused_with_either_setting() {
     let lab = lab(1);
     lab.build(0);
     let t = lab.target(0);
@@ -15779,12 +16190,19 @@ fn a_changed_plan_is_skipped_first_at_every_entry_with_the_opt_in_off_and_on() {
         day_bytes: 1 << 40,
     };
     let mut pacer = ferric::pace::Pacer::with_clock(&home, limits, || 1_000 * DAY_MS, |_| {});
-    let skipped = |outcome: &Outcome| matches!(outcome, Outcome::Skipped { reason } if reason.contains("changed after the planner"));
     for (name, cfg) in [("on", &on), ("off", &off)] {
         let outcome = prune::apply(&home, cfg, None, &changed, &idle);
-        assert!(skipped(&outcome), "apply, opt-in {name}: {outcome:?}");
+        assert_eq!(
+            outcome,
+            Outcome::DeleteOff,
+            "apply, opt-in {name}: {outcome:?}"
+        );
         let outcome = prune::apply_paced(&home, cfg, None, &changed, &idle, &mut pacer);
-        assert!(skipped(&outcome), "apply_paced, opt-in {name}: {outcome:?}");
+        assert_eq!(
+            outcome,
+            Outcome::DeleteOff,
+            "apply_paced, opt-in {name}: {outcome:?}"
+        );
     }
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
@@ -15793,6 +16211,7 @@ fn a_changed_plan_is_skipped_first_at_every_entry_with_the_opt_in_off_and_on() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_opt_in_worker_logs_a_sweeping_record_it_skips_for_provenance() {
     let lab = lab(1);
     lab.build(0);
@@ -15858,6 +16277,7 @@ fn check_trim_survivor(aside: &Path, originals: [(&str, Vec<u8>); 2]) -> (PathBu
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_partial_sweep_counts_only_unlinked_files() {
     for empty in [false, true] {
         check_partial_sweep(
@@ -15869,6 +16289,7 @@ fn a_partial_sweep_counts_only_unlinked_files() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_partial_sweep_excludes_the_charge_for_a_failed_unlink() {
     check_partial_sweep(
         false,
@@ -15941,11 +16362,13 @@ fn check_partial_sweep(empty: bool, fault: &str, error: &str) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_partial_paced_ordinary_trim_counts_only_unlinked_files() {
     let fault = "fsat-fail-after-unlink";
     if std::env::var("FERRIC_TEST_FAULT").as_deref() != Ok(fault) {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
+                "--ignored",
                 "--exact",
                 "a_partial_paced_ordinary_trim_counts_only_unlinked_files",
             ])
@@ -15988,6 +16411,7 @@ fn a_partial_paced_ordinary_trim_counts_only_unlinked_files() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_ordinary_trim_with_a_paced_delete_never_writes_a_sweep_record() {
     let lab = lab(1);
     lab.build(0);
@@ -16033,6 +16457,7 @@ fn write_sweeping(lab: &Lab, items: Vec<(PathBuf, PathBuf)>, ids: Vec<Option<(u6
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn recovery_never_removes_a_sweeping_records_asides() {
     let lab = lab(1);
     lab.build(0);
@@ -16101,6 +16526,7 @@ fn recovery_never_removes_a_sweeping_records_asides() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_removal_step_refuses_a_sweeping_record_when_it_is_reached() {
     let lab = lab(1);
     lab.build(0);
@@ -16150,6 +16576,7 @@ fn the_removal_step_refuses_a_sweeping_record_when_it_is_reached() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_skipped_record_event_names_the_asides_and_never_a_path_outside_the_target() {
     let lab = lab(1);
     lab.build(0);
@@ -16265,6 +16692,7 @@ fn the_skipped_record_event_names_the_asides_and_never_a_path_outside_the_target
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_refused_file_stops_every_later_target_that_day() {
     let lab = lab(2);
     lab.build(0);
@@ -16381,10 +16809,7 @@ fn a_build_since_the_plan_keeps_the_incremental_data() {
     std::thread::sleep(Duration::from_millis(5));
     lab.build(0);
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("since the plan")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
             .is_file()
@@ -16420,10 +16845,7 @@ fn a_build_use_seen_only_by_the_use_stamp_makes_the_stale_plan_skip() {
         .write_atomic(name, record.as_bytes(), false)
         .unwrap();
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason == "a build used it since the plan"),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(
         target
             .join("debug/incremental/w-1abc/s-x/dep-graph.bin")
@@ -16448,19 +16870,9 @@ fn apply_skips_if_the_use_counter_is_unreadable_in_the_plan_or_at_apply() {
     registry.write_atomic(stamp, b"not a count", false).unwrap();
     let unreadable = sweep_plan(&lab, &cfg, &target);
     assert_eq!(unreadable.action, Action::Trim);
-    assert_eq!(
-        sweep_apply(&lab, &cfg, &absent),
-        Outcome::Skipped {
-            reason: "its use counter can't be read".to_owned(),
-        }
-    );
+    assert_eq!(sweep_apply(&lab, &cfg, &absent), Outcome::DeleteOff);
     registry.unlink(stamp).unwrap();
-    assert_eq!(
-        sweep_apply(&lab, &cfg, &unreadable),
-        Outcome::Skipped {
-            reason: "its use counter can't be read".to_owned(),
-        }
-    );
+    assert_eq!(sweep_apply(&lab, &cfg, &unreadable), Outcome::DeleteOff);
     assert!(
         target
             .join("debug/incremental/w-1abc/s-x/dep-graph.bin")
@@ -16469,6 +16881,7 @@ fn apply_skips_if_the_use_counter_is_unreadable_in_the_plan_or_at_apply() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_non_owner_use_before_planning_makes_the_sweep_skip() {
     let lab = lab(1);
     lab.build(0);
@@ -16630,18 +17043,12 @@ fn a_target_with_another_target_inside_its_incremental_dir_is_left() {
     // A build holds the nested target's lease: the whole target is left.
     let held = ferric::lease::shared(&home, &lab.id(&nested), || {}).unwrap();
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("overlapping target")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     held.unlock().unwrap();
     drop(held);
     // Its lease is free, but its marker is inside a dir to delete: left too.
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("marker")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(nested.join(ferric::target::MARKER).is_file());
     assert!(
         t.join("debug/incremental/w-1abc/s-x/dep-graph.bin")
@@ -16788,10 +17195,7 @@ fn a_ferric_marker_inside_a_crate_dir_leaves_the_target() {
     fs::create_dir_all(&first).unwrap();
     fs::write(first.join(ferric::target::MARKER), b"{}").unwrap();
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("marker")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(first.join(ferric::target::MARKER).is_file());
     // A plan made now (a dry run too) leaves the target alone, with the
     // reason: the marker is checked before anything is selected.
@@ -16824,7 +17228,7 @@ fn the_sweep_worker_refuses_to_run_without_the_shims_mark() {
     let out = cmd.output().unwrap();
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("prune --incremental --apply"),
+        String::from_utf8_lossy(&out.stderr).contains(REMOVAL_OFF),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
@@ -16898,11 +17302,8 @@ fn with_deletion_off_no_entry_point_locks_or_deletes() {
     // 3. `prune --incremental --apply`: the typed error, nothing deleted.
     let mut run = prune_cli(&lab, "idle", &["--incremental", "--apply"], &[]);
     assert_ne!(run.wait(), Some(0));
-    assert!(
-        run.stderr().contains("incremental deletion is off"),
-        "{}",
-        run.stderr()
-    );
+    let text = run.stderr();
+    assert!(text.contains(REMOVAL_OFF), "{text}");
     // 4. The background worker: it only plans and reports.
     let mut cmd = lab.sb.command(common::FERRIC);
     cmd.arg("prune-sweep")
@@ -16957,18 +17358,12 @@ fn an_ancestor_target_with_a_held_lease_leaves_the_target() {
     let ancestor = register_custom(&lab, 0, &triple);
     let held = ferric::lease::shared(&home, &lab.id(&ancestor), || {}).unwrap();
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("overlapping target")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     held.unlock().unwrap();
     drop(held);
     // Its lease is free, but its marker is on the way down: left too.
     let outcome = sweep_apply(&lab, &cfg, &plan);
-    assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("marker")),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, Outcome::DeleteOff);
     assert!(triple.join("debug/incremental/w-1abc/s-x/f.bin").is_file());
     // A plan made now (a dry run too) leaves the target alone: the marker of
     // an ancestor is checked before anything is selected.
@@ -16982,6 +17377,7 @@ fn an_ancestor_target_with_a_held_lease_leaves_the_target() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_overlap_registry_walk_is_bounded_and_fails_closed() {
     let lab = lab(1);
     lab.build(0);
@@ -17015,6 +17411,7 @@ fn the_overlap_registry_walk_is_bounded_and_fails_closed() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_registry_error_is_reported_before_any_overlap_lease_is_taken() {
     let lab = lab(1);
     lab.build(0);
@@ -17324,11 +17721,8 @@ fn the_off_error_comes_before_the_sweep_lock() {
     let held = ferric::sweep::lock(&lab.sb.home()).unwrap().unwrap();
     let mut run = prune_cli(&lab, "idle", &["--incremental", "--apply"], &[]);
     assert_ne!(run.wait(), Some(0));
-    assert!(
-        run.stderr().contains("incremental deletion is off"),
-        "{}",
-        run.stderr()
-    );
+    let text = run.stderr();
+    assert!(text.contains(REMOVAL_OFF), "{text}");
     drop(held);
 }
 
@@ -18135,6 +18529,7 @@ fn a_failure_at_the_candidate_itself_keeps_its_path_and_cause() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_opt_in_worker_logs_the_failing_candidate_and_its_cause() {
     let lab = lab(1);
     lab.build(0);
@@ -18200,6 +18595,7 @@ fn a_candidate_that_only_main_found_leaves_the_whole_target_alone() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_left_alone_target_is_logged_by_the_opt_in_worker() {
     let lab = lab(1);
     lab.build(0);
@@ -18260,6 +18656,7 @@ fn worker_trace(lab: &Lab, delete: bool) -> String {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn only_a_plan_only_worker_throttles_its_disk_io() {
     assert!(ferric::sweep::throttles_io(false));
     assert!(!ferric::sweep::throttles_io(true));
@@ -18303,6 +18700,7 @@ fn the_text_report_escapes_control_characters_in_paths() {
         String::from_utf8_lossy(&out.stderr)
     );
     let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("Nothing will be deleted"));
     assert!(!text.contains('\u{1b}'), "{text:?}");
     let lines: Vec<&str> = text.lines().filter(|l| l.contains("dbg")).collect();
     assert!(
@@ -18361,6 +18759,7 @@ fn sweep_with_faults(lab: &Lab, faults: &str) -> String {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn w2_promotes_only_when_the_plan_and_both_observations_agree() {
     // Disagreement: the first observation after the rename names another entry
     // than the plan and the later observation. Nothing is promoted or deleted.
@@ -18399,6 +18798,7 @@ fn lab_again() -> Lab {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_w2_that_cannot_be_read_back_never_promises_that_a_later_pass_finishes_the_record() {
     let lab = lab(1);
     lab.build(0);
@@ -18421,6 +18821,7 @@ fn a_w2_that_cannot_be_read_back_never_promises_that_a_later_pass_finishes_the_r
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn when_w1_comes_back_after_a_failed_w4_the_outcome_says_how_to_clear_it() {
     let lab = lab(1);
     lab.build(0);
@@ -18434,6 +18835,7 @@ fn when_w1_comes_back_after_a_failed_w4_the_outcome_says_how_to_clear_it() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_clear_after_a_finished_trim_is_read_back_and_a_failure_is_reported() {
     let lab = lab(1);
     lab.build(0);
@@ -18455,6 +18857,7 @@ fn the_clear_after_a_finished_trim_is_read_back_and_a_failure_is_reported() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_clear_after_a_finished_sweep_says_that_a_hold_may_remain_and_how_to_clear_it() {
     let lab = lab(1);
     lab.build(0);
@@ -18503,6 +18906,7 @@ fn assert_sweep_clear_note(lab: &Lab, target: &Path, note: &str, report: &str) {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_sweep_reports_the_clear_step_when_the_lease_is_busy() {
     let lab = lab(1);
     lab.build(0);
@@ -18526,6 +18930,7 @@ fn a_sweep_reports_the_clear_step_when_the_lease_is_busy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_sweep_reports_the_clear_step_when_the_registration_is_unreadable() {
     let lab = lab(1);
     lab.build(0);
@@ -18545,6 +18950,7 @@ fn a_sweep_reports_the_clear_step_when_the_registration_is_unreadable() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_sweep_reports_an_absent_registration_at_clear() {
     let lab = lab(1);
     lab.build(0);
@@ -18561,6 +18967,7 @@ fn a_sweep_reports_an_absent_registration_at_clear() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_sweep_reports_the_clear_step_when_a_parent_sync_fails() {
     let lab = lab(1);
     lab.build(0);
@@ -18580,6 +18987,7 @@ fn a_sweep_reports_the_clear_step_when_a_parent_sync_fails() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_trim_reports_recovery_when_a_parent_sync_fails() {
     let lab = lab(1);
     lab.build(0);
@@ -18612,6 +19020,7 @@ fn original_of(aside: &Path) -> PathBuf {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_held_record_keeps_a_cause_for_every_listed_copy() {
     let lab = lab(1);
     lab.build(0);
@@ -18657,6 +19066,7 @@ fn the_held_record_keeps_a_cause_for_every_listed_copy() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_old_name_that_cannot_be_checked_is_not_called_taken() {
     let lab = lab(1);
     lab.build(0);
@@ -18679,6 +19089,7 @@ fn an_old_name_that_cannot_be_checked_is_not_called_taken() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_skipped_target_names_the_held_reason_and_the_clear_steps() {
     let lab = lab(1);
     lab.build(0);
@@ -18782,6 +19193,7 @@ fn forget_removes_nothing_when_the_registration_is_replaced_while_it_runs() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_parent_changed_after_the_renames_puts_every_copy_back_and_deletes_nothing() {
     let lab = lab(1);
     lab.build(0);
@@ -18802,6 +19214,7 @@ fn a_parent_changed_after_the_renames_puts_every_copy_back_and_deletes_nothing()
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_ancestor_changed_after_the_renames_puts_every_copy_back_and_deletes_nothing() {
     let lab = lab(1);
     lab.build(0);
@@ -18828,6 +19241,7 @@ fn an_ancestor_changed_after_the_renames_puts_every_copy_back_and_deletes_nothin
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_intermediate_ancestor_replaced_while_the_parent_stays_reachable_puts_every_copy_back() {
     let lab = lab(1);
     lab.build(0);
@@ -18894,6 +19308,7 @@ fn forget_checks_the_recorded_target_even_when_the_record_cannot_be_decoded() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn a_clear_after_a_finished_trim_that_cannot_be_read_back_promises_nothing() {
     let lab = lab(1);
     lab.build(0);
@@ -18913,6 +19328,7 @@ fn a_clear_after_a_finished_trim_that_cannot_be_read_back_promises_nothing() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_event_of_a_skipped_held_record_keeps_only_fixed_causes() {
     let lab = lab(1);
     lab.build(0);
@@ -18951,6 +19367,7 @@ fn event_lines(lab: &Lab, kind: &str) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn the_event_that_creates_a_hold_carries_only_fixed_causes() {
     let lab = lab(1);
     lab.build(0);
@@ -18985,6 +19402,7 @@ fn the_event_that_creates_a_hold_carries_only_fixed_causes() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn an_ordinary_held_trim_writes_no_free_text_of_the_hold_to_the_events() {
     let lab = lab(1);
     lab.build(0);
@@ -19006,6 +19424,7 @@ fn an_ordinary_held_trim_writes_no_free_text_of_the_hold_to_the_events() {
 }
 
 #[test]
+#[ignore = "requires removal"]
 fn held_cause_counts_come_from_the_structured_causes_not_from_the_text() {
     let lab = lab(1);
     lab.build(0);

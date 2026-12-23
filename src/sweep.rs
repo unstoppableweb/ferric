@@ -5,7 +5,7 @@
 //! it only plans and reports (`[prune] incremental_delete` is off): one
 //! `prune.incremental_plan` event per target, with each candidate's bytes
 //! and files and each refused path.
-//! With the opt-in, it runs `ferric prune --incremental --apply`.
+//! With `incremental_delete` set, the shim does not start the worker.
 //!
 //! - **When:** `[prune] incremental_sweep` (default on, off with
 //!   `FERRIC_PRUNE_SWEEP=0`), on macOS only (where `prune --apply` runs),
@@ -122,7 +122,7 @@ fn recent(root: &Dir) -> io::Result<bool> {
 /// Starts the sweep worker detached, unless the sweep is off or one started
 /// less than an hour ago. Errors are reported, never fatal to the build.
 pub fn maybe_start(home: &Home, cfg: &Config, exe: &Path) {
-    if !enabled(cfg) {
+    if cfg.prune.incremental_delete || !enabled(cfg) {
         return;
     }
     // Everything that holds the stamp lock is in `start`: the lock is free

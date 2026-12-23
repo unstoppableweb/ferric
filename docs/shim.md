@@ -288,7 +288,7 @@ For a missing path, ferric reads the nearest existing ancestor. It climbs only p
 - If ferric cannot read free space, it logs `space.unknown` and continues. This applies at the first and second checks. An unreadable path or a volume that reports no blocks can cause this result.
 - In an emergency, set `FERRIC_SPACE_FLOORS=off` to disable the floor (`space.override`).
 
-The free-space floor never frees space automatically. A refusal asks the machine owner to free space. The owner can use `ferric prune --apply` and `kache gc`. Kache's own cleaners stay off.
+The free-space floor never frees space automatically. A refusal asks the machine owner to free space. `ferric prune` prints a plan and deletes nothing. Removal is turned off in this version. Kache's own cleaners stay off.
 On APFS, `df` shows `f_bavail`, which excludes purgeable space. Finder includes it, so a build can wait while Finder shows more free space. With local snapshots, deleted files do not free space until the snapshots expire or someone removes them. Use `tmutil listlocalsnapshots /` to list them.
 
 `ferric space [--json] [--path P]` shows free space, the level for warm and cold builds, and the floors.

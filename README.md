@@ -38,7 +38,7 @@ or a shell startup file.
 | `ferric slots` | Show builds that hold or wait for slots. |
 | `ferric space` | Show free space and the build thresholds. |
 | `ferric targets` | List registered build targets. |
-| `ferric prune` | Preview target deletions and trims. This command does not delete by default. |
+| `ferric prune` | Prints a plan and deletes nothing. Removal is turned off in this version. |
 | `ferric report` | Show disk use for targets and the Kache store. |
 
 ## Learn more
