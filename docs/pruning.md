@@ -1,8 +1,12 @@
 # Target pruning
 
+> **Removal is turned off in this version.** `ferric prune` prints a plan
+> and deletes nothing. Ferric refuses `--apply` even with
+> `incremental_delete = true`. The removal sections below are inactive.
+
 ## Pruning
 
-Kache's budget cannot limit the store while targets remain live. At least one target holds nearly every store entry. `ferric prune` deletes or trims managed targets. It then runs `kache gc` to free those entries. The command previews its actions unless you specify `--apply`.
+`ferric prune` shows which managed targets qualify for deletion or trimming. It does not run `kache gc`.
 
 ### Managed targets
 

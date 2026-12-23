@@ -4,6 +4,9 @@
 //! - [`plan`] decides, for each registered target, whether it is managed
 //!   (the predicate), what may be done to it (by its hint state) and which
 //!   items that covers, with their allocated bytes. It writes nothing.
+//!
+//! Removal is off. The following steps are inactive in this version:
+//!
 //! - [`apply`] carries a plan out for one target, under the target's lease
 //!   and Kache's `target-use.lock`, both taken exclusive with bounded retries.
 //!   A whole delete renames `T` aside, checks the aside copy, and only then
@@ -82,19 +85,16 @@ fn lossy_path<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error
     s.serialize_str(&path.to_string_lossy())
 }
 
-/// The typed error when incremental deletion is off: `[prune]
-/// incremental_delete` is not set (the default; nothing in ferric turns it
-/// on). The sweep then only plans and reports. Returned by [`run`] for
-/// `prune --incremental --apply`, before any lock or delete.
+const REMOVAL_ENABLED: bool = false;
+
+/// The typed error for a removal request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeleteOff;
 
 impl std::fmt::Display for DeleteOff {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "incremental deletion is off: [prune] incremental_delete is not set (a later, \
-             separately gated change turns it on). Nothing is locked or deleted; \
-             `ferric prune --incremental` (no --apply) reports the plan.",
+            "Removal is turned off in this version. Remove a finished worktree or run `cargo clean` yourself.",
         )
     }
 }
@@ -423,8 +423,7 @@ pub enum Outcome {
         /// What failed.
         error: String,
     },
-    /// Incremental deletion is off (`[prune] incremental_delete` unset, the
-    /// default): nothing was locked, renamed or deleted ([`DeleteOff`]).
+    /// Removal is turned off in this version (see [`DeleteOff`]).
     DeleteOff,
     /// The incremental sweep reached the day's cap (`crate::pace`): what
     /// is left stays aside under its record, and a pass on a later UTC
@@ -4203,8 +4202,7 @@ fn changed_plan() -> Outcome {
     }
 }
 
-/// Carries out `plan` (from [`plan`], dry run unless this is called). The
-/// caller runs `kache gc` once after a pass in which anything was deleted.
+/// Reports [`Outcome::DeleteOff`] without applying the plan.
 #[must_use]
 pub fn apply(
     home: &Home,
@@ -4213,6 +4211,9 @@ pub fn apply(
     plan: &Plan,
     in_use: InUse<'_>,
 ) -> Outcome {
+    if !REMOVAL_ENABLED {
+        return Outcome::DeleteOff;
+    }
     // First of all: only the planner's own plan runs, whatever
     // the opt-in says.
     if !plan.is_planner_made() {
@@ -4243,9 +4244,7 @@ fn trim_removal_lock(home: &Home, id: &str) -> Result<File, Outcome> {
     }
 }
 
-/// [`apply`], with a trim's deletes paced by `pacer` (the incremental
-/// sweep's batches and day's cap). At the cap, nothing new is renamed
-/// aside, and a delete that reaches it stops between two files.
+/// Like [`apply`], reports [`Outcome::DeleteOff`] without using the pacer.
 pub fn apply_paced(
     home: &Home,
     cfg: &Config,
@@ -4254,6 +4253,9 @@ pub fn apply_paced(
     in_use: InUse<'_>,
     pacer: &mut Pacer<'_>,
 ) -> Outcome {
+    if !REMOVAL_ENABLED {
+        return Outcome::DeleteOff;
+    }
     // Only the planner's own decision runs, before anything
     // else: a plan whose action or items were changed after the planner made
     // it (a veto turned into a trim, items copied from another plan) is
@@ -7450,11 +7452,7 @@ fn trim_outcome(
     }
 }
 
-/// Finishes what a pruner that died left, only from each entry's durable
-/// record: a `deleting`/`deleted` record whose exact aside path exists with
-/// the recorded dev and inode at the recorded generation, or a trim's
-/// recorded asides. A conflict is never finished. Returns (target, outcome)
-/// for each entry that had a record to finish.
+/// Reports [`Outcome::DeleteOff`] for each selected pending record.
 #[must_use]
 pub fn finish_leftovers(
     home: &Home,
@@ -7465,8 +7463,7 @@ pub fn finish_leftovers(
     finish_leftovers_paced(home, cfg, options, in_use, &mut Pacer::unlimited())
 }
 
-/// [`finish_leftovers`] with a `pacer`. A limited pass skips ordinary
-/// leftovers. Both modes leave `sweeping` records and their asides in place.
+/// Like [`finish_leftovers`], leaves each pending record unchanged.
 #[must_use]
 pub fn finish_leftovers_paced(
     home: &Home,
@@ -7487,6 +7484,10 @@ pub fn finish_leftovers_paced(
         let Some(pending) = entry.pending.clone() else {
             continue;
         };
+        if !REMOVAL_ENABLED {
+            done.push((entry.target, Outcome::DeleteOff));
+            continue;
+        }
         if matches!(pending, Pending::Conflict { .. }) {
             continue;
         }
@@ -8894,11 +8895,7 @@ fn apply_supported() -> bool {
     cfg!(target_os = "macos") || crate::fault::active("prune-any-os")
 }
 
-/// `ferric prune [--json] [--apply] [--target T [--delete]]`: prints the
-/// plan, and with `apply` carries it out. A pass first finishes leftovers
-/// (from their durable records only), then applies each plan. After a pass
-/// that deleted anything, `gc` runs once (`kache gc --json`), and its
-/// figures go into a `prune.gc` event.
+/// Print a plan. A removal request returns [`DeleteOff`].
 ///
 /// # Errors
 ///
@@ -8912,8 +8909,7 @@ pub fn run(
     in_use: InUse<'_>,
     gc: &dyn Fn() -> Option<serde_json::Value>,
 ) -> anyhow::Result<std::process::ExitCode> {
-    // The opt-in for incremental deletion, before anything else.
-    if options.incremental && apply_it && !cfg.prune.incremental_delete {
+    if apply_it {
         return Err(anyhow::Error::new(DeleteOff));
     }
     if apply_it && !apply_supported() {
@@ -8986,7 +8982,7 @@ pub fn run(
                     "why": p.why,
                     "candidates": p.items.iter().map(|i| serde_json::json!({ "path": i.path.to_string_lossy(), "bytes": i.bytes, "files": i.files })).collect::<Vec<_>>(),
                     "refused": p.refused,
-                    "delete": cfg.prune.incremental_delete,
+                    "delete": false,
                 }),
             );
         }
@@ -9113,6 +9109,7 @@ pub fn run(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "applied": apply_it,
+                "notice": DeleteOff.to_string(),
                 "plans": plans_json,
                 "leftovers": outcomes(&leftovers),
                 "results": outcomes(&results),
@@ -9123,7 +9120,7 @@ pub fn run(
         return Ok(std::process::ExitCode::SUCCESS);
     }
     if !apply_it {
-        println!("dry run: nothing is changed (use --apply)");
+        println!("Plan only. Nothing will be deleted. {DeleteOff}");
     }
     if let Some(l) = &limits_json {
         let gib = |key: &str| l[key].as_u64().unwrap_or(0) as f64 / f64::from(1u32 << 30);
