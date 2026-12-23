@@ -37,6 +37,7 @@ fn cstr(name: &OsStr) -> io::Result<CString> {
 /// A paced delete's callback: a file's allocated bytes, right before it
 /// is unlinked (see [`Dir::remove_expected_paced`]).
 pub type Step<'s> = dyn FnMut(u64) -> io::Result<()> + 's;
+pub(crate) type Before<'s> = dyn FnMut() -> io::Result<()> + 's;
 
 /// A single name (one component, not `.` or `..`).
 fn single(name: &OsStr) -> io::Result<CString> {
@@ -133,8 +134,9 @@ pub(crate) enum Removal {
     AlreadyAbsent,
 }
 
-struct RemoveOps<'a, 's> {
+struct RemoveOps<'a, 's, 'b> {
     step: Option<&'a mut Step<'s>>,
+    before: &'a mut Before<'b>,
     guard: Option<&'a mut (dyn FnMut() -> io::Result<()> + 's)>,
     on_unlinked: Option<&'a mut (dyn FnMut(u64) + 's)>,
 }
@@ -468,7 +470,14 @@ impl Dir {
         expected: (u64, u64),
         step: Option<&mut Step<'s>>,
     ) -> io::Result<Removal> {
-        self.remove_expected_outcome_guarded(name, expected, step, None, None, None)
+        self.remove_expected_outcome_guarded(
+            name,
+            expected,
+            step,
+            None,
+            (None, &mut || Ok(())),
+            None,
+        )
     }
 
     pub(crate) fn remove_expected_outcome_guarded<'s>(
@@ -477,12 +486,13 @@ impl Dir {
         expected: (u64, u64),
         step: Option<&mut Step<'s>>,
         guard: Option<&mut (dyn FnMut() -> io::Result<()> + 's)>,
-        priv_name: Option<&OsStr>,
+        (priv_name, before): (Option<&OsStr>, &mut Before<'_>),
         on_unlinked: Option<&mut (dyn FnMut(u64) + 's)>,
     ) -> io::Result<Removal> {
         let mut unlinked = false;
         let mut ops = RemoveOps {
             step,
+            before,
             guard,
             on_unlinked,
         };
@@ -501,7 +511,7 @@ impl Dir {
         name: &OsStr,
         expected: (u64, u64),
         priv_name: Option<&OsStr>,
-        ops: &mut RemoveOps<'_, '_>,
+        ops: &mut RemoveOps<'_, '_, '_>,
         unlinked: &mut bool,
     ) -> io::Result<Removal> {
         crate::fault::pause("fsat.before-lookup");
@@ -522,6 +532,7 @@ impl Dir {
             if let Some(check) = ops.guard.as_deref_mut() {
                 check()?;
             }
+            (ops.before)()?;
             self.remove_verified_empty_dir(name, expected, priv_name)?;
         } else {
             if ids != expected {
@@ -542,6 +553,7 @@ impl Dir {
             if let Some(step) = ops.step.as_deref_mut() {
                 step(bytes)?;
             }
+            (ops.before)()?;
             // SAFETY: a valid descriptor and C string.
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), 0) } < 0 {
                 return Err(io::Error::last_os_error());
@@ -601,7 +613,7 @@ impl Dir {
     /// Deletes everything in this directory, through its descriptor. Never
     /// crosses into another file system: an entry on another device (a
     /// mount point) stops the delete.
-    fn empty(&self, ops: &mut RemoveOps<'_, '_>, unlinked: &mut bool) -> io::Result<()> {
+    fn empty(&self, ops: &mut RemoveOps<'_, '_, '_>, unlinked: &mut bool) -> io::Result<()> {
         // The guard re-verifies the worktree identity once per directory level
         // before listing or unlinking entries (not once per unlink).
         if let Some(check) = ops.guard.as_deref_mut() {
@@ -643,7 +655,7 @@ impl Dir {
         &self,
         name: &OsStr,
         dev: u64,
-        ops: &mut RemoveOps<'_, '_>,
+        ops: &mut RemoveOps<'_, '_, '_>,
         unlinked: &mut bool,
     ) -> io::Result<()> {
         let Some((ids, is_dir)) = self.ids(name)? else {
@@ -668,6 +680,7 @@ impl Dir {
                 )));
             }
             child.empty(ops, unlinked)?;
+            (ops.before)()?;
             // SAFETY: a valid descriptor and C string.
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
                 return Err(io::Error::last_os_error());
@@ -682,6 +695,7 @@ impl Dir {
             if let Some(step) = ops.step.as_deref_mut() {
                 step(bytes)?;
             }
+            (ops.before)()?;
             // SAFETY: a valid descriptor and C string.
             if unsafe { libc::unlinkat(self.fd(), c.as_ptr(), 0) } < 0 {
                 return Err(io::Error::last_os_error());

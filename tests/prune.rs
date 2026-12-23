@@ -1134,7 +1134,7 @@ fn a_held_cargo_lock_stops_the_whole_target_rename() {
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
     assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a lock")),
         "{outcome:?}"
     );
     assert!(
@@ -1164,7 +1164,7 @@ fn a_held_cargo_lock_in_the_target_root_stops_the_whole_target_rename() {
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     let outcome = prune::apply(&home, &cfg, Some(&hints), &plan, &idle);
     assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a lock")),
         "{outcome:?}"
     );
     assert!(t.join("debug").is_dir(), "{outcome:?}");
@@ -1184,8 +1184,179 @@ fn a_held_cargo_lock_in_the_target_root_stops_the_trim() {
         .unwrap();
     lock.lock().unwrap();
     let report = sweep_cli(&lab, &[]);
-    assert!(report.contains("holds a .cargo-lock"), "{report}");
+    assert!(report.contains("holds a lock"), "{report}");
     assert_sweep_left_whole(&lab, &t, &all, &report);
+}
+
+#[test]
+fn cargo_profile_names_and_modes() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let all = pass_target(&target, &["debug"], 1);
+    let profile = target.join("debug");
+    for name in [".cargo_vcs_info.json", ".cargo-ok"] {
+        fs::write(profile.join(name), []).unwrap();
+    }
+    for name in [".cargo-x-lock", ".CARGO-X-LOCK"] {
+        let path = profile.join(name);
+        fs::write(&path, []).unwrap();
+        let report = sweep_cli(&lab, &[]);
+        assert!(
+            report.contains("unknown Cargo lock name"),
+            "{name}: {report}"
+        );
+        assert_sweep_left_whole(&lab, &target, &all, &report);
+        fs::remove_file(path).unwrap();
+    }
+    for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
+        fs::write(profile.join(name), []).unwrap();
+        let lock = fs::File::open(profile.join(name)).unwrap();
+        if name == ".cargo-lock" {
+            lock.lock_shared().unwrap();
+        } else {
+            lock.lock().unwrap();
+        }
+        let report = sweep_cli(&lab, &[]);
+        lock.unlock().unwrap();
+        assert!(report.contains("holds a lock"), "{name}: {report}");
+        assert_sweep_left_whole(&lab, &target, &all, &report);
+    }
+    let report = sweep_cli(&lab, &[]);
+    assert!(!all[0].exists(), "idle profile: {report}");
+}
+
+#[test]
+fn a_second_lock_in_a_profile_stops_the_pass() {
+    for point in [
+        "prune.deep-check",
+        "prune.trim-renamed",
+        "prune.before-first-delete",
+    ] {
+        let lab = lab(1);
+        lab.build(0);
+        let target = lab.target(0);
+        let all = pass_target(&target, &["debug"], 2);
+        write_sweep_config(&lab, 0);
+        fs::write(target.join("debug/.cargo-lock"), []).unwrap();
+        let report = sweep_with_pause(&lab, point, &|| {
+            fs::write(target.join("debug/.cargo-build-lock"), []).unwrap();
+        });
+        let copies = trim_asides(&target.join("debug/incremental"));
+        if point == "prune.before-first-delete" {
+            assert_eq!(copies.len(), 2, "late lock: {report}");
+            assert!(copies.iter().all(|copy| copy.join("s/f").is_file()));
+            assert!(pending_of(&lab, &target).is_some());
+        } else {
+            assert!(copies.is_empty());
+            assert_sweep_left_whole(&lab, &target, &all, &report);
+            if point == "prune.trim-renamed" {
+                assert!(report.contains("put back"), "{report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_nested_profile_marker_puts_both_copies_back() {
+    let lab = lab(1);
+    lab.build(0);
+    let target = lab.target(0);
+    let all = pass_target(&target, &["aarch64-apple-darwin/debug"], 2);
+    let triple = target.join("aarch64-apple-darwin");
+    write_sweep_config(&lab, 0);
+    let report = sweep_with_pause(&lab, "prune.trim-renamed", &|| {
+        fs::write(triple.join(ferric::target::MARKER), []).unwrap();
+    });
+    assert!(
+        report.contains("put back") && report.contains("marker"),
+        "ancestor: {report}"
+    );
+    assert!(trim_asides(&triple.join("debug/incremental")).is_empty());
+    assert_sweep_left_whole(&lab, &target, &all, &report);
+}
+
+#[test]
+fn whole_target_checks_nested_build_locks_and_keeps_their_inodes_locked() {
+    for recovery in [false, true] {
+        let lab = lab(1);
+        lab.build(0);
+        let target = lab.target(0);
+        let root = if recovery {
+            whole_target_recovery_record(&lab).1
+        } else {
+            target.clone()
+        };
+        let profile = root.join("nested/outputs/build/lane/debug");
+        fs::create_dir_all(&profile).unwrap();
+        let lock = fs::File::create(profile.join(".cargo-build-lock")).unwrap();
+        lock.lock().unwrap();
+        let state = if recovery { "live" } else { "surplus" };
+        let mut busy = prune_cli(&lab, state, &["--apply"], &[]);
+        assert_eq!(busy.wait(), Some(0));
+        lock.unlock().unwrap();
+        let report = prune_out(&lab);
+        assert!(
+            profile.is_dir() && report.contains("holds"),
+            "nested lock: {report}"
+        );
+        let point = "fsat.before-final-rmdir";
+        let (mut run, pauses) =
+            pause_record_update(&lab, state, point, "procscan-skip-uninspectable");
+        let probe = lock.try_lock();
+        go(&pauses, point);
+        assert_eq!(run.wait(), Some(0));
+        assert!(
+            matches!(probe, Err(fs::TryLockError::WouldBlock)),
+            "held until rmdir"
+        );
+        lock.try_lock().unwrap();
+        lock.unlock().unwrap();
+        assert!(pending_of(&lab, &target).is_none());
+    }
+}
+
+#[test]
+fn claimed_copies_keep_data_when_a_lock_appears_before_removal() {
+    for whole in [false, true] {
+        for recovery in [false, true] {
+            let lab = lab(1);
+            lab.build(0);
+            let target = lab.target(0);
+            if whole {
+                fs::write(target.join("data"), b"keep").unwrap();
+                if recovery {
+                    whole_target_recovery_record(&lab);
+                }
+            } else if recovery {
+                one_copy_record(&lab);
+            } else {
+                let item = target.join("debug/incremental/w-old");
+                fs::create_dir_all(item.join("nested")).unwrap();
+                fs::write(item.join("nested/data"), b"keep").unwrap();
+                age(&item, 30);
+            }
+            let state = if whole && !recovery {
+                "surplus"
+            } else {
+                "live"
+            };
+            let point = "prune.before-first-delete";
+            let (mut run, pauses) =
+                pause_record_update(&lab, state, point, "procscan-skip-uninspectable");
+            let copy = claimed_path(&lab, &target);
+            let payload = copy.join(if whole { "data" } else { "nested/data" });
+            let before = fs::read(&payload).unwrap();
+            let record = pending_of(&lab, &target);
+            let root = if whole { &copy } else { &target };
+            fs::write(root.join("debug/.cargo-artifact-lock"), []).unwrap();
+            go(&pauses, point);
+            assert_eq!(run.wait(), Some(0));
+            assert_eq!(fs::read(payload).ok(), Some(before), "late artifact lock");
+            assert_eq!(pending_of(&lab, &target), record);
+            assert_eq!(events(&lab, "prune.gc"), 0);
+        }
+    }
 }
 
 #[test]
@@ -1795,7 +1966,7 @@ fn whole_target_recovery_keeps_the_copy_when_the_mount_list_fails() {
 }
 
 #[test]
-fn a_leftover_copy_with_more_locks_than_the_cap_is_still_probed() {
+fn a_leftover_copy_over_the_lock_cap_stays_in_place() {
     let lab = lab(1);
     lab.build(0);
     let t = lab.target(0);
@@ -1813,6 +1984,12 @@ fn a_leftover_copy_with_more_locks_than_the_cap_is_still_probed() {
         .unwrap();
     lock.lock().unwrap();
     assert!(prune::probe_cargo_locks(&wide, 0).unwrap());
+    lock.unlock().unwrap();
+    let (_, aside, pending) = whole_target_recovery_record(&lab);
+    let mut run = prune_cli(&lab, "live", &["--apply"], &[]);
+    assert_eq!(run.wait(), Some(0));
+    assert!(aside.is_dir() && prune_out(&lab).contains("too many locks"));
+    assert_eq!(pending_of(&lab, &t), Some(pending));
 }
 
 #[test]
@@ -2865,7 +3042,8 @@ fn finish_leftovers_after_the_lock(lab: &Lab) -> Outcome {
     loop {
         let mut done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
         let (target, outcome) = done.remove(0);
-        let held = matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock"));
+        let held =
+            matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a lock"));
         if !held || tries >= 100 {
             assert_trim_removal_released(&home, &lab.id(&target), &outcome, "finish_leftovers");
             return outcome;
@@ -2917,7 +3095,7 @@ fn trim_recovery_leaves_the_copies_while_a_cargo_holds_a_lock() {
             Outcome::Skipped { reason } => reason.clone(),
             other => panic!("{case}: {other:?}"),
         };
-        assert!(reason.contains("holds a .cargo-lock"), "{case}: {reason}");
+        assert!(reason.contains("holds a lock"), "{case}: {reason}");
         // Nothing was deleted, and the record stays for a later pass.
         assert!(aside.join("nested/data").is_file(), "{case}");
         assert_eq!(pending_of(&lab, &target), Some(pending), "{case}");
@@ -2938,7 +3116,10 @@ fn trim_recovery_holds_cargo_locks_through_claim_publication_and_verification() 
     let lab = lab(1);
     lab.build(0);
     let (target, aside, _) = one_copy_record(&lab);
-    let locks = [target.join(".cargo-lock"), target.join("debug/.cargo-lock")];
+    let locks = [
+        target.join(".cargo-lock"),
+        target.join("debug/.cargo-build-lock"),
+    ];
     for lock in &locks {
         fs::write(lock, []).unwrap();
     }
@@ -2950,6 +3131,7 @@ fn trim_recovery_holds_cargo_locks_through_claim_publication_and_verification() 
         "prune.claim-verified",
         "prune.trim-proof-synced",
         "fsat.before-lookup",
+        "fsat.before-final-rmdir",
     ];
     let spec = points
         .iter()
@@ -2972,7 +3154,7 @@ fn trim_recovery_holds_cargo_locks_through_claim_publication_and_verification() 
     assert_eq!(pruner.wait(), Some(0), "{}", pruner.stderr());
     assert_eq!(pending_of(&lab, &target), None);
     assert!(!aside.try_exists().unwrap());
-    assert_eq!(available, ["fsat.before-lookup"; 2], "Cargo lock lifetime");
+    assert!(available.is_empty(), "Cargo lock lifetime: {available:?}");
 }
 
 #[test]
@@ -4933,7 +5115,7 @@ fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_no_copy_is_left
     let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
     assert_trim_removal_released(&home, &id, &done[0].1, "finish_leftovers");
     assert!(
-        matches!(&done[0].1, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
+        matches!(&done[0].1, Outcome::Skipped { reason } if reason.contains("holds a lock")),
         "{:?}",
         done[0].1
     );
@@ -5041,7 +5223,7 @@ fn trim_recovery_keeps_its_record_while_a_cargo_holds_a_lock_and_the_parent_is_g
     let done = prune::finish_leftovers(&home, &lab.cfg(), &Options::default(), &idle);
     assert_trim_removal_released(&home, &id, &done[0].1, "finish_leftovers");
     assert!(
-        matches!(&done[0].1, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
+        matches!(&done[0].1, Outcome::Skipped { reason } if reason.contains("holds a lock")),
         "{:?}",
         done[0].1
     );
@@ -8235,7 +8417,7 @@ fn ordinary_trim_post_claim_marker_check_shares_locked_work_budget() {
     let before = held_tree(&dir);
     assert_eq!(before.len(), 41);
     let env = [
-        ("FERRIC_TEST_WORK_LIMIT", "155"),
+        ("FERRIC_TEST_WORK_LIMIT", "180"),
         ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
     ];
     let mut pruner = prune_cli(&lab, "live", &["--apply"], &env);
@@ -8278,7 +8460,7 @@ fn trim_recovery_post_claim_marker_check_shares_locked_work_budget() {
     fs::create_dir(&pauses).unwrap();
     let spec = format!("prune.claim-renamed:{}", pauses.display());
     let env = [
-        ("FERRIC_TEST_WORK_LIMIT", "100"),
+        ("FERRIC_TEST_WORK_LIMIT", "112"),
         ("FERRIC_TEST_PAUSE", spec.as_str()),
         ("FERRIC_TEST_FAULT", "procscan-skip-uninspectable"),
     ];
@@ -11034,7 +11216,7 @@ fn a_held_cargo_lock_at_depth_three_stops_the_whole_target_rename() {
     let plan = lab.plan_for(&cfg, Some(&hints), &t);
     let outcome = prune::apply(&lab.sb.home(), &cfg, Some(&hints), &plan, &idle);
     assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a .cargo-lock")),
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("holds a lock")),
         "{outcome:?}"
     );
     assert!(t.join("debug").is_dir(), "deleted under a depth-3 cargo");
@@ -11482,7 +11664,7 @@ fn the_sweep_skips_a_target_a_build_holds() {
     let plan = sweep_plan(&lab, &cfg, &t);
     let outcome = sweep_apply(&lab, &cfg, &plan);
     assert!(
-        matches!(&outcome, Outcome::Skipped { reason } if reason == "a cargo holds a .cargo-lock"),
+        matches!(&outcome, Outcome::Skipped { reason } if reason == "Cargo holds a lock"),
         "{outcome:?}"
     );
     assert!(
@@ -14648,11 +14830,10 @@ fn many_candidates_in_one_dir_fit_the_budget_when_each_dir_is_listed_once() {
     // The supervisor's fixed wall-clock deadline (45 s) is too short for 700
     // candidates when the machine is heavily loaded (two timeouts on record:
     // the work itself is bounded by the work limit, not by the clock): this
-    // one test gets a longer deadline. Its budget and its counts are as they
-    // were.
+    // one test gets a longer deadline.
     let report = sweep_cli_within(
         &lab,
-        &[("FERRIC_TEST_WORK_LIMIT", "10000")],
+        &[("FERRIC_TEST_WORK_LIMIT", "20000")],
         Duration::from_secs(180),
     );
     for dir in &all {
@@ -14818,6 +14999,7 @@ fn assert_cargo_lock_is_held(whole: bool, point: &str) {
 #[test]
 fn the_trim_holds_cargo_locks_at_the_rename() {
     assert_cargo_lock_is_held(false, "prune.trim-renaming");
+    assert_cargo_lock_is_held(false, "fsat.before-final-rmdir");
 }
 
 #[test]
@@ -15168,13 +15350,9 @@ fn lock_scan_dirs(dir: &Path, depth: u32) -> (u64, u64) {
     count
 }
 
-/// The entries that the checks after the first lock scan of a delete read:
-/// the scan again and the held names before the record, then the scan of the
-/// renamed copy, a look at each directory that had no lock, and the held
-/// names.
 fn lock_checks_after_scan(t: &Path, scan: u64) -> u64 {
-    let (dirs, locks) = lock_scan_dirs(t, 0);
-    scan + locks + scan + (dirs - locks) + locks
+    let locks = lock_scan_dirs(t, 0).1;
+    scan + locks + 2 * (2 * scan + locks)
 }
 
 #[test]

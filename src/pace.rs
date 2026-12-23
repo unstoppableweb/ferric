@@ -17,7 +17,7 @@
 //! Larger batches, a larger day's cap or a shorter pause take effect only
 //! with the explicit allowance `incremental_limits_allowance = true`; else
 //! each is held to its default, with a warning. The pauses run after the
-//! target's locks are released, so they never hold up a build.
+//! target lease is released. Cargo locks stay held during the pauses.
 
 use std::io;
 use std::time::Duration;
