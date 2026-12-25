@@ -1,6 +1,6 @@
 //! Targets ferric serves: the source guard, the marker that detects a moved
 //! or copied target, the registry, and the refusals (exit 87). See
-//! `README.md`, "Targets and worktree paths".
+//! `docs/targets.md`, "Targets and worktree paths".
 
 use std::fs;
 use std::io;
@@ -555,6 +555,32 @@ fn read_use_stamp(dir: &crate::fsat::Dir, name: &std::ffi::OsStr) -> io::Result<
         .transpose()
 }
 
+#[derive(Debug)]
+struct RecordError {
+    path: PathBuf,
+    error: io::Error,
+    full: bool,
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}: {}", self.path.display(), self.error)
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+pub(crate) fn record_error(path: &Path, error: io::Error) -> io::Error {
+    let full = error.raw_os_error() == Some(libc::ENOSPC);
+    let path = path.to_owned();
+    io::Error::new(error.kind(), RecordError { path, error, full })
+}
+
+pub(crate) fn full_disk_path(error: &io::Error) -> Option<&Path> {
+    let failure = error.get_ref()?.downcast_ref::<RecordError>()?;
+    failure.full.then_some(&failure.path)
+}
+
 /// Advance the use counter while the caller holds the registry write lock.
 /// Leave an unreadable counter in place and report it without refusing the build.
 fn bump_use_stamp(home: &Home, id: &str) -> io::Result<()> {
@@ -569,11 +595,14 @@ fn bump_use_stamp(home: &Home, id: &str) -> io::Result<()> {
         );
         return Ok(());
     };
+    let at_stamp = |error| record_error(&home.targets_dir().join(name), error);
     let next = count
         .unwrap_or_default()
         .checked_add(1)
-        .ok_or_else(|| io::Error::other("the registry use counter reached its limit"))?;
+        .ok_or_else(|| io::Error::other("the registry use counter reached its limit"))
+        .map_err(at_stamp)?;
     dir.write_atomic(name, next.to_string().as_bytes(), true)
+        .map_err(at_stamp)
 }
 
 /// Write the marker if absent and publish the registry entry atomically.
@@ -596,19 +625,20 @@ pub fn record(
     mode: RecordMode,
 ) -> io::Result<Record> {
     let _writer = crate::lease::registry_write(home, &checked.id)?;
+    let at_marker = |error| record_error(&layout.target.join(MARKER), error);
     let is_dir = layout.target.is_dir();
     let existing_marker = if is_dir {
-        read_marker(&layout.target)?
+        read_marker(&layout.target).map_err(at_marker)?
     } else {
         None
     };
     if let Some(marker) = &existing_marker
         && marker.target != layout.target
     {
-        return Err(io::Error::new(
+        return Err(at_marker(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("marker names {}: moved or copied", marker.target.display()),
-        ));
+        )));
     }
     if !layout.verified {
         match stored(home, &checked.id)? {
@@ -654,10 +684,11 @@ pub fn record(
             id: checked.id.clone(),
             created_ms: crate::events::now_ms(),
         };
-        write_atomic_json(&layout.target.join(MARKER), &marker)?;
+        write_atomic_json(&layout.target.join(MARKER), &marker).map_err(at_marker)?;
     }
 
-    let target_metadata = fs::metadata(&layout.target)?;
+    let target_metadata =
+        fs::metadata(&layout.target).map_err(|error| record_error(&layout.target, error))?;
     let (dev, ino) = metadata_ids(&target_metadata);
     if !targets.exists() {
         if !home.root().is_dir() {
@@ -669,7 +700,7 @@ pub fn record(
         match fs::create_dir(&targets) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && targets.is_dir() => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(record_error(&targets, error)),
         }
     }
 
@@ -739,7 +770,7 @@ pub fn record(
         crate::fault::pause("target.record-before-publish");
         let written = Record::Written(RecordMode::UpdateRegId(reg_id));
         if !matches!(mode, RecordMode::CreateOnly) {
-            write_atomic_json(&registry, &entry)?;
+            write_atomic_json(&registry, &entry).map_err(|error| record_error(&registry, error))?;
             bump_use_stamp(home, &checked.id)?;
             return Ok(written);
         }
@@ -759,10 +790,10 @@ pub fn record(
                     Stored::Absent if tries < 4 => {
                         crate::fault::pause("target.record-before-retry");
                     }
-                    Stored::Absent => return Err(error),
+                    Stored::Absent => return Err(record_error(&registry, error)),
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(record_error(&registry, error)),
         }
     }
 }
@@ -964,7 +995,7 @@ pub fn repo_of(dir: &Path) -> Option<PathBuf> {
 }
 
 /// `(main_worktree, linked_worktree, repo)` for `worktree`, by git's own
-/// metadata (see `README.md`, "Pruning", condition 2).
+/// metadata (see `docs/pruning.md`, "Managed targets", condition 2).
 pub(crate) fn worktree_metadata(worktree: &Path) -> (bool, bool, Option<PathBuf>) {
     let git = worktree.join(".git");
     let Ok(metadata) = fs::symlink_metadata(&git) else {
@@ -1041,6 +1072,9 @@ pub(crate) fn write_atomic_json(path: &Path, value: &impl Serialize) -> io::Resu
 /// replacement. A file that is already at `path` is `AlreadyExists` and is not
 /// touched.
 fn write_atomic_json_new(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    if crate::fault::active("registry-disk-full") {
+        return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+    }
     publish_json(path, value, false)
 }
 
@@ -1171,14 +1205,17 @@ pub(crate) fn stored(home: &Home, id: &str) -> io::Result<Stored> {
     let dir = match registry(home) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Stored::Absent),
-        Err(error) => return Err(error),
+        Err(error) => return Err(record_error(&home.targets_dir(), error)),
     };
     let name = format!("{id}.json");
     let name = std::ffi::OsStr::new(&name);
     // Whether the name exists is established first. A lookup that fails (no
     // search permission, say) can't tell, and is an error: only an entry that
     // is confirmed to exist is skipped when it can't be read.
-    if dir.ids(name)?.is_none() {
+    let ids = dir
+        .ids(name)
+        .map_err(|error| record_error(&home.targets_dir().join(name), error))?;
+    if ids.is_none() {
         return Ok(Stored::Absent);
     }
     Ok(match dir.read_text(name) {

@@ -1,5 +1,4 @@
-//! Pruning and trimming of the targets ferric manages (phase 05). See
-//! `README.md`, "Pruning".
+//! Planning for the targets ferric manages. See `docs/pruning.md`, "Pruning".
 //!
 //! - [`plan`] decides, for each registered target, whether it is managed
 //!   (the predicate), what may be done to it (by its hint state) and which
@@ -2797,10 +2796,10 @@ fn intersect(
     change.map_or(Ok(kept), Err)
 }
 
-const CLEAR_DOC: &str = "See \"The record of a trim (W1 to W4)\" in docs/pruning.md.";
+const CLEAR_DOC: &str = "See \"Clearing a held record\" in docs/pruning.md.";
 
 /// Why a planner leaves `entry`: its state and, for a held sweeping record,
-/// the fixed cause codes and where to read about recovery.
+/// the fixed cause codes and where to read about clearing it.
 fn pending_plan_reason(entry: &Entry) -> String {
     let mut reason = format!("state {}", entry.state);
     if let Some(Pending::Sweeping {
@@ -2823,7 +2822,7 @@ fn pending_plan_reason(entry: &Entry) -> String {
             reason.push_str(": ");
             reason.push_str(&codes);
         }
-        reason.push_str("; recovery leaves it. ");
+        reason.push_str(". ");
         reason.push_str(CLEAR_DOC);
     }
     reason
@@ -4484,17 +4483,17 @@ mod tests {
         assert_eq!(
             ClearFailure::LeaseUnavailable.note(&sweeping),
             "the lease could not be taken, so a record may remain; recovery leaves it. \
-             See \"The record of a trim (W1 to W4)\" in docs/pruning.md."
+             See \"Clearing a held record\" in docs/pruning.md."
         );
         assert_eq!(
             ClearFailure::LeaseUnavailable.note(&trimming),
             "the lease could not be taken, so a record may remain; recovery checks it again. \
-             See \"The record of a trim (W1 to W4)\" in docs/pruning.md."
+             See \"Clearing a held record\" in docs/pruning.md."
         );
         assert_eq!(
             ClearFailure::LeaseBusy.note(&trimming),
             "the lease is busy, so a record may remain; recovery checks it again. \
-             See \"The record of a trim (W1 to W4)\" in docs/pruning.md."
+             See \"Clearing a held record\" in docs/pruning.md."
         );
     }
 }

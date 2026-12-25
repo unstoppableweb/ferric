@@ -323,6 +323,31 @@ fn an_unreadable_use_counter_is_not_replaced_and_does_not_refuse_the_build() {
 }
 
 #[test]
+fn full_registry_reports_the_file_and_its_free_space() {
+    let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
+    checkout(&sb);
+    let targets = sb.home().targets_dir();
+    let id = ferric::target::target_id(&sb.root.join("ws/target"));
+    let free = sb.root.join("free");
+    let readings = format!("/ 10995116277760\n{} 536870912\n", targets.display());
+    fs::write(&free, readings).unwrap();
+    let mut run = sb.cargo(
+        &["build"],
+        &[
+            ("FERRIC_TEST_FAULT", "registry-disk-full"),
+            ("FERRIC_TEST_FREE_BYTES", free.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(run.wait(), Some(87), "{}", run.stderr());
+    let path = targets.join(format!("{id}.json"));
+    let error = std::io::Error::from_raw_os_error(libc::ENOSPC);
+    let expected = format!("{}: {error} (0.5 GiB free)", path.display());
+    let stderr = run.stderr();
+    assert!(stderr.contains(&expected), "{stderr}");
+    assert!(!sb.log_lines().iter().any(|line| line == "build"));
+}
+
+#[test]
 fn a_registry_directory_that_cannot_be_opened_refuses_the_build() {
     // The registry directory becomes a symlink: it can't be opened (no link is
     // followed), and that is not an undecodable record. The next build is
@@ -340,6 +365,7 @@ fn a_registry_directory_that_cannot_be_opened_refuses_the_build() {
     let code = run.wait();
     assert_ne!(code, Some(0), "{}", run.stderr());
     let stderr = run.stderr();
+    assert!(stderr.contains(registry.to_str().unwrap()), "{stderr}");
     assert!(
         stderr.contains("refusing to build"),
         "the build was not refused: {stderr}"
@@ -1517,10 +1543,11 @@ fn registration_write_lock_timeout_refuses_the_build() {
     let started = std::time::Instant::now();
     let mut run = sb.cargo(&["check"], &[("FERRIC_TEST_REGISTRY_WAIT_MS", "60")]);
     assert_eq!(run.wait(), Some(87), "{}", run.stderr());
-    assert!(
-        run.stderr()
-            .contains("timed out waiting for the registry write lock")
-    );
+    let id = record.file_stem().unwrap().to_str().unwrap();
+    let lock = sb.home().leases_dir().join(format!("{id}.reg"));
+    let stderr = run.stderr();
+    assert!(stderr.contains(lock.to_str().unwrap()), "{stderr}");
+    assert!(stderr.contains("timed out waiting for the registry write lock"));
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     // The refused command never reached cargo itself (only probes may run).
     assert!(
@@ -1536,6 +1563,7 @@ fn registration_write_lock_timeout_refuses_the_build() {
 fn registration_retry_keeps_the_other_record() {
     let sb = Sandbox::new(1, r#"echo "$1" >> "$LOG""#);
     let (record, winner) = registration_winner(&sb, false);
+    let before = use_stamp(&sb, &record);
     let pauses = sb.root.join("pauses");
     fs::create_dir(&pauses).unwrap();
     let points = [
@@ -1556,6 +1584,7 @@ fn registration_retry_keeps_the_other_record() {
     fs::write(pauses.join(format!("{}.go", points[2])), "").unwrap();
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_kept_registration(&record, winner);
+    assert_eq!(use_stamp(&sb, &record), before + 1);
 }
 
 fn enable_fake_kache(sb: &Sandbox) {

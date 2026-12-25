@@ -5,7 +5,7 @@ Coding agents can use ferric when they build in separate git worktrees on the sa
 - **Build slots.** Like fleet's build slots, ferric uses machine-wide `flock` slots. The build pool defaults to 3 slots. `ferric slots` shows waiters. The `cold` pool limits builds of new targets and defaults to 1 slot. Use `ferric slots --resize cold N` to change it.
 - ferric logs `slot.acquired`, `slot.wait`, and `slot.released`. `slot.released` has `held_ms` and covers the `build` and `cold` slots; the `seed` slot has no release event. ferric writes events only to a regular file: it never follows a symlink, never waits on a FIFO, and writes no event under a soft file size limit (`ulimit -f`).
 - **Shim order.** ferric runs before Kache's Cargo shim or directly before Cargo. ferric always sets `KACHE_REAL_CARGO` to the real Cargo. The recursion guard refuses loops.
-- **Targets.** ferric uses [stable worktree paths](targets.md#targets-and-worktree-paths), seeding admission, and a serial pre-warm. It uses leases for [pruning](pruning.md). It also reports disk use.
+- **Targets.** ferric uses [stable worktree paths](targets.md#targets-and-worktree-paths), seeding admission, and a serial pre-warm. Builds hold [target leases](pruning.md#the-lease). ferric also reports disk use.
 - **Free-space floor.** ferric pauses or refuses builds before the disk fills.
 - **Recovery.** The [dyld watchdog](watchdogs.md#the-dyld-watchdog) handles builds that stall at `_dyld_start` on macOS. ferric also limits reruns of known flaky tests.
 

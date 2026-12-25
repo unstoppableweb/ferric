@@ -523,7 +523,15 @@ fn registry_wait_limit() -> Duration {
 /// The lock cannot be opened or acquired, or the wait reaches its 10 s limit
 /// (`TimedOut`).
 pub(crate) fn registry_write(home: &Home, id: &str) -> io::Result<File> {
-    let file = open(home, id, "reg")?;
+    let leases =
+        directory(home).map_err(|error| crate::target::record_error(&home.leases_dir(), error))?;
+    lock_registry(&leases, id).map_err(|error| {
+        crate::target::record_error(&home.leases_dir().join(format!("{id}.reg")), error)
+    })
+}
+
+fn lock_registry(leases: &crate::fsat::Dir, id: &str) -> io::Result<File> {
+    let file = open_in(leases, id, "reg")?;
     let deadline = std::time::Instant::now() + registry_wait_limit();
     loop {
         match file.try_lock() {

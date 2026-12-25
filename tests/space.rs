@@ -848,6 +848,13 @@ fn recheck(command: &str) {
             .unwrap();
         drop(lease);
         assert_eq!(next.wait(), Some(0));
+        let target = sb.root.join("ws/target");
+        let message = format!(
+            "{} changed while ferric waited; checking it again",
+            target.display()
+        );
+        let stderr = next.stderr();
+        assert!(stderr.contains(&message), "{stderr}");
         assert_eq!(events(&sb, "lease.restart"), 1);
     }
 }

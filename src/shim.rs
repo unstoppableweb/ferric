@@ -1,7 +1,7 @@
 //! The cargo shim (ferric run as `cargo`): recursion guard, real-cargo
 //! resolution, the admission loop (phase 01: `warm`/`cold` classes, `cold`
 //! and `build` pools), the holder, the launch handshake and signal
-//! forwarding. See `README.md`, "The shim".
+//! forwarding. See `docs/shim.md`, "The shim".
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -743,8 +743,7 @@ pub fn run_with(
                     drop(lease);
                     drop(std::mem::take(&mut locks));
                     say(format_args!(
-                        "the observed registration generation or directory identity of {} \
-                         changed during admission; admitting it again",
+                        "{} changed while ferric waited; checking it again",
                         layout.target.display()
                     ));
                     events::emit(
@@ -888,8 +887,14 @@ pub fn run_with(
                     Ok(target::Record::Kept) => {}
                     Err(error) => {
                         drop(std::mem::take(&mut locks));
+                        let space = target::full_disk_path(&error)
+                            .map(|path| match crate::space::free_bytes(path) {
+                                Ok(bytes) => format!(" ({} GiB free)", gib_text(bytes)),
+                                Err(_) => " (free space unknown)".to_owned(),
+                            })
+                            .unwrap_or_default();
                         say(format_args!(
-                            "refusing to build into {}: {error}",
+                            "refusing to build into {}: {error}{space}",
                             layout.target.display()
                         ));
                         events::emit(
