@@ -1,7 +1,7 @@
 //! The cargo shim (ferric run as `cargo`): recursion guard, real-cargo
 //! resolution, the admission loop (phase 01: `warm`/`cold` classes, `cold`
 //! and `build` pools), the holder, the launch handshake and signal
-//! forwarding. See `README.md`, "The shim".
+//! forwarding. See `docs/shim.md`, "The shim".
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};

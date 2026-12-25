@@ -24,9 +24,9 @@ own seed admission and reporting for the guess. This does not disable
 seeding in Kache: the shared config sets `seed_new_targets = true`.
 
 For an existing registration, ferric counts a possible use without
-rewriting the registration. Incremental apply checks the use counter
-against its plan. Whole-target deletion based only on `managed_roots`
-uses the stamp's modification time to recheck the idle threshold.
+rewriting the registration. The incremental plan and the whole-target
+plan based only on `managed_roots` use the counter file's modification
+time to check how long the target has been idle.
 
 ferric refuses the build with exit 87 in these cases:
 - The marker names a different path. The target moved or came from a copy.
@@ -59,12 +59,12 @@ registry, it refuses the separate directory.
 Under the target lease, ferric records active output claims in
 `$FERRIC_HOME/leases/`. Across different targets, a separate build
 directory must not overlap an active target or build directory.
-A conflict or unreadable claims file refuses admission (exit 87)
-and makes prune skip the target. Each invocation holds its own claim
-lock. A holder keeps it with the target lease while build processes
+A conflict or unreadable claims file refuses admission (exit 87).
+Each invocation holds its own claim lock. A holder keeps it with
+the target lease while build processes
 linger. A later check reuses unlocked claims, even after a crash.
 Neither output may use the worktree's `.target.ferric-removing-`
-namespace, which prune reserves for whole-target recovery.
+namespace reserved for renamed targets.
 
 On macOS, ferric compares existing directory identities and checks
 the volume's case rules for missing ASCII names. Missing non-ASCII
@@ -76,8 +76,8 @@ exFAT: ferric cannot detect all aliases there.
 ferric never discards a damaged, oversized or incompatible claims
 file. To repair it, stop all ferric builds and prunes. Verify that no
 `leases/*.lock` or `leases/output-*.claim` lock is held. Only then
-remove `leases/outputs.json` under `$FERRIC_HOME`. The next build or
-prune that claims an output recreates it. Keep the lock files.
+remove `leases/outputs.json` under `$FERRIC_HOME`. The next build
+that claims an output recreates it. Keep the lock files.
 
 `cargo install <crate>` and commands for crates with no workspace or
 no git checkout pass through. They take a slot. ferric does not
@@ -148,5 +148,5 @@ answer fails a worktree path or duplicate check, valid `busy`,
 those worktrees under `managed_roots`.
 
 `ferric hints` reports the rejection reason and exits 1. `ferric doctor`
-reports a warning. See the [pruning rules](pruning.md#pruning) for how
-ferric checks ownership again before acting on hints.
+reports a warning. See [Managed targets](pruning.md#managed-targets) for
+how the planner checks ownership.

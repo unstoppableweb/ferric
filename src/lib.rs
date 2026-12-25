@@ -1,5 +1,5 @@
 //! ferric: safe Rust builds on a shared machine where many agents build in
-//! parallel git worktrees. See `README.md`.
+//! parallel git worktrees. See `README.md`, "ferric".
 
 /// Escapes control characters so untrusted text cannot forge output lines
 /// or emit terminal control sequences.

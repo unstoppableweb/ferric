@@ -1,6 +1,6 @@
 //! Targets ferric serves: the source guard, the marker that detects a moved
 //! or copied target, the registry, and the refusals (exit 87). See
-//! `README.md`, "Targets and worktree paths".
+//! `docs/targets.md`, "Targets and worktree paths".
 
 use std::fs;
 use std::io;
@@ -995,7 +995,7 @@ pub fn repo_of(dir: &Path) -> Option<PathBuf> {
 }
 
 /// `(main_worktree, linked_worktree, repo)` for `worktree`, by git's own
-/// metadata (see `README.md`, "Pruning", condition 2).
+/// metadata (see `docs/pruning.md`, "Managed targets", condition 2).
 pub(crate) fn worktree_metadata(worktree: &Path) -> (bool, bool, Option<PathBuf>) {
     let git = worktree.join(".git");
     let Ok(metadata) = fs::symlink_metadata(&git) else {

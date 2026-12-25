@@ -93,6 +93,31 @@ The sweep does not run the live hints provider (`fleet wt hints`). It uses only 
 
 The shim does not wait for the worker. The worker sends no signals. ferric does not install a LaunchAgent or another service to start it. The background sweep runs only on macOS. To disable the sweep, set `[prune] incremental_sweep = false` or `FERRIC_PRUNE_SWEEP=0`. `prune.sweep_started` records a spawn. `prune.sweep_claimed` records a worker that took the lock. `prune.sweep_failed` names the stage that failed.
 
+### Clearing a held record
+
+Use these steps only for a registration from an older version that decodes
+with `pending.kind` set to `sweeping` (with or without `pending.held`),
+`trimming` or `deleting`.
+For an unreadable or undecodable registration or a `claiming` record,
+leave the file and all copies untouched. Do not run `forget`. Follow
+step 2 of [Upgrade ferric](operations.md#upgrade-ferric).
+
+1. Stop all builds, sweeps and other registry writers. Use the same
+   `FERRIC_HOME` as the prune that left the record.
+2. Reconcile every original and renamed path the record names. For
+   `sweeping` and `trimming`, `pending.items` lists pairs of paths
+   (original, renamed). Check the corresponding device and inode in
+   `pending.ids` when present. For `deleting`, check `target` and
+   `pending.aside` against `pending.dev` and `pending.ino`. If you cannot
+   identify a copy, leave it and the record in place.
+3. Make sure no renamed copy remains aside. Run `sync` before clearing
+   the record. If a parent directory could not be synced
+   (`parent_not_synced`), keep the record until you sync that directory.
+4. Run `ferric targets forget <T>` with the recorded target path. This
+   removes the registration, not the copies. If the lease is busy, wait
+   for its holder to finish and check again. Repeat the full inventory in
+   step 2 of the upgrade before switching versions.
+
 ### The lease
 
 Each target has a lease, `$FERRIC_HOME/leases/<id>.lock`. ferric never deletes it. The build takes a shared lease after its slots. The holder keeps the lease.

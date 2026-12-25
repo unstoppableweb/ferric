@@ -6296,8 +6296,8 @@ fn dry_run_plans_show_only_fixed_held_causes_and_the_clear_steps() {
     });
     write_entry(&home, &id, &serde_json::to_vec(&entry).unwrap());
 
-    let expected = "state trimming; held: name_taken (2), parent_not_synced (1); recovery leaves \
-                    it. See \"The record of a trim (W1 to W4)\" in docs/pruning.md.";
+    let expected = "state trimming; held: name_taken (2), parent_not_synced (1). \
+                    See \"Clearing a held record\" in docs/pruning.md.";
     let path = entry.target.to_string_lossy();
     let check = |reason: &serde_json::Value| {
         let text = reason.as_str().unwrap();

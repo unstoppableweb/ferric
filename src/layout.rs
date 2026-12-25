@@ -174,7 +174,7 @@ pub struct BuildDir {
     pub path: PathBuf,
 }
 
-/// Phase 02's resolution (see `README.md`, "Targets and worktree paths"):
+/// Phase 02's resolution (see `docs/targets.md`, "Targets and worktree paths"):
 /// `--target-dir`, else `<real_cargo> [+toolchain] metadata --no-deps
 /// --offline --format-version 1` (with `--manifest-path`, `--config`, `-C`,
 /// `-Z` passed through, the inherited environment plus
