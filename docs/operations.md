@@ -96,14 +96,13 @@ In this version, `ferric prune` leaves pending records unchanged. It does not re
 ferric does not support downgrades. An older binary refuses a pool with a newer format and does not rewrite it.
 It can reject new config keys. If you rebuild the pools, their sizes return to the defaults. Open an issue before you try a downgrade.
 
-The first public release (`6d628cb`) reads `sweeping` records and leaves their asides alone during recovery.
-When a build rewrites the registration, it keeps `sweeping` but drops fields it does not know, such as `held` and `causes`.
-An unknown kind such as `claiming` prevents that release from decoding the entire registration. A build can then overwrite it and lose the pending record.
-Run the same inventory first: no registration may hold a pending record or be unreadable. Disabling incremental deletion alone does not make a downgrade safe.
+An older binary can drop fields it does not know or overwrite a registration it cannot decode. Disabling incremental deletion alone does not make a downgrade safe.
 
 ### Cutover contract for the record model
 
-(1) On an upgrade to a build with this change, the check in step 2 of "Upgrade ferric" above must pass: read `pending.kind` in every registration file (not the top-level `state`, which a build resets to `active`). A `trimming` record from an older build can look like a verified W2 record. The `.ferric-claim-v2-<16 hex>` name indicates that a writer held the trim removal lock at publication. It does not establish the history of the claim. Ferric leaves claims unchanged regardless of the name. Any pending record, and any registration that can't be read, blocks the cutover until it is resolved as step 2 above describes (never put back, move, or delete a `claiming` aside or copy by hand, and never move an unreadable or undecodable file out of `targets/`). It is never handed to automatic recovery. (2) The same inventory comes before an incompatible downgrade, and before a reader that can't keep `sweeping` records runs: no pending record and no unreadable registration may exist; an older binary also runs with `incremental_delete = false` while any `sweeping` record exists. (3) The change that keeps a registration that a build can't decode (it never overwrites one) merges before any cutover step, and before `incremental_delete` is turned on. `incremental_delete` stays `false`. Ferric refuses `--apply` in this version.
+Use the inventory in step 2 of [Upgrade ferric](#upgrade-ferric) before switching versions, including before an older reader runs. Check `pending.kind`, not `state`. Every pending or unreadable registration blocks the switch. A claim name does not establish what a previous writer verified.
+
+Keep `incremental_delete = false` on older versions while any `sweeping` record exists. Do not run `ferric prune --apply` to clear a record. Follow the instructions in step 2 and repeat the full inventory after any manual reconciliation.
 
 ### Switch from another build-slot guard
 
