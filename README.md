@@ -46,7 +46,7 @@ or a shell startup file.
 - [Operations](docs/operations.md): Kache setup, upgrades, commands, and issue reports.
 - [Build shim](docs/shim.md): slots, seeding, space checks, cancellation, and test reruns.
 - [Targets and hints](docs/targets.md): target paths, registration, and worktree hints.
-- [Pruning](docs/pruning.md): deletion rules, incremental sweeps, and recovery.
+- [Pruning](docs/pruning.md): plan-only pruning, incremental sweep planning, target leases, and clearing held records from older versions.
 - [macOS monitors](docs/watchdogs.md): scan monitoring and the dyld watchdog.
 
 Before you upgrade across a change to the prune record, run the cutover check in [Upgrade ferric](docs/operations.md#upgrade-ferric).

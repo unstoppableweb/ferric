@@ -6397,6 +6397,56 @@ fn forget_checks_the_recorded_target_even_when_the_record_cannot_be_decoded() {
     );
 }
 
+#[test]
+fn concurrent_forget_reports_already_gone_for_second_caller() {
+    let lab = lab(1);
+    lab.build(0);
+    let t = lab.target(0);
+    let home = lab.sb.home();
+    let id = lab.id(&t);
+    let pauses = lab.sb.root.join("pauses-double-forget");
+    fs::create_dir_all(&pauses).unwrap();
+    let spec = format!("targets.forget-before-lease:{}", pauses.display());
+    let mut second_cmd = lab.sb.command(common::FERRIC);
+    second_cmd
+        .args(["targets", "forget"])
+        .arg(&t)
+        .stdout(std::process::Stdio::piped())
+        .env("FERRIC_TEST_PAUSE", &spec);
+    let mut second = Supervised::spawn(second_cmd);
+    assert!(reached(&pauses, "targets.forget-before-lease"));
+
+    let mut first_cmd = lab.sb.command(common::FERRIC);
+    first_cmd
+        .args(["targets", "forget"])
+        .arg(&t)
+        .stdout(std::process::Stdio::piped());
+    let first = first_cmd.output().unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    assert!(
+        first_out.contains("forgot the registration of"),
+        "{first_out}"
+    );
+
+    go(&pauses, "targets.forget-before-lease");
+    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
+    let second_out = second.stdout();
+    assert!(
+        second_out.contains("has no registration"),
+        "expected already-gone output, got: {second_out}"
+    );
+    assert!(
+        !second_out.contains("forgot the registration of"),
+        "second caller must not claim removal: {second_out}"
+    );
+    assert!(ferric::target::entry(&home, &id).is_none());
+}
+
 /// The events of `kind` that the run wrote.
 fn event_lines(lab: &Lab, kind: &str) -> Vec<String> {
     fs::read_to_string(lab.sb.home().events_path())

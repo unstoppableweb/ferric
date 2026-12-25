@@ -237,6 +237,12 @@ pub fn resolve_target(
         );
     }
     let explicit_target = option_value(args, "--target-dir").map(PathBuf::from);
+    if explicit_target
+        .as_ref()
+        .is_some_and(|target| target.as_os_str().is_empty())
+    {
+        return Resolved::Unresolved("`--target-dir` is empty".into());
+    }
     // For `install --path`, cargo discovers `.cargo/config.toml` from the
     // crate's directory, so metadata runs there, with every
     // invocation-relative input made absolute first.

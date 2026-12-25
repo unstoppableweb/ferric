@@ -20,7 +20,7 @@ The tests use fake `cargo` and `kache` scripts in temporary directories. They ne
 
 `AGENTS.md` has the full rules for people and coding agents. Read these parts before you change the code:
 - **Signals:** every signal goes through `src/sig.rs`, and `tests/sig_guard.rs` checks this. Never signal pid -1, 0, 1, a negative pid or a made-up pid, also not in a test.
-- **Deletion:** ferric records the decision and renames the data aside under the target's lease and Kache's `target-use.lock`. Then it releases both locks and deletes the aside copy. No build can reach that copy by name. Each destructive step uses a directory descriptor and checks the identity. Preview mode is the default. See [Target pruning](docs/pruning.md).
+- **Pruning and removal:** removal is turned off in this version. `ferric prune` prints a plan and refuses `--apply`. Shared state operations use directory descriptors without following symlinks. See [Target pruning](docs/pruning.md).
 - **Tests:** commit tests only for the critical contracts that `AGENTS.md` lists. Prove other changes with local tests that you do not commit (`tests/scratch/` is git-ignored).
 
 ## Pull requests
@@ -32,7 +32,7 @@ The tests use fake `cargo` and `kache` scripts in temporary directories. They ne
 
 ## CI
 
-`.github/workflows/ci.yml` has one job, **Linux (fmt, clippy, test)**. It runs on GitHub-hosted `ubuntu-latest` for every pull request and every push to `main`, and it needs no secrets. The project uses no self-hosted runners. The macOS-only features (prune apply, the scan monitor, the dyld watchdog) are tested only on a maintainer's machine, so say in your pull request when you ran the tests on macOS.
+`.github/workflows/ci.yml` has one job, **Linux (fmt, clippy, test)**. It runs on GitHub-hosted `ubuntu-latest` for every pull request and every push to `main`, and it needs no secrets. The project uses no self-hosted runners. The macOS-only features (the background incremental sweep, the scan monitor, the dyld watchdog) are tested only on a maintainer's machine, so say in your pull request when you ran the tests on macOS.
 
 ## Security
 
