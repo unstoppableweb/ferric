@@ -74,10 +74,13 @@ case-folded directories or case-insensitive mounts such as VFAT or
 exFAT: ferric cannot detect all aliases there.
 
 ferric never discards a damaged, oversized or incompatible claims
-file. To repair it, stop all ferric builds and prunes. Verify that no
-`leases/*.lock` or `leases/output-*.claim` lock is held. Only then
-remove `leases/outputs.json` under `$FERRIC_HOME`. The next build
-that claims an output recreates it. Keep the lock files.
+file. To repair it, stop all ferric builds and prunes, and confirm
+that no `leases/*.lock` or `leases/output-*.claim` lock is held.
+`ferric leases` probes only `leases/*.lock` files and cannot show
+`leases/output-*.claim` locks, and ferric has no command that inspects
+output claim locks. Only after all holders have exited, remove
+`leases/outputs.json` under `$FERRIC_HOME`. The next build that
+claims an output recreates it. Keep the lock files.
 
 `cargo install <crate>` and commands for crates with no workspace or
 no git checkout pass through. They take a slot. ferric does not
@@ -91,7 +94,7 @@ Run `ferric leases --json <target>` (or `ferric targets lease --json <target>`) 
 
 A build that requests the lease during this short check waits for the probe to release it. The shim reports the target path while it waits.
 
-Read `state` for the summary, `exact_state` for the requested path alone, and `overlapping` for each overlapping registered target. `free` and `no_record` mean that ferric found no live holder. Damaged or missing ferric metadata can hide a holder. Never delete on this report alone. `free` describes the instant of the probe. `no_record` means ferric found no lease file. `unknown` means ferric could not check a lease or could not determine a holder's output path. JSON output sets `advisory_only` to `true` and includes the `advisory` text. This report is advisory only. A build can take a lease after the probe, so neither `free` nor `no_record` authorizes deletion. A build with a separate Cargo build directory is not identified by the target registration. Omit `--json` for terminal output.
+Read `state` for the summary, `exact_state` for the requested path alone, and `overlapping` for each overlapping registered target. `free` and `no_record` mean that ferric found no live holder. Damaged or missing ferric metadata can hide a holder. Never delete on this report alone. `free` describes the instant of the probe. `no_record` means ferric found no lease file. `unknown` means ferric could not check a lease or could not determine a holder's output path. JSON output sets `advisory_only` to `true` and includes the `advisory` text. This report is advisory only. A build can take a lease after the probe, so neither `free` nor `no_record` authorizes deletion. A build with a separate Cargo build directory is not identified by the target registration. This command checks only `leases/*.lock` target leases and does not inspect `leases/output-*.claim` locks. Omit `--json` for terminal output.
 
 The lease report returns `unknown` if a registered target in the report has no lease file or a lease file name is not valid UTF-8. The slot report returns `unknown` if a pool lacks `high_water` or a slot index is too large. Both reports return `unknown` if ferric cannot read `FERRIC_HOME` or resolve a symlink to it.
 
@@ -135,17 +138,21 @@ Use this fleet format:
 - `observed_at` and `recyclable_since` are milliseconds since the epoch.
 - `state` is `live`, `recyclable`, `surplus`, `busy`, or `failed`. ferric reads other values as `unknown`. It treats `unknown` as `live`.
 - With `complete: true`, the harness lists each worktree it owns.
-- `root` and each worktree must be existing directories with absolute
-  paths, without symlinks, `.` or `..`. Each worktree must be strictly
-  below `root`. ferric matches directories by device and inode. One
-  invalid path or duplicate worktree identity rejects the whole answer.
+- ferric checks `root` and each worktree itself rather than assuming
+  fleet or another harness guarantees the layout: each must be an
+  existing directory with an absolute path and no symlinks, `.` or `..`,
+  and each worktree must be strictly below `root`. ferric matches
+  directories by device and inode. One invalid path or duplicate
+  worktree identity rejects the whole answer.
 - Hints older than 10 minutes are stale. ferric rejects an `observed_at`
   more than 30 seconds ahead of its clock.
 
-Rejected answers cannot establish ownership. If a fresh, complete
-answer fails a worktree path or duplicate check, valid `busy`,
-`failed`, `live` and `unknown` rows still veto ordinary pruning of
-those worktrees under `managed_roots`.
+Rejected answers cannot establish ownership. In a fresh, complete
+answer, valid `busy`, `failed`, `live` and `unknown` rows keep a veto
+over ordinary pruning under `managed_roots`, both when a worktree path
+or duplicate check rejects the answer and when the matched worktree lies
+outside the verified `root` (including when the worktree of an accepted
+answer moved outside `root`).
 
 `ferric hints` reports the rejection reason and exits 1. `ferric doctor`
 reports a warning. See [Managed targets](pruning.md#managed-targets) for
