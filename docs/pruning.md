@@ -95,28 +95,26 @@ The shim does not wait for the worker. The worker sends no signals. ferric does 
 
 ### Clearing a held record
 
-Use these steps only for a registration from an older version that decodes
-with `pending.kind` set to `sweeping` (with or without `pending.held`),
-`trimming` or `deleting`.
-For an unreadable or undecodable registration or a `claiming` record,
-leave the file and all copies untouched. Do not run `forget`. Follow
-step 2 of [Upgrade ferric](operations.md#upgrade-ferric).
+An older version can leave a pending record that blocks an upgrade.
+`ferric targets forget` removes only the registration. It does not
+restore, move or delete any folder.
+
+Use these steps only when `pending.kind` is `sweeping`, `trimming`,
+`deleting` or `conflict`. For `claiming`, or a file that cannot be read
+or decoded, stop: leave the file and all copies, and do not run `forget`.
 
 1. Stop all builds, sweeps and other registry writers. Use the same
-   `FERRIC_HOME` as the prune that left the record.
-2. Reconcile every original and renamed path the record names. For
-   `sweeping` and `trimming`, `pending.items` lists pairs of paths
-   (original, renamed). Check the corresponding device and inode in
-   `pending.ids` when present. For `deleting`, check `target` and
-   `pending.aside` against `pending.dev` and `pending.ino`. If you cannot
-   identify a copy, leave it and the record in place.
-3. Make sure no renamed copy remains aside. Run `sync` before clearing
-   the record. If a parent directory could not be synced
-   (`parent_not_synced`), keep the record until you sync that directory.
-4. Run `ferric targets forget <T>` with the recorded target path. This
-   removes the registration, not the copies. If the lease is busy, wait
-   for its holder to finish and check again. Repeat the full inventory in
-   step 2 of the upgrade before switching versions.
+   `FERRIC_HOME` as the version that left the record.
+2. Copy the registration file to a place outside `FERRIC_HOME`. The copy
+   names the paths in the record.
+3. Check the recorded `target` path. If it exists, `realpath <T>` must
+   print exactly that path. If it prints another path, stop.
+4. Run `sync`, then `ferric targets forget <T>`. If the lease is busy,
+   wait for its holder and try again.
+5. Do not restore or delete a folder as part of these steps. Folders
+   that ferric renamed stay where they are. Keep them until you have
+   checked them.
+6. Repeat the full inventory in step 2 of the upgrade.
 
 ### The lease
 
