@@ -1441,6 +1441,25 @@ fn wait_for_record_pause(pauses: &Path, point: &str) {
     );
 }
 
+fn wait_for_pause(run: &mut common::Supervised, pauses: &Path, point: &str) {
+    let reached = pauses.join(format!("{point}.reached"));
+    let mut exited = None;
+    // `common::DEADLINE` bounds a real hang without cutting off slow post-build pauses under load.
+    common::wait_until(common::DEADLINE, || {
+        reached.exists() || {
+            exited = run.exited();
+            exited.is_some()
+        }
+    });
+    if !reached.exists() {
+        if let Some(status) = exited {
+            run.reap();
+            panic!("exited ({status}) before {point}: {}", run.stderr());
+        }
+        panic!("did not reach {point} within {:?}", common::DEADLINE);
+    }
+}
+
 #[test]
 fn registration_update_and_kept_use_do_not_restore_stale_fields() {
     let sb = Sandbox::new(2, r#"echo "$1" >> "$LOG""#);
@@ -1589,6 +1608,7 @@ fn registration_retry_keeps_the_other_record() {
 
 fn enable_fake_kache(sb: &Sandbox) {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::process::{Command, Stdio};
 
     let kache = sb.root.join("real/kache");
     fs::write(&kache, "#!/bin/sh\nexit 0\n").unwrap();
@@ -1597,6 +1617,19 @@ fn enable_fake_kache(sb: &Sandbox) {
     let rustc = sb.root.join("real/rustc");
     fs::write(&rustc, "#!/bin/sh\necho 'release: 1.99.0'\n").unwrap();
     fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+    // Wait out any sibling thread's fork/exec holding a write fd (Linux ETXTBSY).
+    for (bin, env) in [
+        (kache.as_path(), None),
+        (sb.root.join("tools/kache-shim").as_path(), Some(&kache)),
+        (rustc.as_path(), None),
+    ] {
+        let mut cmd = Command::new(bin);
+        if let Some(real) = env {
+            cmd.env("KACHE_REAL_CARGO", real);
+        }
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        assert!(common::retry_busy(|| cmd.status()).success());
+    }
 }
 
 #[test]
@@ -1682,7 +1715,7 @@ fn registration_mismatched_update_keeps_the_replacement_byte_for_byte() {
         &["build"],
         &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
     );
-    wait_for_record_pause(&pauses, point);
+    wait_for_pause(&mut run, &pauses, point);
     let record = registered(&sb);
     let first: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert!(ferric::target::forget(&sb.home(), &sb.root.join("ws/target")).unwrap());
