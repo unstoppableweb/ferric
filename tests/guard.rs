@@ -7,17 +7,11 @@
 mod common;
 
 use std::fs;
-use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::RwLock;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-
-/// Prevents a sibling thread from forking while a script is open for writing (Linux ETXTBSY).
-static SCRIPT_FORK_LOCK: RwLock<()> = RwLock::new(());
 
 const FERRIC: &str = env!("CARGO_BIN_EXE_ferric");
 /// The default `[shim] max_depth`.
@@ -108,9 +102,7 @@ impl Sandbox {
     }
 
     fn script(&self, path: &Path, body: &str) {
-        let _guard = SCRIPT_FORK_LOCK.read().unwrap_or_else(|e| e.into_inner());
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_script(path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     /// The fake real cargo. Like cargo, it sets `CARGO` for what it starts.
@@ -154,10 +146,6 @@ exit $?"#
 
     /// `cargo metadata` through the shim, with a clean environment.
     fn run(&self, kache: bool, envs: &[(&str, &str)]) -> RunReport {
-        common::retry_busy(|| self.run_once(kache, envs))
-    }
-
-    fn run_once(&self, kache: bool, envs: &[(&str, &str)]) -> std::io::Result<RunReport> {
         let path = format!(
             "{}:{}:/usr/bin:/bin",
             self.home().join("bin").display(),
@@ -171,15 +159,11 @@ exit $?"#
             .env("FERRIC_HOME", self.home())
             .env("LOG", self.log())
             .env("FERRIC_KACHE", if kache { "1" } else { "0" })
-            .env("FERRIC_KACHE_BIN", self.root.join("tools/kache"))
-            .stderr(Stdio::piped());
+            .env("FERRIC_KACHE_BIN", self.root.join("tools/kache"));
         for (k, v) in envs {
             cmd.env(k, v);
         }
-        let child = {
-            let _guard = SCRIPT_FORK_LOCK.write().unwrap_or_else(|e| e.into_inner());
-            ferric::sig::ChildGroup::spawn(&mut cmd)?
-        };
+        let child = ferric::sig::ChildGroup::spawn(&mut cmd).unwrap();
         let pgid = child.pgid();
         let mut supervised = SupervisedChild {
             child,
@@ -228,29 +212,17 @@ exit $?"#
         }
         let elapsed = start.elapsed();
         supervised.cleanup();
-        let mut stderr = String::new();
-        if let Some(mut pipe) = supervised.child.take_stderr() {
-            let _ = pipe.read_to_string(&mut stderr);
-        }
-        let code = status.and_then(|exit| exit.code());
-        if code == Some(126) && stderr.contains("Text file busy") {
-            let _ = fs::remove_file(self.log());
-            return Err(std::io::ErrorKind::ExecutableFileBusy.into());
-        }
-        assert!(
-            failure.is_none(),
-            "supervisor failed: {failure:?} ({stderr})"
-        );
+        assert!(failure.is_none(), "supervisor failed: {failure:?}");
         assert!(
             max_processes < PROCESS_LIMIT,
             "measured {max_processes} live processes in process group {pgid}"
         );
         assert!(elapsed < RUN_DEADLINE, "shim run took {elapsed:?}");
-        Ok(RunReport {
-            code,
+        RunReport {
+            code: status.and_then(|exit| exit.code()),
             elapsed,
             max_processes,
-        })
+        }
     }
 
     fn lines(&self, prefix: &str) -> Vec<String> {
