@@ -1098,6 +1098,8 @@ fn a_prewarm_holds_cold_and_seed_throughout_and_new_targets_wait_behind_it() {
         repo.sb.log_lines()
     );
     fs::write(&go, "").unwrap();
+    prewarm.deadline = prewarm.started.elapsed() + SEED_DEADLINE;
+    other.deadline = other.started.elapsed() + SEED_DEADLINE;
     assert_eq!(prewarm.wait(), Some(0), "{}", prewarm.stderr());
     assert_eq!(other.wait(), Some(0), "{}", other.stderr());
     let lines = repo.sb.log_lines();

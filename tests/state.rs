@@ -1713,16 +1713,20 @@ fn registration_mismatched_update_keeps_the_replacement_byte_for_byte() {
     second["last_used_ms"] = serde_json::json!(1);
     let winner = serde_json::to_vec(&second).unwrap();
     put_record(&record, &winner);
-    let before = use_stamp(&sb, &record);
-    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
     assert!(
         last_absent.elapsed() < Duration::from_secs(15),
         "replacement not confirmed within the 15 s pause at {point}"
     );
+    let before = use_stamp(&sb, &record);
+    fs::write(pauses.join(format!("{point}.go")), "").unwrap();
     run.deadline = run.started.elapsed() + common::DEADLINE;
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_kept_registration(&record, winner);
-    assert_eq!(use_stamp(&sb, &record), before + 1);
+    assert_eq!(
+        use_stamp(&sb, &record),
+        before + 1,
+        "expected the paused build to record use after the replacement"
+    );
 }
 
 fn check_compiler_update_after_existing_registration(deferred: bool, legacy: bool) {
