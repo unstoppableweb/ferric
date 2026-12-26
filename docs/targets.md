@@ -85,7 +85,9 @@ claims an output recreates it. Keep the lock files.
 `cargo install <crate>`, commands with an empty `--target-dir` (`--target-dir ""`
 or `--target-dir=`), and commands for crates with no workspace or no
 git checkout pass through. They take a slot. ferric does not
-register a target for them. During the checkout search, ferric
+register a target for them, and takes no target lease and no output
+claim for them. In a git checkout, `cargo install --path` with an
+inline `--config KEY=VALUE` is still refused. During the checkout search, ferric
 refuses the build if a `.git` lookup fails for a reason other than
 a missing entry or if `.git` is a symlink or special file.
 
