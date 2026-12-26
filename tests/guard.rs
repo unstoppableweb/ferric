@@ -4,8 +4,9 @@
 //! scripts only, and a non-heavy subcommand, so no slots or builds are
 //! involved.
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -101,8 +102,7 @@ impl Sandbox {
     }
 
     fn script(&self, path: &Path, body: &str) {
-        fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_script(path, &format!("#!/bin/sh\n{body}\n"));
     }
 
     /// The fake real cargo. Like cargo, it sets `CARGO` for what it starts.

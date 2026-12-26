@@ -7,6 +7,7 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use common::Sandbox;
 use ferric::home::Pool;
@@ -42,7 +43,7 @@ case " $* " in *" metadata "*)
     exit 0 ;;
 esac
 "#;
-    fs::write(cargo, [metadata, &build].concat()).unwrap();
+    common::write_script(&cargo, &[metadata, &build].concat());
     let ws = sb.root.join("ws");
     for args in [
         &["init", "-q"][..],
@@ -1525,11 +1526,10 @@ fn registration_two_admissions_give_a_legacy_entry_one_id() {
     );
     wait_for_record_pause(&pauses, waiting);
     drop(writer);
-    fs::write(
-        sb.root.join("real/rustc"),
+    common::write_script(
+        &sb.root.join("real/rustc"),
         "#!/bin/sh\necho 'release: 1.98.0'\n",
-    )
-    .unwrap();
+    );
     let mut second = sb.cargo(&["check"], &[("FERRIC_KACHE", "1")]);
     assert_eq!(second.wait(), Some(0), "{}", second.stderr());
     let updated: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
@@ -1611,15 +1611,13 @@ fn registration_retry_keeps_the_other_record() {
 }
 
 fn enable_fake_kache(sb: &Sandbox) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let kache = sb.root.join("real/kache");
-    fs::write(&kache, "#!/bin/sh\nexit 0\n").unwrap();
-    fs::set_permissions(&kache, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(&kache, "#!/bin/sh\nexit 0\n");
     sb.kache_on(&kache);
-    let rustc = sb.root.join("real/rustc");
-    fs::write(&rustc, "#!/bin/sh\necho 'release: 1.99.0'\n").unwrap();
-    fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(
+        &sb.root.join("real/rustc"),
+        "#!/bin/sh\necho 'release: 1.99.0'\n",
+    );
 }
 
 #[test]
@@ -1701,11 +1699,29 @@ fn registration_mismatched_update_keeps_the_replacement_byte_for_byte() {
     fs::create_dir(&pauses).unwrap();
     let point = "target.record-before-post-build";
     let spec = format!("{point}:{}", pauses.display());
+    let reached = pauses.join(format!("{point}.reached"));
+    let mut last_absent = Instant::now();
     let mut run = sb.cargo(
         &["build"],
         &[("FERRIC_KACHE", "1"), ("FERRIC_TEST_PAUSE", &spec)],
     );
-    wait_for_record_pause(&pauses, point);
+    let paused = common::wait_until(common::DEADLINE, || {
+        let checked = Instant::now();
+        if reached.try_exists().unwrap() {
+            return true;
+        }
+        last_absent = checked;
+        if let Some(status) = run.exited() {
+            run.reap();
+            panic!("exited ({status}) before {point}");
+        }
+        false
+    });
+    assert!(
+        paused,
+        "did not reach {point} within {:?}",
+        common::DEADLINE
+    );
     let record = registered(&sb);
     let first: serde_json::Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
     assert!(ferric::target::forget(&sb.home(), &sb.root.join("ws/target")).unwrap());
@@ -1720,11 +1736,20 @@ fn registration_mismatched_update_keeps_the_replacement_byte_for_byte() {
     second["last_used_ms"] = serde_json::json!(1);
     let winner = serde_json::to_vec(&second).unwrap();
     put_record(&record, &winner);
+    assert!(
+        last_absent.elapsed() < Duration::from_secs(15),
+        "replacement not confirmed within the 15 s pause at {point}"
+    );
     let before = use_stamp(&sb, &record);
     fs::write(pauses.join(format!("{point}.go")), "").unwrap();
+    run.deadline = run.started.elapsed() + common::DEADLINE;
     assert_eq!(run.wait(), Some(0), "{}", run.stderr());
     assert_kept_registration(&record, winner);
-    assert_eq!(use_stamp(&sb, &record), before + 1);
+    assert_eq!(
+        use_stamp(&sb, &record),
+        before + 1,
+        "expected the paused build to record use after the replacement"
+    );
 }
 
 fn check_compiler_update_after_existing_registration(deferred: bool, legacy: bool) {

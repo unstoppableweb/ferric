@@ -8,7 +8,6 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -67,8 +66,7 @@ struct Repo {
 
 fn script(path: &Path, body: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_script(path, &format!("#!/bin/sh\n{body}\n"));
 }
 
 fn git(dir: &Path, args: &[&str]) {
@@ -188,6 +186,10 @@ impl Repo {
 
     fn held(&self, pool: Pool) -> usize {
         slots::usage(&self.sb.pool(pool)).map_or(0, |u| u.held.len())
+    }
+
+    fn waiting(&self, pool: Pool) -> usize {
+        slots::usage(&self.sb.pool(pool)).map_or(0, |u| u.waiting.len())
     }
 
     fn outcomes(&self) -> Vec<String> {
@@ -1043,24 +1045,61 @@ impl Repo {
     }
 }
 
+fn wait_while_running(run: &mut Supervised, mut cond: impl FnMut() -> bool, what: &str) {
+    let ready = wait_until(Duration::from_secs(60), || {
+        if let Some(status) = run.exited() {
+            run.reap();
+            panic!("{what} (exited {status})");
+        }
+        cond()
+    });
+    assert!(ready, "{what} within 60s");
+}
+
 #[test]
 fn a_prewarm_holds_cold_and_seed_throughout_and_new_targets_wait_behind_it() {
-    // w0 pre-warms (sleeping 2 s): it holds `cold` and `seed` for the whole
-    // run. A new target in w1 started meanwhile runs only after the
-    // pre-warm ends, and neither deadlocks.
+    // w0 pre-warms (held at a `go` barrier): it holds `cold` and `seed`
+    // for the whole run. A new target in w1 started meanwhile queues
+    // behind it, runs only after the pre-warm ends, and neither deadlocks.
     let repo = repo(2, "");
-    let w0 = repo.target(0);
-    let w0 = w0.to_str().unwrap().to_owned();
-    let mut prewarm = repo.ferric(0, &["prewarm", "--", "build"], &[("SLEEP", "2")]);
-    assert!(wait_until(Duration::from_secs(20), || repo
-        .sb
-        .log_lines()
-        .contains(&"start w0".to_owned())));
-    assert_eq!(repo.held(Pool::Cold), 1, "a pre-warm ran without `cold`");
-    assert_eq!(repo.held(Pool::Seed), 1, "a pre-warm ran without `seed`");
+    let w0 = repo.target(0).to_str().unwrap().to_owned();
+    let go = repo.sb.root.join("go");
+    let mut prewarm = repo.ferric(
+        0,
+        &["prewarm", "--", "build"],
+        &[("GO", go.to_str().unwrap())],
+    );
+    wait_while_running(
+        &mut prewarm,
+        || repo.sb.log_lines().contains(&"start w0".to_owned()),
+        "the pre-warm never started",
+    );
+    let check_owner = || {
+        for pool in [Pool::Cold, Pool::Seed] {
+            let usage = slots::usage(&repo.sb.pool(pool)).unwrap();
+            assert_eq!(usage.held.len(), 1, "expected one holder of {pool:?}");
+            let owner = usage.held[0].entry.as_ref().unwrap().pid;
+            assert_eq!(owner, prewarm.child.id(), "pre-warm lost {pool:?}");
+        }
+    };
+    check_owner();
     let mut other = repo.build(1, &[("SEED_FROM", w0.as_str())]);
+    wait_while_running(
+        &mut other,
+        || repo.waiting(Pool::Cold) > 0 || repo.waiting(Pool::Seed) > 0,
+        "the second target never queued behind the pre-warm",
+    );
+    check_owner();
     std::thread::sleep(Duration::from_millis(700));
-    assert_eq!(repo.held(Pool::Seed), 1, "the pre-warm let `seed` go early");
+    check_owner();
+    assert!(
+        !repo.sb.log_lines().contains(&"start w1".to_owned()),
+        "a new target started before the pre-warm ended: {:?}",
+        repo.sb.log_lines()
+    );
+    fs::write(&go, "").unwrap();
+    prewarm.deadline = prewarm.started.elapsed() + SEED_DEADLINE;
+    other.deadline = other.started.elapsed() + SEED_DEADLINE;
     assert_eq!(prewarm.wait(), Some(0), "{}", prewarm.stderr());
     assert_eq!(other.wait(), Some(0), "{}", other.stderr());
     let lines = repo.sb.log_lines();

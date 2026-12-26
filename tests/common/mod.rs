@@ -6,7 +6,6 @@
 #![allow(dead_code, reason = "each test crate uses part of the harness")]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,6 +17,21 @@ use tempfile::TempDir;
 pub const FERRIC: &str = env!("CARGO_BIN_EXE_ferric");
 pub const DEADLINE: Duration = Duration::from_secs(45);
 pub const MAX_PROCS: usize = 40;
+
+pub fn write_script(path: &std::path::Path, text: &str) {
+    let status = Command::new("/bin/sh")
+        .env_clear()
+        .args([
+            "-c",
+            r#"printf '%s' "$2" > "$1" && /bin/chmod 755 "$1""#,
+            "sh",
+        ])
+        .arg(path)
+        .arg(text)
+        .status()
+        .unwrap();
+    assert!(status.success(), "write {}: {status}", path.display());
+}
 
 /// A shim run in its own process group, watched until it ends. The shim
 /// leads the group ([`ferric::sig::ChildGroup`]). While it is unreaped, the
@@ -241,8 +255,7 @@ impl Sandbox {
         )
         .unwrap();
         let real = root.join("real/cargo");
-        fs::write(&real, format!("#!/bin/sh\n{fake}\n")).unwrap();
-        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&real, &format!("#!/bin/sh\n{fake}\n"));
         let sb = Sandbox { _tmp: tmp, root };
         let status = sb
             .command(FERRIC)
@@ -468,8 +481,7 @@ impl Sandbox {
         .unwrap();
         let shim = self.root.join("tools/kache-shim");
         fs::create_dir_all(shim.parent().unwrap()).unwrap();
-        fs::write(&shim, "#!/bin/sh\nexec \"$KACHE_REAL_CARGO\" \"$@\"\n").unwrap();
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&shim, "#!/bin/sh\nexec \"$KACHE_REAL_CARGO\" \"$@\"\n");
         let _ = fs::remove_file(home.kache_shim());
         std::os::unix::fs::symlink(&shim, home.kache_shim()).unwrap();
         self.config(&format!(
