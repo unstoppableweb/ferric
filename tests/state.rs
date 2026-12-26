@@ -1158,6 +1158,29 @@ fn empty_fallback_target_refuses_without_using_the_invocation_directory() {
 }
 
 #[test]
+fn empty_explicit_target_dir_passes_through() {
+    let sb = Sandbox::new(1, r#"printf '%s\n' "$@" >> "$LOG"; exit 42"#);
+    checkout(&sb);
+    let cwd = sb.root.join("ws/src");
+    for (case, args) in [
+        ("separate", &["build", "--target-dir", ""][..]),
+        ("assigned", &["my-tool", "--target-dir="][..]),
+    ] {
+        let mut cmd = sb.command(sb.root.join("home/bin/cargo"));
+        cmd.current_dir(&cwd)
+            .args(args)
+            .env("COUNT_PROBES", "1")
+            .env("CARGO_TARGET_DIR", "custom");
+        let mut run = common::Supervised::spawn(cmd);
+        assert_eq!(run.wait(), Some(42), "{case}: {}", run.stderr());
+        assert_eq!(sb.log_lines(), args, "cargo arguments: {case}");
+        fs::remove_file(sb.log()).unwrap();
+        assert!(!cwd.join(ferric::target::MARKER).exists());
+        assert!(ferric::target::list(&sb.home()).is_empty());
+    }
+}
+
+#[test]
 fn a_nonempty_environment_target_is_registered_after_metadata_failure() {
     let sb = Sandbox::new(1, r#"mkdir -p "$CARGO_TARGET_DIR""#);
     checkout(&sb);

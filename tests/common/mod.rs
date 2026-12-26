@@ -430,6 +430,15 @@ impl Drop for KillByExe {
 }
 
 impl Supervised {
+    /// Everything the shim wrote to stdout (call after [`Supervised::wait`]).
+    pub fn stdout(&mut self) -> String {
+        let mut text = String::new();
+        if let Some(mut pipe) = self.child.take_stdout() {
+            let _ = std::io::Read::read_to_string(&mut pipe, &mut text);
+        }
+        text
+    }
+
     /// Everything the shim wrote to stderr (call after [`Supervised::wait`]).
     pub fn stderr(&mut self) -> String {
         let mut text = String::new();

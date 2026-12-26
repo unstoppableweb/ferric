@@ -876,6 +876,7 @@ pub fn forget(home: &Home, target: &Path) -> io::Result<bool> {
              do not delete or move its paths by hand: nothing was removed",
         ));
     }
+    crate::fault::pause("targets.forget-before-lease");
     // The target's lease: a build or a pruner that holds it also writes this
     // file, so nothing is removed while one runs.
     let Some(_lease) = crate::lease::try_exclusive_briefly(home, &id)? else {
@@ -885,8 +886,9 @@ pub fn forget(home: &Home, target: &Path) -> io::Result<bool> {
     };
     crate::fault::pause("targets.forget-checked");
     // Still the file that was checked, or nothing is removed.
-    match dir.remove_expected(name, ids) {
-        Ok(()) => Ok(true),
+    match dir.remove_expected_outcome(name, ids, None) {
+        Ok(crate::fsat::Removal::Removed) => Ok(true),
+        Ok(crate::fsat::Removal::AlreadyAbsent) => Ok(false),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }

@@ -111,7 +111,11 @@ pub fn pause(point: &str) {
             let _ = std::fs::rename(&temporary, dir.join(format!("{point}.reached")));
             let go = dir.join(format!("{point}.go"));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-            while !go.exists() && std::time::Instant::now() < deadline {
+            while !go.exists() {
+                if std::time::Instant::now() >= deadline {
+                    assert_ne!(point, "targets.forget-before-lease", "pause expired");
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             return;

@@ -23,9 +23,13 @@ Rejected, stale or incomplete hints provide no ownership evidence.
 Without a matching `managed_roots` entry, the plan reports
 `unmanaged (no-ownership-evidence)` if the other checks pass. A matching
 root still allows the actions below for root evidence alone, with one
-exception: if a fresh, complete answer fails a worktree path or
-duplicate check, ordinary prune leaves each valid `busy`, `failed`,
-`live` or `unknown` worktree alone.
+exception. In a fresh, complete answer, a `busy`, `failed`, `live` or
+`unknown` row checked under the original `root` keeps its veto over
+ordinary prune if the worktree's device and inode still match. This
+holds even when a path or duplicate rejects the answer (including a
+duplicate that itself carries the veto) or the root check fails later.
+ferric drops rows already outside `root` when it reads the file. Those
+rows have no veto.
 
 ### Actions by hint state
 
