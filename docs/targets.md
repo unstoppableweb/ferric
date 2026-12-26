@@ -82,8 +82,9 @@ output claim locks. Only after all holders have exited, remove
 `leases/outputs.json` under `$FERRIC_HOME`. The next build that
 claims an output recreates it. Keep the lock files.
 
-`cargo install <crate>` and commands for crates with no workspace or
-no git checkout pass through. They take a slot. ferric does not
+`cargo install <crate>`, commands with an empty `--target-dir` (`--target-dir ""`
+or `--target-dir=`), and commands for crates with no workspace or no
+git checkout pass through. They take a slot. ferric does not
 register a target for them. During the checkout search, ferric
 refuses the build if a `.git` lookup fails for a reason other than
 a missing entry or if `.git` is a symlink or special file.
@@ -147,12 +148,13 @@ Use this fleet format:
 - Hints older than 10 minutes are stale. ferric rejects an `observed_at`
   more than 30 seconds ahead of its clock.
 
-Rejected answers cannot establish ownership. In a fresh, complete
-answer, valid `busy`, `failed`, `live` and `unknown` rows keep a veto
-over ordinary pruning under `managed_roots`, both when a worktree path
-or duplicate check rejects the answer and when the matched worktree lies
-outside the verified `root` (including when the worktree of an accepted
-answer moved outside `root`).
+Rejected answers cannot establish ownership. ferric drops a row whose
+worktree is already outside `root` when it reads the file. That row
+has no veto. In a fresh, complete answer, a `busy`, `failed`, `live`
+or `unknown` row checked under `root` can still veto ordinary pruning
+under `managed_roots` if the worktree's device and inode still match.
+This applies when a path or duplicate rejects the answer (even if the
+protective row is the duplicate) or the root check fails later.
 
 `ferric hints` reports the rejection reason and exits 1. `ferric doctor`
 reports a warning. See [Managed targets](pruning.md#managed-targets) for

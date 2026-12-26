@@ -32,7 +32,7 @@ The tests use fake `cargo` and `kache` scripts in temporary directories. They ne
 
 ## CI
 
-`.github/workflows/ci.yml` has one job, **Linux (fmt, clippy, test)**. It runs on GitHub-hosted `ubuntu-latest` for every pull request and every push to `main`, and it needs no secrets. The project uses no self-hosted runners. The macOS-only features (the background incremental sweep, the scan monitor, the dyld watchdog) are tested only on a maintainer's machine, so say in your pull request when you ran the tests on macOS.
+`.github/workflows/ci.yml` has one job, **Linux (fmt, clippy, test)**. It runs on GitHub-hosted `ubuntu-latest` for every pull request and every push to `main`, and it needs no secrets. The project uses no self-hosted runners. Linux CI tests the portable logic of the background sweep worker through a debug OS override. Native macOS behavior needs a macOS run. Say in your pull request when you ran the tests on macOS.
 
 ## Security
 

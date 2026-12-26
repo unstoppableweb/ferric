@@ -6421,20 +6421,17 @@ fn concurrent_forget_reports_already_gone_for_second_caller() {
         .args(["targets", "forget"])
         .arg(&t)
         .stdout(std::process::Stdio::piped());
-    let first = first_cmd.output().unwrap();
-    assert!(
-        first.status.success(),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
-    );
-    let first_out = String::from_utf8_lossy(&first.stdout);
+    let mut first = Supervised::spawn(first_cmd);
+    let status = first.wait();
+    go(&pauses, "targets.forget-before-lease");
+    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
+    assert_eq!(status, Some(0), "{}", first.stderr());
+    let first_out = first.stdout();
     assert!(
         first_out.contains("forgot the registration of"),
         "{first_out}"
     );
 
-    go(&pauses, "targets.forget-before-lease");
-    assert_eq!(second.wait(), Some(0), "{}", second.stderr());
     let second_out = second.stdout();
     assert!(
         second_out.contains("has no registration"),

@@ -138,7 +138,7 @@ pub enum Resolved {
     Target(TargetLayout),
     /// Not managed: run with a `build` slot only. The reason
     /// is for event `target.passthrough`: `"no-workspace"`, `"no-git"`,
-    /// `"install"`.
+    /// `"install"`, `"empty-target-dir"`.
     PassThrough(&'static str),
     /// Config-bearing arguments were given (`--config`, `-C`, `-Z`,
     /// `+toolchain`) but `cargo metadata` failed: refuse, never guess.
@@ -217,7 +217,7 @@ pub fn resolve_target(
     } else {
         resolve(&invocation, args, &|_| None)
     };
-    // Pass through before metadata only for a missing workspace or checkout.
+    // Pass through before metadata for a missing workspace or checkout.
     // Refuse .git lookup errors, symlinks and special files.
     let Some(candidate) = walkup.workspace.as_deref() else {
         return Resolved::PassThrough("no-workspace");
@@ -241,7 +241,7 @@ pub fn resolve_target(
         .as_ref()
         .is_some_and(|target| target.as_os_str().is_empty())
     {
-        return Resolved::Unresolved("`--target-dir` is empty".into());
+        return Resolved::PassThrough("empty-target-dir");
     }
     // For `install --path`, cargo discovers `.cargo/config.toml` from the
     // crate's directory, so metadata runs there, with every

@@ -38,7 +38,7 @@ A heavy command's class sets its slots:
 | `seeded` | Kache on, a new target, and an eligible donor is idle | `seed` (released when the seed window closes), `build` |
 | `prewarm` | Kache on, a new target, and no eligible donor yet | `cold`, `seed` (kept for the whole run), `build` |
 | `cold` | any other new target | `cold`, `build` |
-| `pass-through` | no target ferric manages (no workspace or git) | `build` |
+| `pass-through` | no managed target (for example, no workspace or an empty `--target-dir`) | `build` |
 
 #### Seeding admission
 

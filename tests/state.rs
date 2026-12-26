@@ -1158,13 +1158,13 @@ fn empty_fallback_target_refuses_without_using_the_invocation_directory() {
 }
 
 #[test]
-fn empty_explicit_target_dir_is_refused() {
-    let sb = Sandbox::new(1, r#"echo ran >> "$LOG""#);
+fn empty_explicit_target_dir_passes_through() {
+    let sb = Sandbox::new(1, r#"printf '%s\n' "$@" >> "$LOG"; exit 42"#);
     checkout(&sb);
     let cwd = sb.root.join("ws/src");
     for (case, args) in [
         ("separate", &["build", "--target-dir", ""][..]),
-        ("assigned", &["build", "--target-dir="][..]),
+        ("assigned", &["my-tool", "--target-dir="][..]),
     ] {
         let mut cmd = sb.command(sb.root.join("home/bin/cargo"));
         cmd.current_dir(&cwd)
@@ -1172,16 +1172,12 @@ fn empty_explicit_target_dir_is_refused() {
             .env("COUNT_PROBES", "1")
             .env("CARGO_TARGET_DIR", "custom");
         let mut run = common::Supervised::spawn(cmd);
-        assert_eq!(
-            run.wait(),
-            Some(87),
-            "empty explicit --target-dir must refuse: {case}"
-        );
-        assert!(run.stderr().contains("`--target-dir` is empty"));
+        assert_eq!(run.wait(), Some(42), "{case}: {}", run.stderr());
+        assert_eq!(sb.log_lines(), args, "cargo arguments: {case}");
+        fs::remove_file(sb.log()).unwrap();
         assert!(!cwd.join(ferric::target::MARKER).exists());
+        assert!(ferric::target::list(&sb.home()).is_empty());
     }
-    assert!(ferric::target::list(&sb.home()).is_empty());
-    assert!(sb.log_lines().is_empty());
 }
 
 #[test]
