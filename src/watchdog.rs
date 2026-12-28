@@ -313,6 +313,7 @@ fn watch(
             if class != Class::Hang {
                 let since = *entry.backlog_since.get_or_insert(now);
                 if class == Class::Doubt && !entry.doubted {
+                    // The identity is checked by the kernel at the signal; the age of the scan state decides only now or later, never who.
                     entry.doubted = true;
                     crate::events::emit(
                         home,

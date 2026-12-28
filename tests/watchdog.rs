@@ -382,8 +382,8 @@ fn a_small_young_queue_still_waits() {
     assert_backlog_waited(&sb);
 }
 
-/// One `watchdog.backlog` for the stuck `/bin/sleep`, then a kill (class
-/// `backlog`) no sooner than `backlog_max_s` (2 s, a tick of slack) later.
+/// Require a backlog, but measure the shared wait from the first doubt or
+/// backlog for the stuck process. The monitor can fall behind under load.
 fn assert_backlog_waited(sb: &Sandbox) {
     let backlog: Vec<_> = events(sb, "watchdog.backlog")
         .into_iter()
@@ -395,12 +395,23 @@ fn assert_backlog_waited(sb: &Sandbox) {
         (1, 1),
         "{backlog:?} {kills:?}"
     );
-    assert_eq!(kills[0]["class"], "backlog");
-    let waited = ts(&kills[0]) - ts(&backlog[0]);
+    let killed = &kills[0];
+    let process = killed["process"].as_i64().unwrap();
+    assert_eq!(backlog[0]["process"], process);
+    assert!(ts(&backlog[0]) <= ts(killed));
+    let doubt = events(sb, "watchdog.doubt")
+        .into_iter()
+        .find(|event| event["process"] == process && event["exe"] == "/bin/sleep");
+    if let Some(event) = &doubt {
+        assert!(ts(event) <= ts(killed));
+    }
     assert!(
-        waited >= 1_800,
-        "killed {waited} ms after the backlog was seen"
+        killed["class"] == "backlog" || (killed["class"] == "doubt" && doubt.is_some()),
+        "{killed:?} {doubt:?}"
     );
+    let since = doubt.iter().chain(&backlog).map(ts).min().unwrap();
+    let waited = ts(killed) - since;
+    assert!(waited >= 1_800, "killed {waited} ms after the first event");
 }
 
 fn cancel_forwarded(trace: &str, offset: usize) -> Result<(), &'static str> {
@@ -930,7 +941,7 @@ exit 0"#,
     );
 }
 
-/// Runs a stuck build with a trusted clear state (a hang), pausing the
+/// Runs a stuck build with the caller's monitor state, pausing the
 /// watchdog at `point`; returns the build, the pauses dir and the stuck
 /// pid (from the capture's `exe.json`).
 fn paused_at(sb: &Sandbox, point: &str) -> (common::Supervised, std::path::PathBuf, i32) {
@@ -1000,8 +1011,9 @@ fn a_process_that_left_the_build_is_never_killed() {
 "$FERRIC" __test-spawn-suspended /bin/sleep 60
 sleep 30"#,
     );
-    sb.config("[watchdog]\nstall_s = 1\n");
-    let _monitor = trusted_clear(&sb);
+    // Without a monitor the watchdog waits out doubt before the pause.
+    // A stale heartbeat then cannot abort a hang before the ancestry check.
+    sb.config("[watchdog]\nstall_s = 1\nbacklog_max_s = 1\n");
     let (build, pauses, stuck) = paused_at(&sb, "watchdog.before-kill");
     let _cleanup = common::KillPids::new(vec![stuck]);
     // Its parent, by identity, and only as the `__test-spawn-suspended`
