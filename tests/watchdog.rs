@@ -1002,6 +1002,15 @@ fn assert_aborted(sb: &Sandbox, pauses: &std::path::Path, point: &str, reason: &
 
 #[test]
 fn a_process_that_left_the_build_is_never_killed() {
+    assert_adopted_process_survives(true);
+}
+
+#[test]
+fn a_process_that_left_the_build_survives_after_doubt() {
+    assert_adopted_process_survives(false);
+}
+
+fn assert_adopted_process_survives(clear: bool) {
     // While the watchdog is about to kill, the stuck process's parent dies:
     // launchd adopts it, and it is no longer the build's. The build itself
     // goes on (its root sleeps). No kill.
@@ -1011,10 +1020,17 @@ fn a_process_that_left_the_build_is_never_killed() {
 "$FERRIC" __test-spawn-suspended /bin/sleep 60
 sleep 30"#,
     );
-    // Without a monitor the watchdog waits out doubt before the pause.
-    // A stale heartbeat then cannot abort a hang before the ancestry check.
-    sb.config("[watchdog]\nstall_s = 1\nbacklog_max_s = 1\n");
-    let (build, pauses, stuck) = paused_at(&sb, "watchdog.before-kill");
+    let point = if clear {
+        // The default doubt wait exceeds the pause deadline: only a hang
+        // can reach this point. Finish the slow sample before the pause.
+        sb.config("[watchdog]\nstall_s = 1\n");
+        "watchdog.after-final-sample"
+    } else {
+        sb.config("[watchdog]\nstall_s = 1\nbacklog_max_s = 1\n");
+        "watchdog.before-kill"
+    };
+    let _monitor = clear.then(|| trusted_clear(&sb));
+    let (build, pauses, stuck) = paused_at(&sb, point);
     let _cleanup = common::KillPids::new(vec![stuck]);
     // Its parent, by identity, and only as the `__test-spawn-suspended`
     // helper: the identity is read before and after its argv is checked.
@@ -1033,7 +1049,21 @@ sleep 30"#,
             .flatten()
             .is_some_and(|i| i.ppid == 1)
     }));
-    assert_aborted(&sb, &pauses, "watchdog.before-kill", "ancestry");
+    if clear {
+        // Wait for a new heartbeat, not one that aged during adoption or
+        // sat in the writer before publication. Keep the writer running.
+        let adopted = ferric::events::now_ms();
+        assert!(
+            wait_until(Duration::from_secs(8), || {
+                ferric::scanmon::read_state(&sb.home()).is_some_and(|state| {
+                    let age = ferric::events::now_ms().checked_sub(state.updated_ms);
+                    state.updated_ms > adopted && matches!(age, Some(0..=200))
+                })
+            }),
+            "no fresh monitor heartbeat after adoption"
+        );
+    }
+    assert_aborted(&sb, &pauses, point, "ancestry");
     assert!(
         ferric::procinfo::alive(stuck),
         "the adopted process was killed"
