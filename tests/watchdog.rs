@@ -1050,14 +1050,16 @@ sleep 30"#,
             .is_some_and(|i| i.ppid == 1)
     }));
     if clear {
-        // Wait for a new heartbeat, not one that aged during adoption or
-        // sat in the writer before publication. Keep the writer running.
+        // Allow a slow publication after adoption, but leave at least half
+        // the trust window for the watchdog to read the state again.
         let adopted = ferric::events::now_ms();
         assert!(
             wait_until(Duration::from_secs(8), || {
-                ferric::scanmon::read_state(&sb.home()).is_some_and(|state| {
+                ferric::scanmon::trusted_state(&sb.home()).is_ok_and(|state| {
                     let age = ferric::events::now_ms().checked_sub(state.updated_ms);
-                    state.updated_ms > adopted && matches!(age, Some(0..=200))
+                    state.queue_depth == 0
+                        && state.updated_ms > adopted
+                        && age.is_some_and(|ms| ms <= ferric::scanmon::STATE_FRESH_MS / 2)
                 })
             }),
             "no fresh monitor heartbeat after adoption"
