@@ -1182,6 +1182,70 @@ fn empty_explicit_target_dir_passes_through() {
 }
 
 #[test]
+fn incomplete_target_dir_protects_the_guess_without_registering_it() {
+    for (args, metadata, inherited) in [
+        (&["build", "--target-dir"][..], "ok", None),
+        (&["build", "--target-dir", "--"], "ok", None),
+        (
+            &["my-tool", "--target-dir", "--", "arg"],
+            "fail",
+            Some("custom"),
+        ),
+    ] {
+        let sb = Sandbox::new(
+            2,
+            r#"printf '%s\n' "${CARGO_TARGET_DIR-unset}" "$@" >> "$LOG"; exit 42"#,
+        );
+        checkout(&sb);
+        let ws = sb.root.join("ws");
+        fs::create_dir(ws.join("--")).unwrap();
+        fs::create_dir_all(ws.join("custom/debug/.fingerprint")).unwrap();
+        let target = ws.join(inherited.unwrap_or("target"));
+        let point = "launch.before-fork";
+        let spec = format!("{point}:{}", sb.root.display());
+        let mut env = vec![
+            ("FERRIC_TEST_PAUSE", spec.as_str()),
+            ("FAKE_METADATA", metadata),
+        ];
+        if let Some(path) = inherited {
+            env.push(("CARGO_TARGET_DIR", path));
+        }
+        let mut run = sb.cargo(args, &env);
+        wait_for_record_pause(&sb.root, point);
+        let id = ferric::target::target_id(&target);
+        assert_eq!(ferric::lease::probe_id(&sb.home(), &id).0, ProbeState::Busy);
+        let mut other = sb.cargo(
+            &["build", "--target-dir", "other"],
+            &[("CARGO_BUILD_BUILD_DIR", target.to_str().unwrap())],
+        );
+        assert_eq!(other.wait(), Some(87), "{}", other.stderr());
+        assert!(other.stderr().contains("overlaps active output"));
+        fs::write(sb.root.join(format!("{point}.go")), "").unwrap();
+        assert_eq!(run.wait(), Some(42), "{}", run.stderr());
+        assert_eq!(
+            sb.log_lines(),
+            [&[inherited.unwrap_or("unset")][..], args].concat()
+        );
+        assert!(ferric::target::list(&sb.home()).is_empty());
+        for dir in ["target", "custom", "--"] {
+            assert!(!ws.join(dir).join(ferric::target::MARKER).exists());
+        }
+    }
+}
+
+#[test]
+fn assigned_separator_is_a_target_path() {
+    let sb = Sandbox::new(1, "exit 0");
+    checkout(&sb);
+    let target = sb.root.join("ws/--");
+    fs::create_dir(&target).unwrap();
+    let mut run = sb.cargo(&["build", "--target-dir=./--", "--", "--target-dir"], &[]);
+    assert_eq!(run.wait(), Some(0), "{}", run.stderr());
+    assert!(target.join(ferric::target::MARKER).is_file());
+    assert_eq!(ferric::target::list(&sb.home())[0].target, target);
+}
+
+#[test]
 fn a_nonempty_environment_target_is_registered_after_metadata_failure() {
     let sb = Sandbox::new(1, r#"mkdir -p "$CARGO_TARGET_DIR""#);
     checkout(&sb);

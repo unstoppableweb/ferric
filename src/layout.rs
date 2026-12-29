@@ -188,6 +188,28 @@ pub fn resolve_target(
     real_cargo: &Path,
     probe_env: &[(OsString, OsString)],
 ) -> Resolved {
+    let options = args.split(|arg| arg == "--").next().unwrap_or_default();
+    if let [prefix @ .., last] = options
+        && last == "--target-dir"
+    {
+        // Only the probe omits the incomplete option. Protect the likely
+        // output, but never give ferric ownership of it on this evidence.
+        let mut result = resolve_output(cwd, prefix, env, real_cargo, probe_env);
+        if let Resolved::Target(layout) = &mut result {
+            layout.verified = false;
+        }
+        return result;
+    }
+    resolve_output(cwd, args, env, real_cargo, probe_env)
+}
+
+fn resolve_output(
+    cwd: &Path,
+    args: &[OsString],
+    env: &dyn Fn(&str) -> Option<OsString>,
+    real_cargo: &Path,
+    probe_env: &[(OsString, OsString)],
+) -> Resolved {
     let install = crate::shim::subcommand(args) == Some("install");
     if install && option_value(args, "--path").is_none() {
         return Resolved::PassThrough("install");
