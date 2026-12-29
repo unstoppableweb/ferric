@@ -483,6 +483,7 @@ use Fcntl qw(:flock);
 use POSIX ();
 chdir substr($0, 0, rindex($0, '/')) or die;
 defined(my $child = fork()) or die;
+select undef, undef, undef, 3 if $child && 'UNUSED' eq 'STDERR';
 exit 0 if $child;
 open my $held, '>', 'held' or die;
 flock($held, LOCK_EX) or die;
@@ -520,12 +521,10 @@ POSIX::_exit(1);
         assert!(ready && dir.path().join("released").exists());
         assert_eq!(result.unwrap_err(), "fleet wt hints timed out");
         assert!(elapsed >= FLEET_TIMEOUT, "premature timeout: {elapsed:?}");
-        // A fresh timeout after the delayed stdout EOF would take at least
-        // eight seconds. Allow two seconds for scheduling and startup.
-        if close == "STDOUT" {
-            let limit = FLEET_TIMEOUT + Duration::from_secs(2);
-            assert!(elapsed < limit, "separate reader deadlines: {elapsed:?}");
-        }
+        // A fresh timeout after leader exit or stdout EOF would take eight
+        // seconds. Allow two seconds for scheduling and startup.
+        let limit = FLEET_TIMEOUT + Duration::from_secs(2);
+        assert!(elapsed < limit, "separate deadlines: {elapsed:?}");
     }
 
     #[test]
