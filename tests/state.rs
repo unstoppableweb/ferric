@@ -1182,14 +1182,21 @@ fn empty_explicit_target_dir_passes_through() {
 }
 
 #[test]
-fn incomplete_target_dir_protects_the_guess_without_registering_it() {
-    for (args, metadata, inherited) in [
-        (&["build", "--target-dir"][..], "ok", None),
-        (&["build", "--target-dir", "--"], "ok", None),
+fn target_dir_protects_the_output_but_registers_only_an_explicit_path() {
+    for (args, metadata, inherited, explicit) in [
+        (&["build", "--target-dir"][..], "ok", None, None),
+        (&["build", "--target-dir", "--"], "ok", None, None),
         (
             &["my-tool", "--target-dir", "--", "arg"],
             "fail",
             Some("custom"),
+            None,
+        ),
+        (
+            &["my-tool", "--target-dir", "--target-dir"],
+            "ok",
+            None,
+            Some("--target-dir"),
         ),
     ] {
         let sb = Sandbox::new(
@@ -1200,7 +1207,7 @@ fn incomplete_target_dir_protects_the_guess_without_registering_it() {
         let ws = sb.root.join("ws");
         fs::create_dir(ws.join("--")).unwrap();
         fs::create_dir_all(ws.join("custom/debug/.fingerprint")).unwrap();
-        let target = ws.join(inherited.unwrap_or("target"));
+        let target = ws.join(explicit.or(inherited).unwrap_or("target"));
         let point = "launch.before-fork";
         let spec = format!("{point}:{}", sb.root.display());
         let mut env = vec![
@@ -1214,6 +1221,7 @@ fn incomplete_target_dir_protects_the_guess_without_registering_it() {
         wait_for_record_pause(&sb.root, point);
         let id = ferric::target::target_id(&target);
         assert_eq!(ferric::lease::probe_id(&sb.home(), &id).0, ProbeState::Busy);
+        fs::create_dir_all(target.join("debug/.fingerprint")).unwrap();
         let mut other = sb.cargo(
             &["build", "--target-dir", "other"],
             &[("CARGO_BUILD_BUILD_DIR", target.to_str().unwrap())],
@@ -1226,7 +1234,11 @@ fn incomplete_target_dir_protects_the_guess_without_registering_it() {
             sb.log_lines(),
             [&[inherited.unwrap_or("unset")][..], args].concat()
         );
-        assert!(ferric::target::list(&sb.home()).is_empty());
+        let entries = ferric::target::list(&sb.home());
+        assert_eq!(entries.len(), usize::from(explicit.is_some()));
+        if explicit.is_some() {
+            assert_eq!(entries[0].target, target);
+        }
         for dir in ["target", "custom", "--"] {
             assert!(!ws.join(dir).join(ferric::target::MARKER).exists());
         }

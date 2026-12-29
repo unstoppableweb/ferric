@@ -189,9 +189,12 @@ pub fn resolve_target(
     probe_env: &[(OsString, OsString)],
 ) -> Resolved {
     let options = args.split(|arg| arg == "--").next().unwrap_or_default();
-    if let [prefix @ .., last] = options
-        && last == "--target-dir"
-    {
+    let mut words = options.iter();
+    while let Some(word) = words.next() {
+        if word != "--target-dir" || words.next().is_some() {
+            continue;
+        }
+        let prefix = &options[..options.len() - 1];
         // Only the probe omits the incomplete option. Protect the likely
         // output, but never give ferric ownership of it on this evidence.
         let mut result = resolve_output(cwd, prefix, env, real_cargo, probe_env);
