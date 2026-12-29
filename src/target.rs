@@ -880,6 +880,9 @@ pub fn forget(home: &Home, target: &Path) -> io::Result<bool> {
     // The target's lease: a build or a pruner that holds it also writes this
     // file, so nothing is removed while one runs.
     let Some(_lease) = crate::lease::try_exclusive_briefly(home, &id)? else {
+        if matches!(dir.stat(name), Ok(None)) {
+            return Ok(false);
+        }
         return Err(io::Error::other(
             "the lease of this target is busy: nothing was removed; try again later",
         ));

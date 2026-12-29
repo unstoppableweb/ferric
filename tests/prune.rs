@@ -6369,6 +6369,11 @@ fn forget_refuses_while_a_build_holds_the_lease_of_the_target() {
     cmd.args(["targets", "forget"]).arg(&t);
     let mut forget = Supervised::spawn(cmd);
     assert_ne!(forget.wait(), Some(0), "{}", forget.stderr());
+    let error = forget.stderr();
+    assert!(
+        error.contains("the lease of this target is busy"),
+        "{error}"
+    );
     assert!(
         ferric::target::entry(&home, &id).is_some(),
         "the registration was removed while a lease was held"
@@ -6399,6 +6404,15 @@ fn forget_checks_the_recorded_target_even_when_the_record_cannot_be_decoded() {
 
 #[test]
 fn concurrent_forget_reports_already_gone_for_second_caller() {
+    check_concurrent_forget(false);
+}
+
+#[test]
+fn concurrent_forget_reports_already_gone_while_the_lease_is_busy() {
+    check_concurrent_forget(true);
+}
+
+fn check_concurrent_forget(hold_lease: bool) {
     let lab = lab(1);
     lab.build(0);
     let t = lab.target(0);
@@ -6423,6 +6437,7 @@ fn concurrent_forget_reports_already_gone_for_second_caller() {
         .stdout(std::process::Stdio::piped());
     let mut first = Supervised::spawn(first_cmd);
     let status = first.wait();
+    let _lease = hold_lease.then(|| ferric::lease::try_exclusive(&home, &id).unwrap().unwrap());
     go(&pauses, "targets.forget-before-lease");
     assert_eq!(second.wait(), Some(0), "{}", second.stderr());
     assert_eq!(status, Some(0), "{}", first.stderr());
