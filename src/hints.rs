@@ -9,6 +9,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -366,7 +367,7 @@ fn load_fleet(fleet: &Path) -> Result<Hints, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // Its own process group, so a timeout also stops a shell script's
-    // foreground child and closes the captured pipes.
+    // foreground child. A descendant can still hold either pipe open.
     let mut child = crate::sig::ChildGroup::spawn(&mut command)
         .map_err(|error| format!("couldn't start fleet wt hints: {error}"))?;
 
@@ -374,33 +375,30 @@ fn load_fleet(fleet: &Path) -> Result<Hints, String> {
     // pipe and prevent fleet from exiting.
     let stdout = child.take_stdout().expect("piped stdout");
     let stderr = child.take_stderr().expect("piped stderr");
-    let stdout_reader = thread::spawn(move || read_pipe(stdout));
-    let stderr_reader = thread::spawn(move || read_pipe(stderr));
+    let stdout_reader = drain_pipe(stdout);
+    let stderr_reader = drain_pipe(stderr);
 
-    let start = Instant::now();
+    let deadline = Instant::now() + FLEET_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < FLEET_TIMEOUT => thread::sleep(POLL_INTERVAL),
+            Ok(None) if Instant::now() < deadline => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(POLL_INTERVAL.min(left));
+            }
             Ok(None) => {
                 kill_and_wait(&mut child);
-                let _ = join_pipe(stdout_reader);
-                let _ = join_pipe(stderr_reader);
                 return Err("fleet wt hints timed out".to_owned());
             }
             Err(error) => {
                 kill_and_wait(&mut child);
-                let _ = join_pipe(stdout_reader);
-                let _ = join_pipe(stderr_reader);
                 return Err(format!("couldn't wait for fleet wt hints: {error}"));
             }
         }
     };
 
-    let stdout = join_pipe(stdout_reader)
-        .map_err(|error| format!("couldn't read fleet wt hints output: {error}"))?;
-    let stderr = join_pipe(stderr_reader)
-        .map_err(|error| format!("couldn't read fleet wt hints error: {error}"))?;
+    let stdout = receive_pipe(stdout_reader, deadline, "output")?;
+    let stderr = receive_pipe(stderr_reader, deadline, "error")?;
 
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
@@ -432,15 +430,102 @@ fn read_pipe<R: Read>(mut pipe: R) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn join_pipe(reader: thread::JoinHandle<std::io::Result<Vec<u8>>>) -> std::io::Result<Vec<u8>> {
-    reader
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("fleet output reader panicked")))
+fn drain_pipe(pipe: impl Read + Send + 'static) -> mpsc::Receiver<io::Result<Vec<u8>>> {
+    let (send, receive) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = send.send(read_pipe(pipe));
+    });
+    receive
+}
+
+fn receive_pipe(
+    reader: mpsc::Receiver<io::Result<Vec<u8>>>,
+    deadline: Instant,
+    stream: &str,
+) -> Result<Vec<u8>, String> {
+    let received = reader.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if Instant::now() >= deadline {
+        return Err("fleet wt hints timed out".to_owned());
+    }
+    match received {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => return Err("fleet wt hints timed out".to_owned()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(io::Error::other("fleet output reader panicked"))
+        }
+    }
+    .map_err(|error| format!("couldn't read fleet wt hints {stream}: {error}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inherited_stdout_cannot_hold_hints_open() {
+        inherited_pipe("STDERR");
+    }
+
+    #[test]
+    fn inherited_stderr_cannot_hold_hints_open() {
+        inherited_pipe("STDOUT");
+    }
+
+    fn inherited_pipe(close: &str) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fleet = dir.path().join("fleet");
+        let script = r#"#!/usr/bin/perl
+use strict;
+use Fcntl qw(:flock);
+use POSIX ();
+chdir substr($0, 0, rindex($0, '/')) or die;
+defined(my $child = fork()) or die;
+select undef, undef, undef, 3 if $child && 'UNUSED' eq 'STDERR';
+exit 0 if $child;
+open my $held, '>', 'held' or die;
+flock($held, LOCK_EX) or die;
+open my $ready, '>', 'ready' or die;
+select undef, undef, undef, 3 if 'UNUSED' eq 'STDOUT';
+close UNUSED;
+for (1..1500) {
+    if (-e 'release') {
+        open my $done, '>', 'released' or die;
+        POSIX::_exit(0);
+    }
+    select undef, undef, undef, 0.01;
+}
+POSIX::_exit(1);
+"#;
+        fs::write(&fleet, script.replace("UNUSED", close)).unwrap();
+        fs::set_permissions(&fleet, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let start = Instant::now();
+        let result = load_fleet(&fleet);
+        let elapsed = start.elapsed();
+        let ready = dir.path().join("ready").exists();
+        fs::write(dir.path().join("release"), "").unwrap();
+        let held = fs::File::open(dir.path().join("held")).unwrap();
+        let deadline = Instant::now() + FLEET_TIMEOUT;
+        loop {
+            match held.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(error) => panic!("pipe holder lock: {error}"),
+            }
+            assert!(Instant::now() < deadline, "pipe holder did not exit");
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(ready && dir.path().join("released").exists());
+        assert_eq!(result.unwrap_err(), "fleet wt hints timed out");
+        assert!(elapsed >= FLEET_TIMEOUT, "premature timeout: {elapsed:?}");
+        // A fresh timeout after leader exit or stdout EOF would take eight
+        // seconds. Allow two seconds for scheduling and startup.
+        let limit = FLEET_TIMEOUT + Duration::from_secs(2);
+        assert!(elapsed < limit, "separate deadlines: {elapsed:?}");
+    }
 
     #[test]
     fn bounded_read_stops_at_the_first_excess_byte() {
