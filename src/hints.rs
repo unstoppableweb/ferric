@@ -382,7 +382,10 @@ fn load_fleet(fleet: &Path) -> Result<Hints, String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(POLL_INTERVAL),
+            Ok(None) if Instant::now() < deadline => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                thread::sleep(POLL_INTERVAL.min(left));
+            }
             Ok(None) => {
                 kill_and_wait(&mut child);
                 return Err("fleet wt hints timed out".to_owned());
@@ -440,7 +443,11 @@ fn receive_pipe(
     deadline: Instant,
     stream: &str,
 ) -> Result<Vec<u8>, String> {
-    match reader.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+    let received = reader.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+    if Instant::now() >= deadline {
+        return Err("fleet wt hints timed out".to_owned());
+    }
+    match received {
         Ok(result) => result,
         Err(mpsc::RecvTimeoutError::Timeout) => return Err("fleet wt hints timed out".to_owned()),
         Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -477,10 +484,11 @@ use POSIX ();
 chdir substr($0, 0, rindex($0, '/')) or die;
 defined(my $child = fork()) or die;
 exit 0 if $child;
-close UNUSED;
 open my $held, '>', 'held' or die;
 flock($held, LOCK_EX) or die;
 open my $ready, '>', 'ready' or die;
+select undef, undef, undef, 3 if 'UNUSED' eq 'STDOUT';
+close UNUSED;
 for (1..1500) {
     if (-e 'release') {
         open my $done, '>', 'released' or die;
@@ -512,6 +520,12 @@ POSIX::_exit(1);
         assert!(ready && dir.path().join("released").exists());
         assert_eq!(result.unwrap_err(), "fleet wt hints timed out");
         assert!(elapsed >= FLEET_TIMEOUT, "premature timeout: {elapsed:?}");
+        // A fresh timeout after the delayed stdout EOF would take at least
+        // eight seconds. Allow two seconds for scheduling and startup.
+        if close == "STDOUT" {
+            let limit = FLEET_TIMEOUT + Duration::from_secs(2);
+            assert!(elapsed < limit, "separate reader deadlines: {elapsed:?}");
+        }
     }
 
     #[test]
