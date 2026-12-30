@@ -1982,21 +1982,35 @@ fn the_linux_mount_list_is_parsed_and_read() {
     assert!(live.contains(&PathBuf::from("/")), "{live:?}");
 }
 
-/// The pid in `path`, once it is there. On a timeout the failure says how
+/// The pid in `path`, once it is there. On failure the message says how
 /// long it waited, whether the process that the test started had exited
 /// (its status), whether the fake cargo started, and the sandbox's events:
 /// a slow start and an early failure then look different. It
 /// never reads the process's stderr: a survivor can hold that pipe open, so
 /// a read to its end could hang the failed test.
 fn pid_file(lab: &Lab, run: &mut Supervised, path: &Path) -> i32 {
+    wait_for_pid(lab, run, path, true)
+}
+
+fn wait_for_pid(lab: &Lab, run: &mut Supervised, path: &Path, written_by_cargo: bool) -> i32 {
     let start = std::time::Instant::now();
-    let found = common::wait_until(Duration::from_secs(10), || {
-        fs::read_to_string(path).is_ok_and(|t| t.trim().parse::<i32>().is_ok())
+    let mut pid = None;
+    let mut exit = if run.child.is_reaped() {
+        run.exited()
+    } else {
+        None
+    };
+    common::wait_until(Duration::from_secs(10), || {
+        if exit.is_none() {
+            exit = run.child.exited().ok().flatten();
+        }
+        pid = common::read_pid(path);
+        pid.is_some() || (written_by_cargo && exit.is_some())
     });
-    if !found {
+    pid.unwrap_or_else(|| {
         let waited = start.elapsed();
-        let state = run
-            .exited()
+        let state = exit
+            .or_else(|| run.child.exited().ok().flatten())
             .map_or_else(|| "still runs".to_owned(), |s| format!("exited ({s})"));
         let log = fs::read_to_string(lab.sb.log()).unwrap_or_default();
         let events = fs::read_to_string(lab.sb.home().events_path()).unwrap_or_default();
@@ -2005,8 +2019,7 @@ fn pid_file(lab: &Lab, run: &mut Supervised, path: &Path) -> i32 {
              cargo log: {log}\nevents:\n{events}",
             path.display()
         );
-    }
-    fs::read_to_string(path).unwrap().trim().parse().unwrap()
+    })
 }
 
 fn lease_free(lab: &Lab, t: &Path) -> bool {
@@ -2027,10 +2040,11 @@ fn a_survivors_later_child_keeps_the_lease() {
     // reused after that).
     let _survivor = common::KillPids::new(vec![survivor]);
     fs::write(format!("{}.go", base.display()), "").unwrap();
-    let child = pid_file(
+    let child = wait_for_pid(
         &lab,
         &mut run,
         &PathBuf::from(format!("{}.child", base.display())),
+        false,
     );
     let cleanup = common::KillPids::new(vec![child]);
     assert!(
@@ -2269,10 +2283,11 @@ fn a_chain_of_forks_and_exits_after_the_hand_off_keeps_the_lease() {
     // reused after that).
     let _survivor = common::KillPids::new(vec![survivor]);
     fs::write(format!("{}.go", base.display()), "").unwrap();
-    let grandchild = pid_file(
+    let grandchild = wait_for_pid(
         &lab,
         &mut run,
         &PathBuf::from(format!("{}.child", base.display())),
+        false,
     );
     let cleanup = common::KillPids::new(vec![grandchild]);
     assert!(common::wait_until(Duration::from_secs(10), || {
@@ -2417,10 +2432,11 @@ fn a_fork_between_the_last_snapshot_and_its_check_keeps_the_lease() {
     // reused after that).
     let _survivor = common::KillPids::new(vec![survivor]);
     fs::write(format!("{}.go", base.display()), "").unwrap();
-    let grandchild = pid_file(
+    let grandchild = wait_for_pid(
         &lab,
         &mut run,
         &PathBuf::from(format!("{}.child", base.display())),
+        false,
     );
     let cleanup = common::KillPids::new(vec![grandchild]);
     assert!(gone(survivor), "the survivor didn't exit");
