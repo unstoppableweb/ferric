@@ -2009,7 +2009,9 @@ fn wait_for_pid(lab: &Lab, run: &mut Supervised, path: &Path, written_by_cargo: 
     });
     pid.unwrap_or_else(|| {
         let waited = start.elapsed();
-        let state = exit.map_or_else(|| "still runs".to_owned(), |s| format!("exited ({s})"));
+        let state = exit
+            .or_else(|| run.child.exited().ok().flatten())
+            .map_or_else(|| "still runs".to_owned(), |s| format!("exited ({s})"));
         let log = fs::read_to_string(lab.sb.log()).unwrap_or_default();
         let events = fs::read_to_string(lab.sb.home().events_path()).unwrap_or_default();
         panic!(
