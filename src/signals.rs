@@ -1367,3 +1367,67 @@ pub fn restore_mask(old: &libc::sigset_t) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(rc))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::delivery_error_event;
+    use crate::procinfo::Status;
+    use std::io;
+
+    #[test]
+    fn delivery_events_classify_each_target_status() {
+        let transient = "signal.delivery_transient";
+        let failed = "signal.delivery_failed";
+        for (status, expected, name) in [
+            (Status::Gone, transient, "gone"),
+            (Status::Mismatch, transient, "mismatch"),
+            (Status::Zombie, transient, "zombie"),
+            (Status::Running, failed, "running"),
+            (Status::Error(io::Error::other("inspect")), failed, "error"),
+        ] {
+            let (event, payload) = delivery_error_event(libc::SIGTERM, 42, 123, "send", status);
+            assert_eq!(event, expected, "{name}");
+            assert_eq!(payload["status"], name);
+            assert_eq!(payload["signal"], libc::SIGTERM);
+            assert_eq!(payload["target_pid"], 42);
+            assert_eq!(payload["target_start"], 123);
+            assert_eq!(payload["error"], "send");
+            if name == "error" {
+                assert_eq!(payload["status_error"], "inspect");
+            } else {
+                assert!(payload.get("status_error").is_none(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn delivery_status_error_keeps_at_most_256_bytes() {
+        for (size, kept) in [(0, 0), (255, 255), (256, 256), (257, 256), (4096, 256)] {
+            let text = "a".repeat(kept) + &"b".repeat(size - kept);
+            let status = Status::Error(io::Error::other(text));
+            let (_, payload) = delivery_error_event(libc::SIGTERM, 42, 123, "send", status);
+            assert_eq!(payload["status_error"], "a".repeat(kept), "{size}");
+        }
+    }
+
+    #[test]
+    fn delivery_status_error_never_splits_a_character() {
+        for (size, character) in [(255, 'é'), (254, '€'), (253, '🦀')] {
+            let prefix = "é".to_owned() + &"a".repeat(size - 2);
+            let status = Status::Error(io::Error::other(format!("{prefix}{character}tail")));
+            let (_, payload) = delivery_error_event(libc::SIGTERM, 42, 123, "send", status);
+            assert_eq!(payload["status_error"], prefix, "{character}");
+        }
+    }
+
+    #[test]
+    fn delivery_errors_round_trip_through_json() {
+        let detail = "inspect\0\n\r\t\u{1b}\"\\";
+        let status = Status::Error(io::Error::other(detail));
+        let (_, payload) = delivery_error_event(libc::SIGTERM, 42, 123, "send\nfailed", status);
+        let encoded = serde_json::to_string(&payload).unwrap();
+        let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded["error"], "send\nfailed");
+        assert_eq!(decoded["status_error"], detail);
+    }
+}
