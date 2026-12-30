@@ -6,6 +6,9 @@ ferric is a `cargo` shim and a small CLI for shared build machines. It limits
 concurrent Rust builds, checks free disk space, and manages build output in git
 worktrees. It works with or without the optional Kache build cache.
 
+The free-space floor is a check at admission time, not a reservation:
+concurrent builds can see the same free space and can still fill the disk.
+
 > **Experimental early software.** This project is under active development and is not ready for production use. Interfaces, data formats and behavior can change without notice, and a release can contain bugs that lose data. Use it at your own risk.
 
 ## Install
