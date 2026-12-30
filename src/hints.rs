@@ -473,7 +473,6 @@ mod tests {
 
     fn inherited_pipe(close: &str) {
         use std::fs;
-        use std::os::unix::fs::PermissionsExt as _;
 
         let dir = tempfile::tempdir().unwrap();
         let fleet = dir.path().join("fleet");
@@ -499,15 +498,27 @@ for (1..1500) {
 }
 POSIX::_exit(1);
 "#;
-        fs::write(&fleet, script.replace("UNUSED", close)).unwrap();
-        fs::set_permissions(&fleet, fs::Permissions::from_mode(0o700)).unwrap();
+        let status = Command::new("/bin/sh")
+            .env_clear()
+            .args([
+                "-c",
+                r#"printf '%s' "$2" > "$1" && /bin/chmod 700 "$1""#,
+                "sh",
+            ])
+            .arg(&fleet)
+            .arg(script.replace("UNUSED", close))
+            .status()
+            .unwrap();
+        assert!(status.success(), "write fake provider: {status}");
 
         let start = Instant::now();
         let result = load_fleet(&fleet);
         let elapsed = start.elapsed();
         let ready = dir.path().join("ready").exists();
         fs::write(dir.path().join("release"), "").unwrap();
-        let held = fs::File::open(dir.path().join("held")).unwrap();
+        let held = dir.path().join("held");
+        assert!(held.exists(), "no pipe holder; load_fleet: {result:?}");
+        let held = fs::File::open(held).unwrap();
         let deadline = Instant::now() + FLEET_TIMEOUT;
         loop {
             match held.try_lock() {
