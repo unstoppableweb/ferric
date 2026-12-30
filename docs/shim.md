@@ -6,7 +6,7 @@ Coding agents can use ferric when they build in separate git worktrees on the sa
 - ferric logs `slot.acquired`, `slot.wait`, and `slot.released`. `slot.released` has `held_ms` and covers the `build` and `cold` slots; the `seed` slot has no release event. ferric writes events only to a regular file: it never follows a symlink, never waits on a FIFO, and writes no event under a soft file size limit (`ulimit -f`).
 - **Shim order.** ferric runs before Kache's Cargo shim or directly before Cargo. ferric always sets `KACHE_REAL_CARGO` to the real Cargo. The recursion guard refuses loops.
 - **Targets.** ferric uses [stable worktree paths](targets.md#targets-and-worktree-paths), seeding admission, and a serial pre-warm. Builds hold [target leases](pruning.md#the-lease). ferric also reports disk use.
-- **Free-space floor.** ferric pauses or refuses builds before the disk fills.
+- **Free-space floor.** ferric can delay or refuse builds when free space is low.
 - **Recovery.** The [dyld watchdog](watchdogs.md#the-dyld-watchdog) handles builds that stall at `_dyld_start` on macOS. ferric also limits reruns of known flaky tests.
 
 ## The shim
@@ -247,7 +247,7 @@ Never grant `targets/`, `leases/`, or their parents to a sandbox. Ferric trusts 
 
 ### The free-space floor
 
-The disk filled on 2026-11-10. Kache's budget cannot limit its store while targets remain live. ferric does not start a build when its volume is nearly full.
+The disk filled on 2026-11-10. Kache's budget cannot limit its store while targets remain live.
 
 The floor checks free space at admission and again just before launch. It does not reserve space. Builds that enter together see the same free space. The floor does not count later writes from an admitted build. A combined reservation is future work. Build slots limit the number of concurrent builds.
 
